@@ -27,4 +27,4 @@ Items
 Stays in someclaw: titles, pairing, search, drafts, archive, unread, previews, per-chat model (0001), ask_user routing (0003), attach (0004), holding sockets.
 
 Status
-- [ ] 0 upgrade  - [ ] 1 design agreed  - [ ] 1 live  - [ ] 2  - [ ] 3  - [x] 4 checked
+- [x] 0 upgrade (p1, rollout pending)  - [x] 1 design agreed (0010)  - [ ] 1 live  - [ ] 2  - [ ] 3  - [x] 4 checked

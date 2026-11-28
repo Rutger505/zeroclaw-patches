@@ -8,3 +8,4 @@
 0007-cli-sigpipe-exit-quietly.patch
 0008-gateway-ws-subagent-usage.patch
 0009-skills-repo-docs.patch
+0010-agent-sticky-context.patch

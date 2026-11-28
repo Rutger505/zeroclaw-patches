@@ -1,0 +1,2200 @@
+From b7d0e1dd12bc298f2bf72ff86da7a42e81141e87 Mon Sep 17 00:00:00 2001
+From: Rocky <rocky@zeroclaw>
+Date: Sat, 28 Nov 2026 23:43:51 +0000
+Subject: [PATCH] feat(agent): sticky context: pinned skills and repo docs
+ across turns
+
+Skills delivered by read_skill (plus their repo_docs) and the AGENTS.md of
+any repo a tool call touches below ~/Source are pinned per session. The
+block arrives once in the tool result that loaded it; once that result is
+gone from the request, it is re-rendered onto its anchor user message in
+the provider-bound copy only (never history, transcript or system prompt).
+
+- file_write/file_edit that first load a repo doc are held once so the
+  model checks the change against the doc
+- pins refresh from disk once per turn, evict LRU over max_blocks/max_chars
+- persisted in sessions.db (session_metadata.pinned_context), wired into
+  gateway /ws/chat and the channel orchestrator; spawn_subagent children
+  get a fresh, unpersisted set
+- [sticky_context] config: enabled, roots, files, block_tools, max_blocks,
+  max_chars
+---
+ .../zeroclaw-channels/src/orchestrator/mod.rs |   19 +
+ crates/zeroclaw-config/src/policy.rs          |   34 +
+ crates/zeroclaw-config/src/schema.rs          |   72 +
+ crates/zeroclaw-gateway/src/ws.rs             |   32 +-
+ crates/zeroclaw-infra/src/session_backend.rs  |   11 +
+ crates/zeroclaw-infra/src/session_sqlite.rs   |   55 +-
+ crates/zeroclaw-runtime/src/agent/mod.rs      |    1 +
+ .../src/agent/sticky_context.rs               | 1591 +++++++++++++++++
+ .../src/agent/tool_execution.rs               |   19 +-
+ crates/zeroclaw-runtime/src/agent/turn/mod.rs |    5 +-
+ crates/zeroclaw-runtime/src/skills/mod.rs     |    5 +
+ .../zeroclaw-runtime/src/tools/read_skill.rs  |   16 +-
+ .../src/tools/spawn_subagent.rs               |    9 +-
+ 13 files changed, 1857 insertions(+), 12 deletions(-)
+ create mode 100644 crates/zeroclaw-runtime/src/agent/sticky_context.rs
+
+diff --git a/crates/zeroclaw-channels/src/orchestrator/mod.rs b/crates/zeroclaw-channels/src/orchestrator/mod.rs
+index 84b749a..ced9223 100644
+--- a/crates/zeroclaw-channels/src/orchestrator/mod.rs
++++ b/crates/zeroclaw-channels/src/orchestrator/mod.rs
+@@ -10437,6 +10437,16 @@ async fn process_channel_message_body(
+         ctx.prompt_config
+             .effective_max_execution_tree_iterations(&ctx.agent_alias),
+     );
++    // Pinned sticky context of this conversation; `/new` starts empty.
++    let sticky_pins = zeroclaw_runtime::agent::sticky_context::load_session_pins(
++        ctx.session_store.as_deref(),
++        &history_key,
++        &ctx.prompt_config.sticky_context,
++        ctx.workspace_dir.as_path(),
++    );
++    if force_fresh_session && let Some(pins) = &sticky_pins {
++        pins.reset();
++    }
+     let scoped_turn = scope_provider_fallback(Box::pin(async {
+         let llm_result = loop {
+             let thread_scope_id = msg
+@@ -10559,6 +10569,10 @@ async fn process_channel_message_body(
+             let tool_loop = zeroclaw_runtime::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT
+                 .scope(cost_tracking_context.clone(), tool_loop);
+             let tool_loop = scope_session_key(Some(history_key.clone()), tool_loop);
++            let tool_loop = zeroclaw_runtime::agent::sticky_context::with_session_pins(
++                sticky_pins.clone(),
++                tool_loop,
++            );
+             let tool_loop = zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION.scope(
+                 Some(zeroclaw_api::conversation_binding::ActiveConversation {
+                     surface: zeroclaw_api::conversation_binding::ConversationSurface::Channel,
+@@ -10709,6 +10723,11 @@ async fn process_channel_message_body(
+         (llm_result, fb, safeguard)
+     }));
+     let (llm_result, fallback_info, safeguard_notice) = scope_safeguard_fallback(scoped_turn).await;
++    zeroclaw_runtime::agent::sticky_context::save_session_pins(
++        ctx.session_store.as_deref(),
++        &history_key,
++        sticky_pins.as_ref(),
++    );
+ 
+     if matches!(llm_result, LlmExecutionResult::Completed(Ok(Ok(_))))
+         && let Some(tx) = delta_tx.as_ref()
+diff --git a/crates/zeroclaw-config/src/policy.rs b/crates/zeroclaw-config/src/policy.rs
+index 5af6e43..179a53c 100644
+--- a/crates/zeroclaw-config/src/policy.rs
++++ b/crates/zeroclaw-config/src/policy.rs
+@@ -1598,6 +1598,40 @@ fn split_unquoted_segments_checked(
+     Ok(segments)
+ }
+ 
++/// Words of each unquoted command segment, wrapping quotes stripped, leading
++/// env assignments skipped and redirection targets split off as their own
++/// word. Best-effort, for detecting which paths a command touches; never a
++/// policy decision.
++pub fn shell_path_words(command: &str, dialect: ShellDialect) -> Vec<Vec<String>> {
++    split_unquoted_segments(command, dialect)
++        .iter()
++        .map(|segment| {
++            let mut out = Vec::new();
++            for word in shell_words_after_env_assignments(segment, dialect) {
++                let parts = match word
++                    .redirection
++                    .map(|metadata| parse_redirection_argument_at(&word.text, metadata))
++                {
++                    Some(RedirectionArgument::Target { prefix, target }) => vec![prefix, target],
++                    Some(
++                        RedirectionArgument::NeedsNextToken { prefix }
++                        | RedirectionArgument::FdOnly { prefix },
++                    ) => vec![prefix],
++                    Some(RedirectionArgument::None) | None => vec![word.text.as_str()],
++                };
++                out.extend(
++                    parts
++                        .into_iter()
++                        .map(|part| strip_wrapping_quotes(part).trim())
++                        .filter(|part| !part.is_empty())
++                        .map(str::to_string),
++                );
++            }
++            out
++        })
++        .collect()
++}
++
+ /// A heredoc whose delimiter this scanner cannot prove. Its body is data, but
+ /// the commands after the real terminator still run. Skipping them hides a
+ /// forbidden path, and parsing them lets a quote in the body swallow the next
+diff --git a/crates/zeroclaw-config/src/schema.rs b/crates/zeroclaw-config/src/schema.rs
+index 84595eb..75cbaf3 100644
+--- a/crates/zeroclaw-config/src/schema.rs
++++ b/crates/zeroclaw-config/src/schema.rs
+@@ -791,6 +791,12 @@ pub struct Config {
+     #[serde(default)]
+     #[nested]
+     pub escalation: EscalationConfig,
++
++    /// Sticky context: pinned skills and repo docs across turns (`[sticky_context]`).
++    #[serde(default)]
++    #[nested]
++    #[group = "Agent"]
++    pub sticky_context: StickyContextConfig,
+ }
+ 
+ /// Multi-client workspace isolation configuration.
+@@ -9326,6 +9332,69 @@ impl Default for ShellToolConfig {
+     }
+ }
+ 
++/// Sticky context configuration (`[sticky_context]` section).
++///
++/// Skills delivered by `read_skill` and the repo docs (e.g. `AGENTS.md`) of
++/// repos a tool call touches stay pinned in the model context across the
++/// turns of a session.
++#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
++#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
++#[prefix = "sticky_context"]
++pub struct StickyContextConfig {
++    /// Pin skills and repo docs across turns (default: true).
++    #[serde(default = "default_true")]
++    pub enabled: bool,
++    /// Directories whose direct children are repos (default: `["~/Source"]`).
++    #[serde(default = "default_sticky_context_roots")]
++    pub roots: Vec<String>,
++    /// Doc files loaded from a touched repo, each that exists (default: `["AGENTS.md"]`).
++    #[serde(default = "default_sticky_context_files")]
++    pub files: Vec<String>,
++    /// Tools that are not executed when their call first loads a repo doc
++    /// (default: `["file_write", "file_edit"]`).
++    #[serde(default = "default_sticky_context_block_tools")]
++    pub block_tools: Vec<String>,
++    /// Maximum pinned blocks per session (default: 5).
++    #[serde(default = "default_sticky_context_max_blocks")]
++    pub max_blocks: usize,
++    /// Maximum characters over all pinned blocks per session (default: 80000).
++    #[serde(default = "default_sticky_context_max_chars")]
++    pub max_chars: usize,
++}
++
++fn default_sticky_context_roots() -> Vec<String> {
++    vec!["~/Source".into()]
++}
++
++fn default_sticky_context_files() -> Vec<String> {
++    vec!["AGENTS.md".into()]
++}
++
++fn default_sticky_context_block_tools() -> Vec<String> {
++    vec!["file_write".into(), "file_edit".into()]
++}
++
++fn default_sticky_context_max_blocks() -> usize {
++    5
++}
++
++fn default_sticky_context_max_chars() -> usize {
++    80_000
++}
++
++impl Default for StickyContextConfig {
++    fn default() -> Self {
++        Self {
++            enabled: true,
++            roots: default_sticky_context_roots(),
++            files: default_sticky_context_files(),
++            block_tools: default_sticky_context_block_tools(),
++            max_blocks: default_sticky_context_max_blocks(),
++            max_chars: default_sticky_context_max_chars(),
++        }
++    }
++}
++
+ // ── Escalation routing ───────────────────────────────────────────
+ 
+ /// Escalation routing configuration (`[escalation]` section).
+@@ -21836,6 +21905,7 @@ impl Default for Config {
+             sop: SopConfig::default(),
+             shell_tool: ShellToolConfig::default(),
+             escalation: EscalationConfig::default(),
++            sticky_context: StickyContextConfig::default(),
+         }
+     }
+ }
+@@ -35081,6 +35151,7 @@ auto_save = true
+             sop: SopConfig::default(),
+             shell_tool: ShellToolConfig::default(),
+             escalation: EscalationConfig::default(),
++            sticky_context: StickyContextConfig::default(),
+             env_overridden_paths: std::collections::HashSet::new(),
+             pre_override_snapshots: std::collections::HashMap::new(),
+             onepassword_reference_snapshots: std::collections::HashMap::new(),
+@@ -36522,6 +36593,7 @@ default_temperature = 0.7
+             sop: SopConfig::default(),
+             shell_tool: ShellToolConfig::default(),
+             escalation: EscalationConfig::default(),
++            sticky_context: StickyContextConfig::default(),
+             env_overridden_paths: std::collections::HashSet::new(),
+             pre_override_snapshots: std::collections::HashMap::new(),
+             onepassword_reference_snapshots: std::collections::HashMap::new(),
+diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
+index a469b56..1b125d1 100644
+--- a/crates/zeroclaw-gateway/src/ws.rs
++++ b/crates/zeroclaw-gateway/src/ws.rs
+@@ -2312,6 +2312,17 @@ async fn process_chat_message(
+ 
+     let content_owned = content.to_string();
+     let session_key_owned = session_key.to_string();
++    // Pinned sticky context for this session, saved after the transcript.
++    let sticky_pins = {
++        let config = state.config.read();
++        zeroclaw_runtime::agent::sticky_context::load_session_pins(
++            state.session_backend.as_deref(),
++            session_key,
++            &config.sticky_context,
++            &config.agent_workspace_dir(&turn_alias),
++        )
++    };
++    let turn_pins = sticky_pins.clone();
+     // The shared Agent turn boundary owns safeguard attribution and returns it
+     // alongside the undecorated transcript. This transport only renders the
+     // typed result as a standalone WS frame.
+@@ -2326,7 +2337,7 @@ async fn process_chat_message(
+             model = %turn_model,
+             channel = WS_CHANNEL_KEY,
+         );
+-        zeroclaw_runtime::agent::loop_::scope_session_key(
++        let scoped = zeroclaw_runtime::agent::loop_::scope_session_key(
+             Some(session_key_owned.clone()),
+             zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
+                 turn_usage.clone(),
+@@ -2342,8 +2353,8 @@ async fn process_chat_message(
+                         .instrument(span),
+                 ),
+             ),
+-        )
+-        .await
++        );
++        zeroclaw_runtime::agent::sticky_context::with_session_pins(turn_pins, scoped).await
+     });
+ 
+     // Drive both futures concurrently: the agent turn produces events
+@@ -2735,6 +2746,11 @@ async fn process_chat_message(
+                 &durable,
+                 crumb,
+             );
++            zeroclaw_runtime::agent::sticky_context::save_session_pins(
++                Some(backend.as_ref()),
++                session_key,
++                sticky_pins.as_ref(),
++            );
+             *persisted_watermark = PersistedWatermark {
+                 generation: state.session_queue.advance_generation(session_key),
+                 len: durable.len(),
+@@ -2792,6 +2808,11 @@ async fn process_chat_message(
+                 persist_agent_conversation_state(backend.as_ref(), session_key, agent);
+                 *persisted_watermark =
+                     note_own_transcript_write(&state.session_queue, session_key, agent);
++                zeroclaw_runtime::agent::sticky_context::save_session_pins(
++                    Some(backend.as_ref()),
++                    session_key,
++                    sticky_pins.as_ref(),
++                );
+             }
+ 
+             // Fire-and-forget memory consolidation so facts from WS sessions
+@@ -2971,6 +2992,11 @@ async fn process_chat_message(
+                 persist_agent_conversation_state(backend.as_ref(), session_key, agent);
+                 *persisted_watermark =
+                     note_own_transcript_write(&state.session_queue, session_key, agent);
++                zeroclaw_runtime::agent::sticky_context::save_session_pins(
++                    Some(backend.as_ref()),
++                    session_key,
++                    sticky_pins.as_ref(),
++                );
+             }
+ 
+             // Set session state to error
+diff --git a/crates/zeroclaw-infra/src/session_backend.rs b/crates/zeroclaw-infra/src/session_backend.rs
+index 4f849fd..25ce9c8 100644
+--- a/crates/zeroclaw-infra/src/session_backend.rs
++++ b/crates/zeroclaw-infra/src/session_backend.rs
+@@ -286,6 +286,17 @@ pub trait SessionBackend: Send + Sync {
+         Ok(None)
+     }
+ 
++    /// Record the session's pinned sticky context (opaque JSON owned by the
++    /// runtime); `None` clears it. No-op for backends that don't track it.
++    fn set_session_pins(&self, _session_key: &str, _json: Option<&str>) -> std::io::Result<()> {
++        Ok(())
++    }
++
++    /// The session's pinned sticky context JSON, if recorded.
++    fn get_session_pins(&self, _session_key: &str) -> std::io::Result<Option<String>> {
++        Ok(None)
++    }
++
+     /// Replace a session's durable transcript and its breadcrumb provenance
+     /// with the agent's authoritative post-turn state. Callers that own a
+     /// trimmed in-memory history must use this instead of appending only the
+diff --git a/crates/zeroclaw-infra/src/session_sqlite.rs b/crates/zeroclaw-infra/src/session_sqlite.rs
+index be8d5b9..96bc2ff 100644
+--- a/crates/zeroclaw-infra/src/session_sqlite.rs
++++ b/crates/zeroclaw-infra/src/session_sqlite.rs
+@@ -223,6 +223,10 @@ impl SqliteSessionBackend {
+                 "principal_id",
+                 "ALTER TABLE session_metadata ADD COLUMN principal_id TEXT",
+             ),
++            (
++                "pinned_context",
++                "ALTER TABLE session_metadata ADD COLUMN pinned_context TEXT",
++            ),
+         ] {
+             Self::ensure_metadata_column(&tx, column, ddl)?;
+         }
+@@ -1318,7 +1322,7 @@ impl SessionBackend for SqliteSessionBackend {
+         // and a stale recorded `true` on an already-empty session must not
+         // survive to misclassify the next first message.
+         conn.execute(
+-            "UPDATE session_metadata SET message_count = 0, last_activity = ?1, trim_breadcrumb = NULL WHERE session_key = ?2",
++            "UPDATE session_metadata SET message_count = 0, last_activity = ?1, trim_breadcrumb = NULL, pinned_context = NULL WHERE session_key = ?2",
+             params![Utc::now().to_rfc3339(), session_key],
+         )
+         .map_err(std::io::Error::other)?;
+@@ -1876,6 +1880,29 @@ impl SessionBackend for SqliteSessionBackend {
+         .map(|v| v.map(|n| n != 0))
+     }
+ 
++    fn set_session_pins(&self, session_key: &str, json: Option<&str>) -> std::io::Result<()> {
++        let conn = self.conn.lock();
++        conn.execute(
++            "UPDATE session_metadata SET pinned_context = ?1 WHERE session_key = ?2",
++            params![json, session_key],
++        )
++        .map_err(std::io::Error::other)?;
++        Ok(())
++    }
++
++    fn get_session_pins(&self, session_key: &str) -> std::io::Result<Option<String>> {
++        let conn = self.conn.lock();
++        conn.query_row(
++            "SELECT pinned_context FROM session_metadata WHERE session_key = ?1",
++            params![session_key],
++            |row| row.get::<_, Option<String>>(0),
++        )
++        .or_else(|e| match e {
++            rusqlite::Error::QueryReturnedNoRows => Ok(None),
++            other => Err(std::io::Error::other(other)),
++        })
++    }
++
+     fn set_session_context(
+         &self,
+         session_key: &str,
+@@ -2228,6 +2255,32 @@ mod tests {
+         assert_eq!(meta[0].message_count, 1);
+     }
+ 
++    #[test]
++    fn sticky_pins_roundtrip_cleared_with_messages() {
++        let tmp = TempDir::new().unwrap();
++        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
++
++        assert_eq!(backend.get_session_pins("s1").unwrap(), None);
++        // No metadata row yet: nothing is written, no session is created.
++        backend.set_session_pins("s1", Some("{}")).unwrap();
++        assert_eq!(backend.get_session_pins("s1").unwrap(), None);
++
++        backend.append("s1", &ChatMessage::user("hello")).unwrap();
++        backend
++            .set_session_pins("s1", Some(r#"{"pins":[]}"#))
++            .unwrap();
++        assert_eq!(
++            backend.get_session_pins("s1").unwrap().as_deref(),
++            Some(r#"{"pins":[]}"#)
++        );
++        backend.clear_messages("s1").unwrap();
++        assert_eq!(backend.get_session_pins("s1").unwrap(), None);
++
++        backend.set_session_pins("s1", Some("{}")).unwrap();
++        backend.set_session_pins("s1", None).unwrap();
++        assert_eq!(backend.get_session_pins("s1").unwrap(), None);
++    }
++
+     #[test]
+     fn clear_messages_resets_trim_breadcrumb() {
+         let tmp = TempDir::new().unwrap();
+diff --git a/crates/zeroclaw-runtime/src/agent/mod.rs b/crates/zeroclaw-runtime/src/agent/mod.rs
+index e4ba6ae..5f39b95 100644
+--- a/crates/zeroclaw-runtime/src/agent/mod.rs
++++ b/crates/zeroclaw-runtime/src/agent/mod.rs
+@@ -18,6 +18,7 @@ pub mod personality;
+ pub mod personality_templates;
+ pub mod pricing_catalog;
+ pub mod prompt;
++pub mod sticky_context;
+ pub mod subagent_events;
+ pub mod system_prompt;
+ pub mod thinking;
+diff --git a/crates/zeroclaw-runtime/src/agent/sticky_context.rs b/crates/zeroclaw-runtime/src/agent/sticky_context.rs
+new file mode 100644
+index 0000000..184457e
+--- /dev/null
++++ b/crates/zeroclaw-runtime/src/agent/sticky_context.rs
+@@ -0,0 +1,1591 @@
++//! Sticky context: pinned blocks that stay in the model context across the
++//! turns of a session.
++//!
++//! Two kinds of pin: a skill body delivered by `read_skill` (plus its
++//! `repo_docs`), and the repo docs (`AGENTS.md` by default) of a repo the
++//! first time a tool call touches a path below a configured root. A pin is
++//! delivered once inside the tool result that loaded it; once that result is
++//! gone from the request (collapsed older turn, restored session) the
++//! request-time render appends the block to the user message that was current
++//! when the pin loaded. The working history and the persisted transcript never
++//! contain rendered pins, and the system prompt is never touched.
++//!
++//! The pin set lives in a task-local handle scoped around a turn by the
++//! session owner (gateway `/ws/chat`, channels orchestrator). Without a scope
++//! every entry point here is a no-op.
++
++use parking_lot::Mutex;
++use serde::{Deserialize, Serialize};
++use sha2::{Digest, Sha256};
++use std::future::Future;
++use std::path::{Component, Path, PathBuf};
++use std::sync::Arc;
++use zeroclaw_api::runtime_traits::ShellDialect;
++use zeroclaw_config::schema::StickyContextConfig;
++use zeroclaw_infra::session_backend::SessionBackend;
++use zeroclaw_providers::ChatMessage;
++
++tokio::task_local! {
++    static SESSION_PINS: PinHandle;
++}
++
++/// Shared handle to one session's pins.
++pub type PinHandle = Arc<StickyScope>;
++
++/// Closing tag of a pinned block.
++const BLOCK_END: &str = "</pinned-context>";
++
++/// Arg keys whose string (or string array) values are inspected as paths.
++const PATH_KEYS: &[&str] = &[
++    "path",
++    "file",
++    "file_path",
++    "filepath",
++    "paths",
++    "cwd",
++    "dir",
++    "directory",
++    "working_dir",
++    "workdir",
++    "worktree_path",
++];
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "lowercase")]
++pub enum PinKind {
++    Skill,
++    Doc,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct Pin {
++    pub key: String,
++    pub kind: PinKind,
++    /// File re-read on refresh; `None` for builtin skills (content kept).
++    #[serde(default)]
++    pub source_path: Option<PathBuf>,
++    pub content: String,
++    /// First 12 hex chars of the SHA-256 of `content`.
++    pub sha: String,
++    /// Hash of the user message that was current when the pin (re)loaded.
++    #[serde(default)]
++    pub anchor: Option<String>,
++    /// Value of [`PinSet::clock`] at the last touch (eviction order).
++    #[serde(default)]
++    pub last_touched: u64,
++}
++
++impl Pin {
++    fn new(
++        key: String,
++        kind: PinKind,
++        source_path: Option<PathBuf>,
++        content: String,
++        anchor: Option<String>,
++    ) -> Self {
++        let sha = short_sha(&content);
++        Self {
++            key,
++            kind,
++            source_path,
++            content,
++            sha,
++            anchor,
++            last_touched: 0,
++        }
++    }
++
++    /// A skill pin; `text` is the delivered skill source.
++    pub fn skill(
++        name: &str,
++        source_path: Option<PathBuf>,
++        text: &str,
++        anchor: Option<String>,
++    ) -> Self {
++        Self::new(
++            format!("skill:{name}"),
++            PinKind::Skill,
++            source_path,
++            pin_content(PinKind::Skill, None, text),
++            anchor,
++        )
++    }
++
++    /// A doc pin for the canonical path `canonical` with file text `text`.
++    pub fn doc(canonical: &Path, text: &str, anchor: Option<String>) -> Self {
++        Self::new(
++            doc_key(canonical),
++            PinKind::Doc,
++            Some(canonical.to_path_buf()),
++            pin_content(PinKind::Doc, Some(canonical), text),
++            anchor,
++        )
++    }
++
++    /// The opening tag line; its presence identifies a delivered block.
++    pub fn marker(&self) -> String {
++        format!("<pinned-context key=\"{}\" sha=\"{}\">", self.key, self.sha)
++    }
++
++    pub fn block(&self) -> String {
++        format!("{}\n{}\n{BLOCK_END}", self.marker(), self.content)
++    }
++}
++
++/// Inner content of a pin as built from its source text.
++fn pin_content(kind: PinKind, path: Option<&Path>, text: &str) -> String {
++    match (kind, path) {
++        (PinKind::Doc, Some(path)) => {
++            format!("repo docs: {}\n{}", path.display(), text.trim_end())
++        }
++        _ => text.trim_end().to_string(),
++    }
++}
++
++fn doc_key(canonical: &Path) -> String {
++    format!("doc:{}", canonical.display())
++}
++
++fn short_sha(content: &str) -> String {
++    let digest = Sha256::digest(content.as_bytes());
++    hex::encode(digest)[..12].to_string()
++}
++
++/// Hash identifying a user message by content (pin anchor).
++pub fn message_anchor(content: &str) -> String {
++    let digest = Sha256::digest(content.as_bytes());
++    hex::encode(digest)[..16].to_string()
++}
++
++/// A user message that opens or steers a turn (not a prompt-mode tool-result
++/// carrier).
++fn is_user_prompt(message: &ChatMessage) -> bool {
++    message.role == "user" && !zeroclaw_api::tool_carrier::is_prompt_tool_carrier(&message.content)
++}
++
++/// Anchor of the latest user prompt in `history`.
++pub fn current_anchor(history: &[ChatMessage]) -> Option<String> {
++    history
++        .iter()
++        .rev()
++        .find(|message| is_user_prompt(message))
++        .map(|message| message_anchor(&message.content))
++}
++
++/// The persisted pin state of one session.
++#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
++pub struct PinSet {
++    #[serde(default)]
++    pub pins: Vec<Pin>,
++    /// Monotonic touch counter.
++    #[serde(default)]
++    pub clock: u64,
++}
++
++impl PinSet {
++    pub fn get(&self, key: &str) -> Option<&Pin> {
++        self.pins.iter().find(|pin| pin.key == key)
++    }
++
++    fn tick(&mut self) -> u64 {
++        self.clock = self.clock.saturating_add(1);
++        self.clock
++    }
++
++    /// Mark `key` as used now. `false` when it is not pinned.
++    pub fn touch(&mut self, key: &str) -> bool {
++        let now = self.tick();
++        match self.pins.iter_mut().find(|pin| pin.key == key) {
++            Some(pin) => {
++                pin.last_touched = now;
++                true
++            }
++            None => false,
++        }
++    }
++
++    /// Insert or replace (in place) the pin with `pin.key`; returns its block.
++    pub fn upsert(&mut self, mut pin: Pin) -> String {
++        pin.last_touched = self.tick();
++        let block = pin.block();
++        match self
++            .pins
++            .iter_mut()
++            .find(|existing| existing.key == pin.key)
++        {
++            Some(existing) => *existing = pin,
++            None => self.pins.push(pin),
++        }
++        block
++    }
++
++    pub fn total_chars(&self) -> usize {
++        self.pins
++            .iter()
++            .map(|pin| pin.content.chars().count())
++            .sum()
++    }
++
++    /// Evict least-recently-touched pins until both limits hold. The most
++    /// recently touched pin always stays, so an oversized doc is not
++    /// reloaded on every call.
++    pub fn enforce_limits(&mut self, max_blocks: usize, max_chars: usize) -> Vec<Pin> {
++        let mut evicted = Vec::new();
++        while self.pins.len() > 1
++            && (self.pins.len() > max_blocks || self.total_chars() > max_chars)
++        {
++            let Some(idx) = self
++                .pins
++                .iter()
++                .enumerate()
++                .min_by_key(|(_, pin)| pin.last_touched)
++                .map(|(idx, _)| idx)
++            else {
++                break;
++            };
++            evicted.push(self.pins.remove(idx));
++        }
++        evicted
++    }
++
++    /// Re-read every pin's source. Changed content is updated and re-anchored
++    /// to `anchor`; a vanished source drops the pin. Returns whether anything
++    /// changed.
++    pub fn refresh(&mut self, anchor: Option<&str>) -> bool {
++        let mut changed = false;
++        let mut keep = Vec::with_capacity(self.pins.len());
++        for mut pin in std::mem::take(&mut self.pins) {
++            let Some(path) = pin.source_path.clone() else {
++                keep.push(pin);
++                continue;
++            };
++            match std::fs::read_to_string(&path) {
++                Ok(text) => {
++                    let content = pin_content(pin.kind, Some(&path), &text);
++                    let sha = short_sha(&content);
++                    if sha != pin.sha {
++                        ::zeroclaw_log::record!(
++                            INFO,
++                            ::zeroclaw_log::Event::new(
++                                module_path!(),
++                                ::zeroclaw_log::Action::Load
++                            )
++                            .with_attrs(::serde_json::json!({
++                                "key": pin.key,
++                                "path": path.display().to_string(),
++                                "old_sha": pin.sha,
++                                "sha": sha,
++                            })),
++                            "sticky context pin refreshed"
++                        );
++                        pin.content = content;
++                        pin.sha = sha;
++                        pin.anchor = anchor.map(str::to_string);
++                        changed = true;
++                    }
++                    keep.push(pin);
++                }
++                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
++                    ::zeroclaw_log::record!(
++                        INFO,
++                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Delete)
++                            .with_attrs(::serde_json::json!({
++                                "key": pin.key,
++                                "path": path.display().to_string(),
++                            })),
++                        "sticky context pin dropped: source gone"
++                    );
++                    changed = true;
++                }
++                Err(err) => {
++                    ::zeroclaw_log::record!(
++                        WARN,
++                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Read)
++                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                            .with_attrs(::serde_json::json!({
++                                "key": pin.key,
++                                "path": path.display().to_string(),
++                                "error": err.to_string(),
++                            })),
++                        "sticky context pin refresh failed; keeping old content"
++                    );
++                    keep.push(pin);
++                }
++            }
++        }
++        self.pins = keep;
++        changed
++    }
++}
++
++fn log_evicted(evicted: &[Pin]) {
++    for pin in evicted {
++        ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Delete).with_attrs(
++                ::serde_json::json!({
++                    "key": pin.key,
++                    "chars": pin.content.chars().count(),
++                })
++            ),
++            "sticky context pin evicted by limits"
++        );
++    }
++}
++
++fn log_loaded(pin_key: &str, sha: &str, chars: usize, reason: &str) {
++    ::zeroclaw_log::record!(
++        INFO,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load).with_attrs(
++            ::serde_json::json!({
++                "key": pin_key,
++                "sha": sha,
++                "chars": chars,
++                "reason": reason,
++            })
++        ),
++        "sticky context pin loaded"
++    );
++}
++
++// ── Settings ─────────────────────────────────────────────────────────────
++
++/// Resolved `[sticky_context]` settings for one scope.
++#[derive(Debug, Clone)]
++pub struct StickySettings {
++    /// Lexically normalized absolute roots (plus canonical variants).
++    pub roots: Vec<PathBuf>,
++    pub files: Vec<String>,
++    pub block_tools: Vec<String>,
++    pub max_blocks: usize,
++    pub max_chars: usize,
++    pub home: Option<PathBuf>,
++    /// Base for relative paths (the shell and file tools run here).
++    pub workspace_dir: PathBuf,
++}
++
++impl StickySettings {
++    pub fn from_config(
++        config: &StickyContextConfig,
++        workspace_dir: &Path,
++        home: Option<PathBuf>,
++    ) -> Self {
++        let mut roots: Vec<PathBuf> = Vec::new();
++        for raw in &config.roots {
++            let Some(expanded) = expand_home(raw.trim(), home.as_deref()) else {
++                continue;
++            };
++            if !expanded.is_absolute() {
++                continue;
++            }
++            let lexical = normalize_lexically(&expanded);
++            if let Ok(canonical) = std::fs::canonicalize(&lexical)
++                && canonical != lexical
++                && !roots.contains(&canonical)
++            {
++                roots.push(canonical);
++            }
++            if !roots.contains(&lexical) {
++                roots.push(lexical);
++            }
++        }
++        Self {
++            roots,
++            files: config.files.clone(),
++            block_tools: config.block_tools.clone(),
++            max_blocks: config.max_blocks,
++            max_chars: config.max_chars,
++            home,
++            workspace_dir: workspace_dir.to_path_buf(),
++        }
++    }
++}
++
++fn home_dir() -> Option<PathBuf> {
++    directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
++}
++
++// ── Path detection (pure) ────────────────────────────────────────────────
++
++/// Expand `~`, `~/`, `$HOME`, `${HOME}`. `None` for other `~user` / `$VAR`
++/// forms, which cannot be resolved here.
++fn expand_home(word: &str, home: Option<&Path>) -> Option<PathBuf> {
++    let rest = if word == "~" || word == "$HOME" || word == "${HOME}" {
++        Some("")
++    } else {
++        word.strip_prefix("~/")
++            .or_else(|| word.strip_prefix("$HOME/"))
++            .or_else(|| word.strip_prefix("${HOME}/"))
++    };
++    match rest {
++        Some(rest) => home.map(|home| home.join(rest)),
++        None if word.starts_with('~') || word.starts_with('$') => None,
++        None => Some(PathBuf::from(word)),
++    }
++}
++
++/// Resolve `.`/`..` without touching the filesystem.
++fn normalize_lexically(path: &Path) -> PathBuf {
++    let mut out = PathBuf::new();
++    for component in path.components() {
++        match component {
++            Component::CurDir => {}
++            Component::ParentDir => {
++                if !out.pop() && !out.has_root() {
++                    out.push("..");
++                }
++            }
++            other => out.push(other.as_os_str()),
++        }
++    }
++    out
++}
++
++fn resolve_word(word: &str, home: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
++    if word.is_empty() || word.contains("://") {
++        return None;
++    }
++    let expanded = expand_home(word, home)?;
++    let absolute = if expanded.is_absolute() {
++        expanded
++    } else {
++        cwd.join(expanded)
++    };
++    Some(normalize_lexically(&absolute))
++}
++
++/// `<root>/<first component>` when `path` lies strictly below a root and the
++/// first component is a plain name (no glob, not `.`/`..`).
++pub fn repo_dir_for(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
++    for root in roots {
++        let Ok(rest) = path.strip_prefix(root) else {
++            continue;
++        };
++        let Some(Component::Normal(first)) = rest.components().next() else {
++            continue;
++        };
++        let Some(name) = first.to_str() else {
++            continue;
++        };
++        let globbed = name.contains(['*', '?', '[']);
++        if !globbed && name != "." && name != ".." && !name.is_empty() {
++            return Some(root.join(name));
++        }
++    }
++    None
++}
++
++/// Paths a shell command mentions, resolved against `cwd` and following
++/// `cd`/`pushd` within the command.
++fn shell_command_paths(command: &str, home: Option<&Path>, cwd: &Path) -> Vec<PathBuf> {
++    let mut cwd = cwd.to_path_buf();
++    let mut paths = Vec::new();
++    for words in zeroclaw_config::policy::shell_path_words(command, ShellDialect::Posix) {
++        for (idx, word) in words.iter().enumerate() {
++            // A bare command name resolves through PATH, not the cwd.
++            if idx == 0 && !word.contains('/') {
++                continue;
++            }
++            let mut candidates: Vec<&str> = Vec::new();
++            if word.starts_with('-') {
++                if let Some((_, value)) = word.split_once('=') {
++                    candidates.push(value);
++                }
++            } else {
++                candidates.push(word);
++                if let Some((_, value)) = word.split_once('=') {
++                    candidates.push(value);
++                }
++            }
++            for candidate in candidates {
++                if let Some(path) = resolve_word(candidate, home, &cwd) {
++                    paths.push(path);
++                }
++            }
++        }
++        // A `cd` moves the base for the segments after it.
++        if let Some(first) = words.first()
++            && (first == "cd" || first == "pushd")
++        {
++            match words.iter().skip(1).find(|word| !word.starts_with('-')) {
++                Some(target) => {
++                    if let Some(next) = resolve_word(target, home, &cwd) {
++                        cwd = next;
++                    }
++                }
++                None if first == "cd" => {
++                    if let Some(home) = home {
++                        cwd = home.to_path_buf();
++                    }
++                }
++                None => {}
++            }
++        }
++    }
++    paths
++}
++
++/// Repo dirs (`<root>/<name>`) a tool call touches, in first-seen order.
++pub fn touched_repo_dirs(
++    tool_name: &str,
++    args: &serde_json::Value,
++    roots: &[PathBuf],
++    home: Option<&Path>,
++    cwd: &Path,
++) -> Vec<PathBuf> {
++    let Some(map) = args.as_object() else {
++        return Vec::new();
++    };
++    let mut paths: Vec<PathBuf> = Vec::new();
++    for key in PATH_KEYS {
++        match map.get(*key) {
++            Some(serde_json::Value::String(value)) if *key == "paths" => {
++                paths.extend(
++                    value
++                        .split_whitespace()
++                        .filter_map(|word| resolve_word(word, home, cwd)),
++                );
++            }
++            Some(serde_json::Value::String(value)) => {
++                paths.extend(resolve_word(value.trim(), home, cwd));
++            }
++            Some(serde_json::Value::Array(values)) => {
++                paths.extend(
++                    values
++                        .iter()
++                        .filter_map(serde_json::Value::as_str)
++                        .filter_map(|value| resolve_word(value.trim(), home, cwd)),
++                );
++            }
++            _ => {}
++        }
++    }
++    if tool_name == "shell"
++        && let Some(command) = map.get("command").and_then(serde_json::Value::as_str)
++    {
++        paths.extend(shell_command_paths(command, home, cwd));
++    }
++    let mut repos: Vec<PathBuf> = Vec::new();
++    for path in paths {
++        if let Some(repo) = repo_dir_for(&path, roots)
++            && !repos.contains(&repo)
++        {
++            repos.push(repo);
++        }
++    }
++    repos
++}
++
++// ── Render (pure) ────────────────────────────────────────────────────────
++
++/// `block` as it appears inside a JSON-encoded message (native tool rows).
++fn json_escaped(block: &str) -> String {
++    let encoded = serde_json::to_string(block).unwrap_or_default();
++    encoded
++        .strip_prefix('"')
++        .and_then(|inner| inner.strip_suffix('"'))
++        .unwrap_or(encoded.as_str())
++        .to_string()
++}
++
++/// Append each pin whose block is not already in `messages` to its anchor
++/// user message (fallback: the first user prompt). Returns how many blocks
++/// were appended. Messages before an anchor are left as they are.
++pub fn render_pins(pins: &[Pin], messages: &mut [ChatMessage]) -> usize {
++    if pins.is_empty() {
++        return 0;
++    }
++    let anchors: Vec<Option<String>> = messages
++        .iter()
++        .map(|message| is_user_prompt(message).then(|| message_anchor(&message.content)))
++        .collect();
++    let fallback = anchors.iter().position(Option::is_some);
++    let mut placements: Vec<(usize, String)> = Vec::new();
++    for pin in pins {
++        let block = pin.block();
++        let escaped = json_escaped(&block);
++        let present = messages
++            .iter()
++            .any(|message| message.content.contains(&block) || message.content.contains(&escaped));
++        if present {
++            continue;
++        }
++        let target = pin
++            .anchor
++            .as_deref()
++            .and_then(|anchor| {
++                anchors
++                    .iter()
++                    .rposition(|candidate| candidate.as_deref() == Some(anchor))
++            })
++            .or(fallback);
++        if let Some(idx) = target {
++            placements.push((idx, block));
++        }
++    }
++    placements.sort_by_key(|(idx, _)| *idx);
++    let count = placements.len();
++    for (idx, block) in placements {
++        let content = &mut messages[idx].content;
++        content.push_str("\n\n");
++        content.push_str(&block);
++    }
++    count
++}
++
++// ── Scope ────────────────────────────────────────────────────────────────
++
++struct ScopeState {
++    set: PinSet,
++    /// Anchor of the running iteration's latest user prompt.
++    anchor: Option<String>,
++    dirty: bool,
++}
++
++/// One session's pins plus the settings they were loaded under.
++pub struct StickyScope {
++    settings: StickySettings,
++    persist: bool,
++    state: Mutex<ScopeState>,
++}
++
++impl StickyScope {
++    pub fn new(settings: StickySettings, set: PinSet, persist: bool) -> PinHandle {
++        Arc::new(Self {
++            settings,
++            persist,
++            state: Mutex::new(ScopeState {
++                set,
++                anchor: None,
++                dirty: false,
++            }),
++        })
++    }
++
++    /// A handle for the session, or `None` when the feature is disabled.
++    pub fn for_session(
++        config: &StickyContextConfig,
++        workspace_dir: &Path,
++        set: PinSet,
++    ) -> Option<PinHandle> {
++        config.enabled.then(|| {
++            Self::new(
++                StickySettings::from_config(config, workspace_dir, home_dir()),
++                set,
++                true,
++            )
++        })
++    }
++
++    /// An empty, non-persisted scope with the same settings (subagents).
++    pub fn fresh_child(&self) -> PinHandle {
++        Self::new(self.settings.clone(), PinSet::default(), false)
++    }
++
++    /// Drop every pin (fresh session); persisted on the next save.
++    pub fn reset(&self) {
++        let mut state = self.state.lock();
++        if !state.set.pins.is_empty() {
++            ::zeroclaw_log::record!(
++                INFO,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Delete)
++                    .with_attrs(::serde_json::json!({"pins": state.set.pins.len()})),
++                "sticky context pins reset for a fresh session"
++            );
++        }
++        state.set = PinSet::default();
++        state.dirty = true;
++    }
++
++    pub fn snapshot(&self) -> PinSet {
++        self.state.lock().set.clone()
++    }
++
++    /// JSON for persistence; `None` when there are no pins.
++    pub fn to_json(&self) -> Option<String> {
++        let state = self.state.lock();
++        if state.set.pins.is_empty() {
++            return None;
++        }
++        serde_json::to_string(&state.set).ok()
++    }
++
++    fn begin_iteration(&self, history: &[ChatMessage], first_iteration: bool) {
++        let mut guard = self.state.lock();
++        let state = &mut *guard;
++        state.anchor = current_anchor(history);
++        if first_iteration && state.set.refresh(state.anchor.as_deref()) {
++            state.dirty = true;
++        }
++    }
++
++    fn render(&self, messages: &mut [ChatMessage]) -> usize {
++        let state = self.state.lock();
++        render_pins(&state.set.pins, messages)
++    }
++
++    fn enforce_limits(&self, state: &mut ScopeState) {
++        let evicted = state
++            .set
++            .enforce_limits(self.settings.max_blocks, self.settings.max_chars);
++        log_evicted(&evicted);
++    }
++
++    /// Pin the docs of every repo `args` touch. Returns the newly loaded
++    /// docs, or `None` when nothing new loaded.
++    fn on_tool_call(&self, tool_name: &str, args: &serde_json::Value) -> Option<ToolCallPins> {
++        let repos = touched_repo_dirs(
++            tool_name,
++            args,
++            &self.settings.roots,
++            self.settings.home.as_deref(),
++            &self.settings.workspace_dir,
++        );
++        if repos.is_empty() {
++            return None;
++        }
++        let mut loaded = ToolCallPins {
++            blocked: self
++                .settings
++                .block_tools
++                .iter()
++                .any(|name| name == tool_name),
++            paths: Vec::new(),
++            blocks: Vec::new(),
++        };
++        let mut guard = self.state.lock();
++        let state = &mut *guard;
++        state.dirty = true;
++        for repo in &repos {
++            for file in &self.settings.files {
++                let candidate = repo.join(file);
++                let canonical = match std::fs::canonicalize(&candidate) {
++                    Ok(canonical) => canonical,
++                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
++                    Err(err) => {
++                        warn_read(&candidate, &err);
++                        continue;
++                    }
++                };
++                let key = doc_key(&canonical);
++                if state.set.touch(&key) {
++                    ::zeroclaw_log::record!(
++                        DEBUG,
++                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
++                            .with_attrs(::serde_json::json!({"key": key, "tool": tool_name})),
++                        "sticky context doc already loaded"
++                    );
++                    continue;
++                }
++                match std::fs::read_to_string(&canonical) {
++                    Ok(text) => {
++                        let pin = Pin::doc(&canonical, &text, state.anchor.clone());
++                        log_loaded(&pin.key, &pin.sha, pin.content.chars().count(), tool_name);
++                        loaded.blocks.push(state.set.upsert(pin));
++                        loaded.paths.push(canonical.display().to_string());
++                    }
++                    Err(err) => warn_read(&canonical, &err),
++                }
++            }
++        }
++        self.enforce_limits(state);
++        drop(guard);
++        (!loaded.blocks.is_empty()).then_some(loaded)
++    }
++
++    /// Pin a delivered skill and its `repo_docs`; returns the tool output.
++    fn deliver_skill(
++        &self,
++        name: &str,
++        source_path: Option<&Path>,
++        text: &str,
++        repo_docs: &[String],
++    ) -> String {
++        let mut guard = self.state.lock();
++        let state = &mut *guard;
++        state.dirty = true;
++        let skill = Pin::skill(
++            name,
++            source_path.map(Path::to_path_buf),
++            text,
++            state.anchor.clone(),
++        );
++        log_loaded(
++            &skill.key,
++            &skill.sha,
++            skill.content.chars().count(),
++            "read_skill",
++        );
++        let mut out = state.set.upsert(skill);
++        for path in repo_docs {
++            let expanded = expand_home(path, self.settings.home.as_deref())
++                .unwrap_or_else(|| PathBuf::from(path));
++            let read = std::fs::canonicalize(&expanded).and_then(|canonical| {
++                std::fs::read_to_string(&canonical).map(|text| (canonical, text))
++            });
++            let (canonical, doc_text) = match read {
++                Ok(found) => found,
++                Err(err) => {
++                    if err.kind() != std::io::ErrorKind::NotFound {
++                        warn_read(&expanded, &err);
++                    }
++                    out.push_str(&format!("\n\nrepo docs: {path} (not found)"));
++                    continue;
++                }
++            };
++            let pin = Pin::doc(&canonical, &doc_text, state.anchor.clone());
++            if state
++                .set
++                .get(&pin.key)
++                .is_some_and(|existing| existing.sha == pin.sha)
++            {
++                state.set.touch(&pin.key);
++                ::zeroclaw_log::record!(
++                    DEBUG,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
++                        .with_attrs(::serde_json::json!({"key": pin.key, "skill": name})),
++                    "sticky context skill repo doc already loaded"
++                );
++                out.push_str(&format!("\n\nrepo docs: {path} (already loaded)"));
++                continue;
++            }
++            log_loaded(&pin.key, &pin.sha, pin.content.chars().count(), "repo_docs");
++            out.push_str("\n\n");
++            out.push_str(&state.set.upsert(pin));
++        }
++        self.enforce_limits(state);
++        out
++    }
++}
++
++fn warn_read(path: &Path, err: &std::io::Error) {
++    ::zeroclaw_log::record!(
++        WARN,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Read)
++            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++            .with_attrs(::serde_json::json!({
++                "path": path.display().to_string(),
++                "error": err.to_string(),
++            })),
++        "sticky context doc read failed"
++    );
++}
++
++// ── Task-local entry points ──────────────────────────────────────────────
++
++/// Run `fut` with `handle` visible to [`current`]. `None` runs it as is.
++pub async fn with_session_pins<F: Future>(handle: Option<PinHandle>, fut: F) -> F::Output {
++    match handle {
++        Some(handle) => SESSION_PINS.scope(handle, fut).await,
++        None => fut.await,
++    }
++}
++
++/// The enclosing session's pins, if any.
++pub fn current() -> Option<PinHandle> {
++    SESSION_PINS.try_with(Arc::clone).ok()
++}
++
++/// A fresh child scope when a session scope is active (`spawn_subagent`).
++pub fn child_scope() -> Option<PinHandle> {
++    current().map(|handle| handle.fresh_child())
++}
++
++/// Docs a tool call newly loaded.
++pub(crate) struct ToolCallPins {
++    /// The tool is in `block_tools`: do not execute it this time.
++    pub(crate) blocked: bool,
++    paths: Vec<String>,
++    blocks: Vec<String>,
++}
++
++impl ToolCallPins {
++    /// The failed result returned instead of executing a blocked tool.
++    pub(crate) fn blocked_result(&self) -> Option<zeroclaw_api::tool::ToolResult> {
++        if !self.blocked {
++            return None;
++        }
++        ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Defer)
++                .with_attrs(::serde_json::json!({"paths": self.paths})),
++            "sticky context: tool call held until repo docs are read"
++        );
++        Some(zeroclaw_api::tool::ToolResult {
++            success: false,
++            output: zeroclaw_api::tool::ToolOutput::default(),
++            error: Some(format!(
++                "Not executed: loaded {} first (below). Check the change against it, then repeat the call.",
++                self.paths.join(", ")
++            )),
++        })
++    }
++
++    /// Append the loaded blocks to a tool's model-visible output.
++    pub(crate) fn append_to(&self, output: &mut String) {
++        for block in &self.blocks {
++            output.push_str("\n\n");
++            output.push_str(block);
++        }
++    }
++}
++
++/// Before a tool executes: pin the repo docs this call newly needs.
++pub(crate) fn before_tool_call(tool_name: &str, args: &serde_json::Value) -> Option<ToolCallPins> {
++    current()?.on_tool_call(tool_name, args)
++}
++
++/// At each tool-loop iteration start: set the current anchor; on the first
++/// iteration also refresh every pin from its source.
++pub(crate) fn begin_iteration(history: &[ChatMessage], first_iteration: bool) {
++    if let Some(scope) = current() {
++        scope.begin_iteration(history, first_iteration);
++    }
++}
++
++/// Request-time render into the provider-bound copy of the history.
++pub(crate) fn render_into(messages: &mut [ChatMessage]) {
++    let Some(scope) = current() else {
++        return;
++    };
++    let rendered = scope.render(messages);
++    if rendered > 0 {
++        ::zeroclaw_log::record!(
++            DEBUG,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                .with_attrs(::serde_json::json!({"rendered": rendered})),
++            "sticky context pins rendered into request"
++        );
++    }
++}
++
++/// `read_skill` delivery: the pinned output, or `None` without a scope (the
++/// caller keeps its plain output).
++pub fn deliver_skill(
++    name: &str,
++    source_path: Option<&Path>,
++    text: &str,
++    repo_docs: &[String],
++) -> Option<String> {
++    current().map(|scope| scope.deliver_skill(name, source_path, text, repo_docs))
++}
++
++// ── Persistence ──────────────────────────────────────────────────────────
++
++/// Load a session's pins from `backend` (empty when absent or unreadable).
++/// `None` when the feature is disabled.
++pub fn load_session_pins(
++    backend: Option<&dyn SessionBackend>,
++    session_key: &str,
++    config: &StickyContextConfig,
++    workspace_dir: &Path,
++) -> Option<PinHandle> {
++    if !config.enabled {
++        return None;
++    }
++    let stored = backend.map(|backend| backend.get_session_pins(session_key));
++    let set = match stored {
++        Some(Ok(Some(json))) => match serde_json::from_str::<PinSet>(&json) {
++            Ok(set) => set,
++            Err(err) => {
++                ::zeroclaw_log::record!(
++                    WARN,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load)
++                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                        .with_attrs(::serde_json::json!({
++                            "session_key": session_key,
++                            "error": err.to_string(),
++                        })),
++                    "sticky context pins unreadable; starting empty"
++                );
++                PinSet::default()
++            }
++        },
++        Some(Err(err)) => {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({
++                        "session_key": session_key,
++                        "error": err.to_string(),
++                    })),
++                "sticky context pins could not be loaded; starting empty"
++            );
++            PinSet::default()
++        }
++        Some(Ok(None)) | None => PinSet::default(),
++    };
++    if !set.pins.is_empty() {
++        ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load).with_attrs(
++                ::serde_json::json!({
++                    "session_key": session_key,
++                    "pins": set.pins.len(),
++                })
++            ),
++            "sticky context pins restored"
++        );
++    }
++    StickyScope::for_session(config, workspace_dir, set)
++}
++
++/// Persist `handle`'s pins for `session_key` when they changed.
++pub fn save_session_pins(
++    backend: Option<&dyn SessionBackend>,
++    session_key: &str,
++    handle: Option<&PinHandle>,
++) {
++    let (Some(backend), Some(handle)) = (backend, handle) else {
++        return;
++    };
++    if !handle.persist {
++        return;
++    }
++    let json = {
++        let mut state = handle.state.lock();
++        if !state.dirty {
++            return;
++        }
++        state.dirty = false;
++        if state.set.pins.is_empty() {
++            None
++        } else {
++            serde_json::to_string(&state.set).ok()
++        }
++    };
++    if let Err(err) = backend.set_session_pins(session_key, json.as_deref()) {
++        ::zeroclaw_log::record!(
++            WARN,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Save)
++                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                .with_attrs(::serde_json::json!({
++                    "session_key": session_key,
++                    "error": err.to_string(),
++                })),
++            "sticky context pins could not be saved"
++        );
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++    use tempfile::TempDir;
++
++    const HOME: &str = "/home/zeroclaw";
++
++    fn detect(tool: &str, args: serde_json::Value) -> Vec<String> {
++        let roots = vec![PathBuf::from("/home/zeroclaw/Source")];
++        touched_repo_dirs(
++            tool,
++            &args,
++            &roots,
++            Some(Path::new(HOME)),
++            Path::new("/home/zeroclaw/workspace"),
++        )
++        .into_iter()
++        .map(|path| path.display().to_string())
++        .collect()
++    }
++
++    fn shell(command: &str) -> Vec<String> {
++        detect("shell", json!({ "command": command }))
++    }
++
++    const SOMECLAW: &str = "/home/zeroclaw/Source/someclaw";
++
++    #[test]
++    fn sticky_detect_root_itself_and_globs_do_not_trigger() {
++        assert!(shell("ls ~/Source").is_empty());
++        assert!(shell("ls ~/Source/").is_empty());
++        assert!(shell("ls ~/Source/*").is_empty());
++        assert!(shell("ls ~/Source/some?law ~/Source/[ab]").is_empty());
++        assert!(shell("ls ~/Source/.").is_empty());
++        assert!(shell("ls ~/Source/x/..").is_empty());
++        assert!(shell("ls /home/zeroclaw/SourceCode/x").is_empty());
++        assert!(shell("curl https://example.com/home/zeroclaw/Source/x").is_empty());
++        assert!(shell("ls ~other/Source/x $OTHER/Source/x").is_empty());
++    }
++
++    #[test]
++    fn sticky_detect_shell_paths_trigger() {
++        assert_eq!(shell("ls ~/Source/someclaw"), vec![SOMECLAW]);
++        assert_eq!(shell("cd ~/Source/someclaw && git status"), vec![SOMECLAW]);
++        assert_eq!(
++            shell("cat ~/Source/someclaw-fix/src/x.ts"),
++            vec!["/home/zeroclaw/Source/someclaw-fix"]
++        );
++        assert_eq!(shell("ls $HOME/Source/someclaw/src"), vec![SOMECLAW]);
++        assert_eq!(shell("ls \"${HOME}/Source/someclaw\""), vec![SOMECLAW]);
++        assert_eq!(
++            shell("cargo build --manifest-path=~/Source/fastify/Cargo.toml"),
++            vec!["/home/zeroclaw/Source/fastify"]
++        );
++        assert_eq!(shell("git -C ~/Source/someclaw log"), vec![SOMECLAW]);
++        assert_eq!(shell("echo hi > ~/Source/someclaw/out.txt"), vec![SOMECLAW]);
++        assert_eq!(shell("ls ~/Source/x/../someclaw"), vec![SOMECLAW]);
++    }
++
++    #[test]
++    fn sticky_detect_shell_tracks_cd_for_relative_words() {
++        assert_eq!(shell("cd ~/Source && ls someclaw"), vec![SOMECLAW]);
++        assert_eq!(
++            shell("cd ~/Source/someclaw && cat src/x.ts; cd ../relay && ls"),
++            vec![SOMECLAW, "/home/zeroclaw/Source/relay"]
++        );
++        // Relative words without a cd resolve against the workspace.
++        assert!(shell("cat Source/someclaw/x").is_empty());
++        assert_eq!(shell("cd && cat Source/someclaw/x"), vec![SOMECLAW]);
++    }
++
++    #[test]
++    fn sticky_detect_path_args_trigger() {
++        assert_eq!(
++            detect(
++                "file_read",
++                json!({ "path": "/home/zeroclaw/Source/someclaw/README.md" })
++            ),
++            vec![SOMECLAW]
++        );
++        // A file that does not exist yet still triggers.
++        assert_eq!(
++            detect(
++                "file_write",
++                json!({ "path": "~/Source/someclaw/new/file.rs", "content": "x" })
++            ),
++            vec![SOMECLAW]
++        );
++        assert_eq!(
++            detect(
++                "git_operations",
++                json!({ "operation": "add", "path": "~/Source/a", "paths": "~/Source/b/x ~/Source/a/y" })
++            ),
++            vec!["/home/zeroclaw/Source/a", "/home/zeroclaw/Source/b"]
++        );
++        assert_eq!(
++            detect("x", json!({ "paths": ["~/Source/a/1", "/tmp/y"] })),
++            vec!["/home/zeroclaw/Source/a"]
++        );
++        assert_eq!(
++            detect(
++                "git_operations",
++                json!({ "worktree_path": "../Source/someclaw-w" })
++            ),
++            vec!["/home/zeroclaw/Source/someclaw-w"]
++        );
++        // `command` is only read for the shell tool.
++        assert!(detect("other", json!({ "command": "ls ~/Source/someclaw" })).is_empty());
++        assert!(detect("file_read", json!({ "path": "~/Source" })).is_empty());
++    }
++
++    fn user(content: &str) -> ChatMessage {
++        ChatMessage::user(content)
++    }
++
++    fn pin_with_anchor(key: &str, content: &str, anchor: Option<&str>) -> Pin {
++        Pin::new(
++            key.into(),
++            PinKind::Doc,
++            None,
++            content.into(),
++            anchor.map(message_anchor),
++        )
++    }
++
++    #[test]
++    fn sticky_block_format_is_marker_plus_content() {
++        let pin = Pin::doc(Path::new("/r/AGENTS.md"), "rules\n", None);
++        assert_eq!(pin.key, "doc:/r/AGENTS.md");
++        assert_eq!(pin.sha.len(), 12);
++        assert_eq!(
++            pin.marker(),
++            format!(
++                "<pinned-context key=\"doc:/r/AGENTS.md\" sha=\"{}\">",
++                pin.sha
++            )
++        );
++        assert_eq!(
++            pin.block(),
++            format!(
++                "{}\nrepo docs: /r/AGENTS.md\nrules\n</pinned-context>",
++                pin.marker()
++            )
++        );
++    }
++
++    #[test]
++    fn sticky_render_appends_to_anchor_and_leaves_earlier_messages() {
++        let mut messages = vec![
++            ChatMessage::system("sys"),
++            user("first"),
++            ChatMessage::assistant("a1"),
++            user("second"),
++            ChatMessage::assistant("a2"),
++            user("third"),
++        ];
++        let before: Vec<String> = messages.iter().map(|m| m.content.clone()).collect();
++        let pins = vec![pin_with_anchor("doc:/a", "A", Some("second"))];
++        assert_eq!(render_pins(&pins, &mut messages), 1);
++        for (message, original) in messages.iter().zip(&before).take(3) {
++            assert_eq!(&message.content, original);
++        }
++        assert_eq!(
++            messages[3].content,
++            format!("second\n\n{}", pins[0].block())
++        );
++        assert_eq!(messages[5].content, "third");
++        assert_eq!(messages[0].content, "sys");
++    }
++
++    #[test]
++    fn sticky_render_skips_when_block_present() {
++        let pin = pin_with_anchor("doc:/a", "A", Some("q"));
++        let mut raw = vec![
++            user("q"),
++            ChatMessage::assistant("call"),
++            ChatMessage {
++                role: "tool".into(),
++                content: format!("output\n\n{}", pin.block()),
++            },
++        ];
++        assert_eq!(render_pins(std::slice::from_ref(&pin), &mut raw), 0);
++        assert_eq!(raw[0].content, "q");
++
++        // Native tool rows carry the result JSON-encoded.
++        let encoded = json!({ "tool_call_id": "1", "content": format!("x\n\n{}", pin.block()) });
++        let mut native = vec![
++            user("q"),
++            ChatMessage {
++                role: "tool".into(),
++                content: encoded.to_string(),
++            },
++        ];
++        assert_eq!(render_pins(std::slice::from_ref(&pin), &mut native), 0);
++
++        // A truncated delivery (closing tag lost) does not count as present.
++        let mut cut = vec![
++            user("q"),
++            ChatMessage {
++                role: "tool".into(),
++                content: pin.marker(),
++            },
++        ];
++        assert_eq!(render_pins(std::slice::from_ref(&pin), &mut cut), 1);
++    }
++
++    #[test]
++    fn sticky_render_falls_back_to_first_user_prompt() {
++        let mut messages = vec![
++            ChatMessage::system("sys"),
++            user("[Tool results] not a prompt"),
++            user("kept"),
++            user("later"),
++        ];
++        let pins = vec![
++            pin_with_anchor("doc:/b", "B", Some("trimmed away")),
++            pin_with_anchor("doc:/a", "A", None),
++        ];
++        assert_eq!(render_pins(&pins, &mut messages), 2);
++        assert_eq!(messages[1].content, "[Tool results] not a prompt");
++        assert_eq!(
++            messages[2].content,
++            format!("kept\n\n{}\n\n{}", pins[0].block(), pins[1].block())
++        );
++        assert_eq!(messages[3].content, "later");
++    }
++
++    #[test]
++    fn sticky_render_orders_by_anchor_position() {
++        let mut messages = vec![user("one"), user("two")];
++        let pins = vec![
++            pin_with_anchor("doc:/late", "L", Some("two")),
++            pin_with_anchor("doc:/early", "E", Some("one")),
++        ];
++        render_pins(&pins, &mut messages);
++        assert!(messages[0].content.ends_with(&pins[1].block()));
++        assert!(messages[1].content.ends_with(&pins[0].block()));
++    }
++
++    #[test]
++    fn sticky_anchor_ignores_tool_result_carriers() {
++        let history = vec![user("prompt"), user("[Tool results]\nx")];
++        assert_eq!(current_anchor(&history), Some(message_anchor("prompt")));
++        assert_eq!(current_anchor(&[ChatMessage::system("s")]), None);
++    }
++
++    #[test]
++    fn sticky_evicts_least_recently_touched() {
++        let mut set = PinSet::default();
++        for key in ["a", "b", "c"] {
++            set.upsert(pin_with_anchor(key, "xx", None));
++        }
++        set.touch("a");
++        let evicted = set.enforce_limits(2, 1000);
++        assert_eq!(evicted.len(), 1);
++        assert_eq!(evicted[0].key, "b");
++        assert!(set.get("a").is_some() && set.get("c").is_some());
++
++        let evicted = set.enforce_limits(5, 3);
++        assert_eq!(
++            evicted
++                .iter()
++                .map(|pin| pin.key.as_str())
++                .collect::<Vec<_>>(),
++            vec!["c"]
++        );
++        assert_eq!(set.total_chars(), 2);
++
++        // The most recent pin stays even when it alone is over the limit.
++        assert!(set.enforce_limits(0, 0).is_empty());
++        assert_eq!(set.pins.len(), 1);
++    }
++
++    #[test]
++    fn sticky_refresh_updates_changed_and_drops_missing() {
++        let tmp = TempDir::new().unwrap();
++        let doc_path = tmp.path().join("AGENTS.md");
++        std::fs::write(&doc_path, "v1").unwrap();
++        let gone_path = tmp.path().join("GONE.md");
++        std::fs::write(&gone_path, "gone").unwrap();
++
++        let mut set = PinSet::default();
++        set.upsert(Pin::doc(&doc_path, "v1", Some("old".into())));
++        set.upsert(Pin::doc(&gone_path, "gone", None));
++        set.upsert(Pin::skill("builtin", None, "body", None));
++        let old_sha = set.get(&doc_key(&doc_path)).unwrap().sha.clone();
++
++        assert!(!set.refresh(Some("new")));
++        assert_eq!(set.get(&doc_key(&doc_path)).unwrap().sha, old_sha);
++
++        std::fs::write(&doc_path, "v2").unwrap();
++        std::fs::remove_file(&gone_path).unwrap();
++        assert!(set.refresh(Some("new")));
++        let doc = set.get(&doc_key(&doc_path)).unwrap();
++        assert_ne!(doc.sha, old_sha);
++        assert!(doc.content.ends_with("\nv2"));
++        assert_eq!(doc.anchor.as_deref(), Some("new"));
++        assert!(set.get(&doc_key(&gone_path)).is_none());
++        assert_eq!(set.get("skill:builtin").unwrap().content, "body");
++    }
++
++    struct Repo {
++        _tmp: TempDir,
++        root: PathBuf,
++        repo: PathBuf,
++    }
++
++    fn repo_with_docs() -> Repo {
++        let tmp = TempDir::new().unwrap();
++        let root = std::fs::canonicalize(tmp.path()).unwrap();
++        let repo = root.join("someclaw");
++        std::fs::create_dir_all(&repo).unwrap();
++        std::fs::write(repo.join("AGENTS.md"), "repo rules").unwrap();
++        #[cfg(unix)]
++        std::os::unix::fs::symlink("AGENTS.md", repo.join("CLAUDE.md")).unwrap();
++        Repo {
++            _tmp: tmp,
++            root,
++            repo,
++        }
++    }
++
++    fn scope_for(root: &Path) -> PinHandle {
++        StickyScope::new(
++            StickySettings {
++                roots: vec![root.to_path_buf()],
++                files: vec!["AGENTS.md".into(), "MISSING.md".into()],
++                block_tools: vec!["file_write".into(), "file_edit".into()],
++                max_blocks: 5,
++                max_chars: 80_000,
++                home: None,
++                workspace_dir: root.to_path_buf(),
++            },
++            PinSet::default(),
++            true,
++        )
++    }
++
++    #[tokio::test]
++    async fn sticky_without_scope_is_a_no_op() {
++        let repo = repo_with_docs();
++        let args = json!({ "path": repo.repo.join("x.rs").display().to_string() });
++        assert!(before_tool_call("file_write", &args).is_none());
++        assert!(deliver_skill("s", None, "body", &[]).is_none());
++        let mut messages = vec![user("q")];
++        render_into(&mut messages);
++        assert_eq!(messages[0].content, "q");
++    }
++
++    #[tokio::test]
++    async fn sticky_file_write_blocked_once_then_executes() {
++        let repo = repo_with_docs();
++        let scope = scope_for(&repo.root);
++        let args = json!({ "path": repo.repo.join("new.rs").display().to_string() });
++        with_session_pins(Some(scope.clone()), async {
++            begin_iteration(&[user("edit it")], true);
++            let first = before_tool_call("file_write", &args).expect("doc loaded");
++            assert!(first.blocked);
++            let blocked = first.blocked_result().expect("held");
++            assert!(!blocked.success);
++            let error = blocked.error.unwrap();
++            assert!(error.starts_with("Not executed: loaded "));
++            assert!(error.contains("AGENTS.md first (below)"));
++            let mut output = format!("Error: {error}");
++            first.append_to(&mut output);
++            assert!(output.contains("repo docs: "));
++            assert!(output.contains("repo rules\n</pinned-context>"));
++
++            // Repeating the call: the doc is pinned, nothing new, it runs.
++            assert!(before_tool_call("file_write", &args).is_none());
++            assert!(before_tool_call("file_edit", &args).is_none());
++        })
++        .await;
++        let set = scope.snapshot();
++        assert_eq!(set.pins.len(), 1);
++        assert_eq!(set.pins[0].anchor, Some(message_anchor("edit it")));
++    }
++
++    #[tokio::test]
++    async fn sticky_non_block_tool_gets_docs_appended() {
++        let repo = repo_with_docs();
++        let scope = scope_for(&repo.root);
++        let command = format!("cd {} && git status", repo.repo.display());
++        with_session_pins(Some(scope.clone()), async {
++            let loaded =
++                before_tool_call("shell", &json!({ "command": command })).expect("doc loaded");
++            assert!(!loaded.blocked);
++            assert!(loaded.blocked_result().is_none());
++            let mut output = String::from("clean");
++            loaded.append_to(&mut output);
++            assert!(output.starts_with("clean\n\n<pinned-context key=\"doc:"));
++        })
++        .await;
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn sticky_skill_repo_docs_dedupe_with_tool_loaded_doc() {
++        let repo = repo_with_docs();
++        let scope = scope_for(&repo.root);
++        let claude = repo.repo.join("CLAUDE.md").display().to_string();
++        let missing = repo.repo.join("NOPE.md").display().to_string();
++        with_session_pins(Some(scope.clone()), async {
++            let args = json!({ "path": repo.repo.join("README.md").display().to_string() });
++            assert!(before_tool_call("file_read", &args).is_some());
++
++            let out = deliver_skill(
++                "someclaw",
++                None,
++                "---\nrepo_docs: x\n---\nskill body\n",
++                &[claude.clone(), missing.clone()],
++            )
++            .expect("scoped");
++            assert!(out.starts_with("<pinned-context key=\"skill:someclaw\" sha=\""));
++            assert!(out.contains("skill body\n</pinned-context>"));
++            assert!(out.contains(&format!("repo docs: {claude} (already loaded)")));
++            assert!(out.contains(&format!("repo docs: {missing} (not found)")));
++            assert_eq!(out.matches("<pinned-context").count(), 1);
++
++            // Re-reading re-delivers the skill and keeps one pin per key.
++            let again = deliver_skill("someclaw", None, "skill body v2", &[claude.clone()])
++                .expect("scoped");
++            assert!(again.contains("skill body v2"));
++        })
++        .await;
++        let set = scope.snapshot();
++        assert_eq!(set.pins.len(), 2);
++        assert_eq!(set.get("skill:someclaw").unwrap().content, "skill body v2");
++    }
++
++    #[tokio::test]
++    async fn sticky_skill_pins_new_repo_docs() {
++        let repo = repo_with_docs();
++        let scope = scope_for(&repo.root);
++        let agents = repo.repo.join("AGENTS.md").display().to_string();
++        with_session_pins(Some(scope.clone()), async {
++            let out = deliver_skill("s", None, "body", &[agents]).expect("scoped");
++            assert_eq!(out.matches("<pinned-context").count(), 2);
++            assert!(out.contains("repo rules\n</pinned-context>"));
++            // The repo is now loaded: a tool touch adds nothing.
++            let args = json!({ "path": repo.repo.join("x").display().to_string() });
++            assert!(before_tool_call("file_write", &args).is_none());
++        })
++        .await;
++    }
++
++    #[tokio::test]
++    async fn sticky_render_into_uses_scope_pins() {
++        let repo = repo_with_docs();
++        let scope = scope_for(&repo.root);
++        with_session_pins(Some(scope.clone()), async {
++            begin_iteration(&[user("q1")], true);
++            let args = json!({ "path": repo.repo.join("x").display().to_string() });
++            assert!(before_tool_call("file_read", &args).is_some());
++            // Next turn: the delivering tool row is gone from the request.
++            let mut request = vec![
++                ChatMessage::system("sys"),
++                user("q1"),
++                ChatMessage::assistant("done"),
++                user("q2"),
++            ];
++            render_into(&mut request);
++            assert!(
++                request[1]
++                    .content
++                    .starts_with("q1\n\n<pinned-context key=\"doc:")
++            );
++            assert_eq!(request[3].content, "q2");
++        })
++        .await;
++    }
++
++    #[tokio::test]
++    async fn sticky_subagent_gets_fresh_unpersisted_set() {
++        let repo = repo_with_docs();
++        let parent = scope_for(&repo.root);
++        let args = json!({ "path": repo.repo.join("x").display().to_string() });
++        with_session_pins(Some(parent.clone()), async {
++            assert!(before_tool_call("file_read", &args).is_some());
++            let child = child_scope().expect("parent scope active");
++            assert!(!child.persist);
++            assert!(child.snapshot().pins.is_empty());
++            with_session_pins(Some(child.clone()), async {
++                // The child loads the doc itself.
++                assert!(before_tool_call("file_read", &args).is_some());
++                deliver_skill("child-skill", None, "body", &[]).expect("child scope");
++            })
++            .await;
++            assert_eq!(child.snapshot().pins.len(), 2);
++        })
++        .await;
++        let parent_set = parent.snapshot();
++        assert_eq!(parent_set.pins.len(), 1);
++        assert!(parent_set.get("skill:child-skill").is_none());
++    }
++
++    #[test]
++    fn sticky_pins_json_roundtrip_and_disabled_config() {
++        let mut set = PinSet::default();
++        set.upsert(Pin::doc(
++            Path::new("/r/AGENTS.md"),
++            "rules",
++            Some("a".into()),
++        ));
++        set.upsert(Pin::skill("s", Some("/s/SKILL.md".into()), "body", None));
++        let json = serde_json::to_string(&set).unwrap();
++        let back: PinSet = serde_json::from_str(&json).unwrap();
++        assert_eq!(back, set);
++
++        let config = StickyContextConfig::default();
++        let handle = load_session_pins(None, "k", &config, Path::new("/w")).expect("enabled");
++        assert!(handle.to_json().is_none());
++        let disabled = StickyContextConfig {
++            enabled: false,
++            ..StickyContextConfig::default()
++        };
++        assert!(load_session_pins(None, "k", &disabled, Path::new("/w")).is_none());
++    }
++}
+diff --git a/crates/zeroclaw-runtime/src/agent/tool_execution.rs b/crates/zeroclaw-runtime/src/agent/tool_execution.rs
+index c7b87de..e8030b4 100644
+--- a/crates/zeroclaw-runtime/src/agent/tool_execution.rs
++++ b/crates/zeroclaw-runtime/src/agent/tool_execution.rs
+@@ -466,13 +466,22 @@ async fn execute_one_tool_with_provenance(
+         .filter(|_| tool.name() == crate::tools::SpawnSubagentTool::NAME)
+         .map(|tx| SubagentEventSink::new(event_call_id.clone(), tx.clone()));
+ 
++    // Repo docs this call needs first; a block tool is held until it reran.
++    let sticky = super::sticky_context::before_tool_call(tool.name(), &call_arguments);
++    let held = sticky
++        .as_ref()
++        .and_then(super::sticky_context::ToolCallPins::blocked_result);
++
+     let context = ToolExecutionContext::new(cancellation_token.cloned());
+     let execute = with_subagent_sink(
+         child_sink,
+         context.run(tool.execute_with_context(call_arguments.clone(), &context)),
+     )
+     .instrument(tool_span.clone());
+-    let tool_result = if let Some(model_switch_callback) = dispatch.model_switch_callback {
++    let executed = held.is_none();
++    let tool_result = if let Some(held) = held {
++        Ok(held)
++    } else if let Some(model_switch_callback) = dispatch.model_switch_callback {
+         scope_model_switch_state(Arc::clone(model_switch_callback), execute).await
+     } else {
+         execute.await
+@@ -484,7 +493,7 @@ async fn execute_one_tool_with_provenance(
+         return Err(ToolLoopCancelled.into());
+     }
+ 
+-    let outcome = {
++    let mut outcome = {
+         let _result_guard = tool_span.entered();
+         match tool_result {
+             Ok(r) => {
+@@ -655,6 +664,10 @@ async fn execute_one_tool_with_provenance(
+         }
+     };
+ 
++    if let (Some(sticky), Ok(out)) = (&sticky, &mut outcome) {
++        sticky.append_to(&mut out.output);
++    }
++
+     if let Ok(out) = &outcome {
+         let tool_result_event = || TurnEvent::ToolResult {
+             id: event_call_id.clone(),
+@@ -685,7 +698,7 @@ async fn execute_one_tool_with_provenance(
+ 
+     outcome.map(|outcome| CompletedToolExecution {
+         outcome,
+-        executed_tool_name: Some(tool.name().to_owned()),
++        executed_tool_name: executed.then(|| tool.name().to_owned()),
+     })
+ }
+ 
+diff --git a/crates/zeroclaw-runtime/src/agent/turn/mod.rs b/crates/zeroclaw-runtime/src/agent/turn/mod.rs
+index b7ef403..2eb45bf 100644
+--- a/crates/zeroclaw-runtime/src/agent/turn/mod.rs
++++ b/crates/zeroclaw-runtime/src/agent/turn/mod.rs
+@@ -1943,6 +1943,7 @@ async fn run_tool_call_loop_impl<'a>(
+         .collect();
+     for iteration in 0..max_iterations {
+         let mut has_new_user_input = iteration == 0;
++        crate::agent::sticky_context::begin_iteration(turn_state.history, iteration == 0);
+         // Re-resolved every iteration, against the tools callable *right now*.
+         //
+         // A step's scope is resolved by name, so it can only narrow tools that
+@@ -2180,12 +2181,14 @@ async fn run_tool_call_loop_impl<'a>(
+         // the newest `keep_tool_context_turns + 1` have lost their tool rows.
+         // The working history itself is untouched, so owners that persist it
+         // (channel cache, ACP transcript, CLI session file) keep every row.
+-        let collapsed = crate::agent::history_trim::collapse_tool_context_older_than(
++        let mut collapsed = crate::agent::history_trim::collapse_tool_context_older_than(
+             turn_state.history,
+             keep_tool_context_turns,
+             turn_state.crumb_present,
+             &known_tool_names,
+         );
++        // Pinned sticky context goes into the request copy only.
++        crate::agent::sticky_context::render_into(&mut collapsed.messages);
+         if iteration == 0 && collapsed.dropped_messages > 0 {
+             record_tool_context_collapse(&collapsed, keep_tool_context_turns, turn_id);
+         }
+diff --git a/crates/zeroclaw-runtime/src/skills/mod.rs b/crates/zeroclaw-runtime/src/skills/mod.rs
+index d44d36a..e7f045d 100644
+--- a/crates/zeroclaw-runtime/src/skills/mod.rs
++++ b/crates/zeroclaw-runtime/src/skills/mod.rs
+@@ -1694,6 +1694,11 @@ pub fn repo_docs_appendix(skill_markdown: &str) -> String {
+     out
+ }
+ 
++/// The `repo_docs` paths a SKILL.md declares, as written.
++pub fn repo_docs_paths(skill_markdown: &str) -> Vec<String> {
++    parse_skill_markdown(skill_markdown).meta.repo_docs
++}
++
+ /// [`repo_docs_appendix`] for a loaded skill, re-reading its SKILL.md.
+ fn skill_repo_docs_appendix(skill: &Skill) -> String {
+     skill
+diff --git a/crates/zeroclaw-runtime/src/tools/read_skill.rs b/crates/zeroclaw-runtime/src/tools/read_skill.rs
+index f8bdc63..e94c570 100644
+--- a/crates/zeroclaw-runtime/src/tools/read_skill.rs
++++ b/crates/zeroclaw-runtime/src/tools/read_skill.rs
+@@ -90,9 +90,12 @@ impl Tool for ReadSkillTool {
+         };
+ 
+         if let Some(source) = crate::skills::builtin_skill_source(skill) {
++            let output =
++                crate::agent::sticky_context::deliver_skill(&skill.name, None, source, &[])
++                    .unwrap_or_else(|| source.to_string());
+             return Ok(ToolResult {
+                 success: true,
+-                output: source.into(),
++                output: output.into(),
+                 error: None,
+             });
+         }
+@@ -114,7 +117,16 @@ impl Tool for ReadSkillTool {
+                     .extension()
+                     .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+                 if markdown {
+-                    output.push_str(&crate::skills::repo_docs_appendix(&output));
++                    let repo_docs = crate::skills::repo_docs_paths(&output);
++                    match crate::agent::sticky_context::deliver_skill(
++                        &skill.name,
++                        Some(location.as_path()),
++                        &output,
++                        &repo_docs,
++                    ) {
++                        Some(pinned) => output = pinned,
++                        None => output.push_str(&crate::skills::repo_docs_appendix(&output)),
++                    }
+                 }
+                 Ok(ToolResult {
+                     success: true,
+diff --git a/crates/zeroclaw-runtime/src/tools/spawn_subagent.rs b/crates/zeroclaw-runtime/src/tools/spawn_subagent.rs
+index 64f24a3..58c8bb0 100644
+--- a/crates/zeroclaw-runtime/src/tools/spawn_subagent.rs
++++ b/crates/zeroclaw-runtime/src/tools/spawn_subagent.rs
+@@ -366,7 +366,7 @@ impl Tool for SpawnSubagentTool {
+         // sources would not have returned.
+         let bound = self.capabilities.get().cloned();
+         let config = (*config).clone();
+-        let run_result = Box::pin(scope!(
++        let run_future = Box::pin(scope!(
+             agent_alias: parent_alias,
+             session_key: run_id,
+             =>
+@@ -410,7 +410,12 @@ impl Tool for SpawnSubagentTool {
+                     }
+                 }
+             }
+-        ))
++        ));
++        // The child collects its own pins and never touches the parent's.
++        let run_result = crate::agent::sticky_context::with_session_pins(
++            crate::agent::sticky_context::child_scope(),
++            run_future,
++        )
+         .await;
+ 
+         // EPIC-A supervision: mirror the subagent's terminal state into the control-plane.
+-- 
+2.56.1
+

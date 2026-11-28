@@ -1,7 +1,7 @@
-From 30ecca608aff13b0e58016ae7e33b084654afd14 Mon Sep 17 00:00:00 2001
+From e34fcc19fce787dca9f4d92a1292095ecd8d510d Mon Sep 17 00:00:00 2001
 From: Rocky <rocky@zeroclaw>
 Date: Sun, 15 Nov 2026 21:51:16 +0000
-Subject: [PATCH] feat(gateway): stream spawn_subagent steps on /ws/chat
+Subject: [PATCH 6/9] feat(gateway): stream spawn_subagent steps on /ws/chat
 
 A spawn_subagent call made by a turn that streams events now shows the
 subagent's run live on the parent's stream. Tool dispatch scopes a
@@ -24,10 +24,10 @@ child's behaviour and its result to the parent are untouched.
  create mode 100644 crates/zeroclaw-runtime/src/agent/subagent_events.rs
 
 diff --git a/crates/zeroclaw-api/src/agent.rs b/crates/zeroclaw-api/src/agent.rs
-index 8823a9e..62e904a 100644
+index 2e6937f..b64ec96 100644
 --- a/crates/zeroclaw-api/src/agent.rs
 +++ b/crates/zeroclaw-api/src/agent.rs
-@@ -91,6 +91,20 @@ pub enum BudgetWarningPeriod {
+@@ -93,6 +93,20 @@ pub enum BudgetWarningPeriod {
      Month,
  }
  
@@ -48,7 +48,7 @@ index 8823a9e..62e904a 100644
  #[non_exhaustive]
  #[derive(Debug, Clone)]
  pub enum TurnEvent {
-@@ -143,6 +157,14 @@ pub enum TurnEvent {
+@@ -145,6 +159,14 @@ pub enum TurnEvent {
          choices: Vec<String>,
          timeout_secs: u64,
      },
@@ -64,10 +64,10 @@ index 8823a9e..62e904a 100644
      /// the configured turn limit. Surfaces a user-visible "context was cut
      /// here" marker so trimming is never silent. Emitted whenever a trim occurs.
 diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
-index e5cda5a..33398ce 100644
+index a88cdf5..62d0de1 100644
 --- a/crates/zeroclaw-gateway/src/ws.rs
 +++ b/crates/zeroclaw-gateway/src/ws.rs
-@@ -1418,6 +1418,45 @@ fn refresh_history_if_advanced(
+@@ -1635,6 +1635,45 @@ fn refresh_history_if_advanced(
  }
  
  /// The `history_trimmed` frame for a trim notice, or `None` for any other event.
@@ -113,7 +113,7 @@ index e5cda5a..33398ce 100644
  fn history_trimmed_frame_for(event: zeroclaw_api::agent::TurnEvent) -> Option<serde_json::Value> {
      let zeroclaw_api::agent::TurnEvent::HistoryTrimmed {
          dropped_messages,
-@@ -2282,13 +2321,13 @@ async fn process_chat_message(
+@@ -2540,13 +2579,13 @@ async fn process_chat_message(
                                      TurnEvent::Thinking { delta } => {
                                          serde_json::json!({ "type": "thinking", "content": delta })
                                      }
@@ -133,7 +133,7 @@ index e5cda5a..33398ce 100644
                                      }
                                      TurnEvent::ApprovalRequest {
                                          request_id,
-@@ -4360,6 +4399,67 @@ data: {{\"type\":\"message_stop\"}}\n\n"
+@@ -5483,6 +5522,67 @@ data: {\"type\":\"message_stop\"}\n\n",
          );
      }
  
@@ -202,7 +202,7 @@ index e5cda5a..33398ce 100644
      fn restore_trim_uses_live_history_trimmed_frame_shape() {
          let frame = history_trimmed_frame_for(zeroclaw_api::agent::TurnEvent::HistoryTrimmed {
 diff --git a/crates/zeroclaw-runtime/src/agent/mod.rs b/crates/zeroclaw-runtime/src/agent/mod.rs
-index 956fced..2b88592 100644
+index 2295ff1..e4ba6ae 100644
 --- a/crates/zeroclaw-runtime/src/agent/mod.rs
 +++ b/crates/zeroclaw-runtime/src/agent/mod.rs
 @@ -18,6 +18,7 @@ pub mod personality;
@@ -279,10 +279,10 @@ index 0000000..1b11e5d
 +    }
 +}
 diff --git a/crates/zeroclaw-runtime/src/agent/tool_execution.rs b/crates/zeroclaw-runtime/src/agent/tool_execution.rs
-index aa587c4..bcb3678 100644
+index cd9d084..c7b87de 100644
 --- a/crates/zeroclaw-runtime/src/agent/tool_execution.rs
 +++ b/crates/zeroclaw-runtime/src/agent/tool_execution.rs
-@@ -15,6 +15,7 @@ use zeroclaw_api::tool::{ToolExecutionCancelled, ToolExecutionContext};
+@@ -14,6 +14,7 @@ use zeroclaw_api::tool::{ToolExecutionCancelled, ToolExecutionContext};
  
  // Items that still live in `loop_` — import via the parent module.
  use super::loop_::{ParsedToolCall, ToolLoopCancelled, is_tool_loop_cancelled, scrub_credentials};
@@ -290,7 +290,7 @@ index aa587c4..bcb3678 100644
  use super::turn::{ModelSwitchCallback, TurnMeta, scope_model_switch_state};
  
  // ── Helpers ──────────────────────────────────────────────────────────────
-@@ -276,20 +277,30 @@ pub(crate) async fn execute_one_tool(
+@@ -447,20 +448,30 @@ async fn execute_one_tool_with_provenance(
          .clone()
          .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
  
@@ -331,7 +331,7 @@ index aa587c4..bcb3678 100644
      let tool_result = if let Some(model_switch_callback) = dispatch.model_switch_callback {
          scope_model_switch_state(Arc::clone(model_switch_callback), execute).await
      } else {
-@@ -473,20 +484,22 @@ pub(crate) async fn execute_one_tool(
+@@ -644,20 +655,22 @@ async fn execute_one_tool_with_provenance(
          }
      };
  
@@ -368,7 +368,7 @@ index aa587c4..bcb3678 100644
      }
  
      // After the ToolResult card closes, publish the plan if this was a
-@@ -672,6 +685,7 @@ mod tests {
+@@ -836,6 +849,7 @@ mod tests {
      use std::sync::{Arc, Mutex};
      use std::time::Duration;
      use tokio_util::sync::CancellationToken;
@@ -376,7 +376,7 @@ index aa587c4..bcb3678 100644
      use zeroclaw_api::tool::{Tool, ToolExecutionContext};
  
      /// Minimal tool that records invocations. Used to verify that the
-@@ -1083,6 +1097,200 @@ mod tests {
+@@ -1248,6 +1262,200 @@ mod tests {
          }
      }
  
@@ -578,7 +578,7 @@ index aa587c4..bcb3678 100644
          crate::agent::turn::TurnMeta {
              parent_agent_alias: None,
 diff --git a/crates/zeroclaw-runtime/src/tools/spawn_subagent.rs b/crates/zeroclaw-runtime/src/tools/spawn_subagent.rs
-index bd98698..49f5e30 100644
+index 1b77bbe..64f24a3 100644
 --- a/crates/zeroclaw-runtime/src/tools/spawn_subagent.rs
 +++ b/crates/zeroclaw-runtime/src/tools/spawn_subagent.rs
 @@ -12,6 +12,7 @@ use anyhow::Result;
@@ -589,7 +589,7 @@ index bd98698..49f5e30 100644
  use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
  use zeroclaw_config::schema::Config;
  use zeroclaw_log::scope;
-@@ -275,6 +276,15 @@ impl Tool for SpawnSubagentTool {
+@@ -351,6 +352,15 @@ impl Tool for SpawnSubagentTool {
                  .await;
          }
  
@@ -602,10 +602,10 @@ index bd98698..49f5e30 100644
 +            .await;
 +        }
 +
-         let run_result = Box::pin(scope!(
-             agent_alias: parent_alias,
-             session_key: run_id,
-@@ -316,6 +326,16 @@ impl Tool for SpawnSubagentTool {
+         // A bound parent passes its capabilities and principal to the child,
+         // so the child cannot reach a provider or memory store the parent's
+         // sources would not have returned.
+@@ -423,6 +433,16 @@ impl Tool for SpawnSubagentTool {
                  .await;
          }
  
@@ -622,7 +622,7 @@ index bd98698..49f5e30 100644
          match run_result {
              Ok(response) => Ok(ToolResult {
                  success: true,
-@@ -474,6 +494,46 @@ mod tests {
+@@ -638,6 +658,46 @@ mod tests {
          );
      }
  

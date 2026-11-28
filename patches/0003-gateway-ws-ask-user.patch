@@ -1,7 +1,7 @@
-From e33c367766af1d58ce605bf189660d23af746196 Mon Sep 17 00:00:00 2001
+From 472d34bca464f2dd1283a39adf6a625672deba87 Mon Sep 17 00:00:00 2001
 From: Rocky <rocky@zeroclaw>
 Date: Mon, 9 Nov 2026 20:17:20 +0000
-Subject: [PATCH] feat(gateway): ask_user over /ws/chat
+Subject: [PATCH 3/9] feat(gateway): ask_user over /ws/chat
 
 WsApprovalChannel answers ask_user (free-form and choices) through the
 connected client instead of failing: it emits an ask_user frame
@@ -13,16 +13,16 @@ channels without a send+listen flow.
  crates/zeroclaw-api/src/agent.rs              |   9 +
  crates/zeroclaw-api/src/channel.rs            |  12 ++
  crates/zeroclaw-channels/src/paced_channel.rs |   4 +
- crates/zeroclaw-gateway/src/ws.rs             | 106 +++++++----
+ crates/zeroclaw-gateway/src/ws.rs             | 102 ++++++++---
  crates/zeroclaw-gateway/src/ws_approval.rs    | 165 +++++++++++++++++-
  crates/zeroclaw-tools/src/ask_user.rs         |  41 ++++-
- 6 files changed, 295 insertions(+), 42 deletions(-)
+ 6 files changed, 293 insertions(+), 40 deletions(-)
 
 diff --git a/crates/zeroclaw-api/src/agent.rs b/crates/zeroclaw-api/src/agent.rs
-index f99d6eb..8823a9e 100644
+index b5a4ef1..2e6937f 100644
 --- a/crates/zeroclaw-api/src/agent.rs
 +++ b/crates/zeroclaw-api/src/agent.rs
-@@ -134,6 +134,15 @@ pub enum TurnEvent {
+@@ -136,6 +136,15 @@ pub enum TurnEvent {
          /// How long the channel will wait before auto-denying.
          timeout_secs: u64,
      },
@@ -77,7 +77,7 @@ index f24481b..6999d82 100644
          &self,
          question: &str,
 diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
-index 029f040..6633f49 100644
+index 44075a9..19ae986 100644
 --- a/crates/zeroclaw-gateway/src/ws.rs
 +++ b/crates/zeroclaw-gateway/src/ws.rs
 @@ -8,7 +8,9 @@ use super::{
@@ -89,9 +89,9 @@ index 029f040..6633f49 100644
 +    PendingApprovals, WsApprovalChannel, new_pending_approvals, resolve_answer, resolve_approval,
 +};
  use axum::{
+     Extension,
      extract::{
-         Query, State, WebSocketUpgrade,
-@@ -1007,14 +1009,18 @@ async fn handle_socket(
+@@ -1165,14 +1167,18 @@ async fn handle_socket(
                          let _ = sender.send(Message::Text(err.to_string().into())).await;
                          continue;
                      }
@@ -113,7 +113,7 @@ index 029f040..6633f49 100644
                  if msg_type != "message" {
                      let err = serde_json::json!({
                          "type": "error",
-@@ -2068,12 +2074,30 @@ async fn process_chat_message(
+@@ -2332,12 +2338,30 @@ async fn process_chat_message(
                                          if request_id.is_empty() || decision.is_none() {
                                              continue;
                                          }
@@ -132,7 +132,7 @@ index 029f040..6633f49 100644
 +                                                "message": "ask_user_response requires request_id and answer (string)",
 +                                                "code": "INVALID_ASK_USER_RESPONSE"
 +                                            });
-+                                            let _ = sender.send(Message::Text(err.to_string().into())).await;
++                                            send_to_viewer!(Message::Text(err.to_string().into()));
 +                                            continue;
 +                                        };
 +                                        if !resolve_answer(pending_approvals, request_id, answer.to_string()) {
@@ -141,13 +141,13 @@ index 029f040..6633f49 100644
 +                                                "message": format!("no pending ask_user question {request_id} (answered, timed out or unknown)"),
 +                                                "code": "ASK_USER_NOT_PENDING"
 +                                            });
-+                                            let _ = sender.send(Message::Text(err.to_string().into())).await;
++                                            send_to_viewer!(Message::Text(err.to_string().into()));
 +                                        }
 +                                    }
                                      Some("message") => {
                                          let content = parsed["content"].as_str().unwrap_or("").to_string();
                                          if content.is_empty() {
-@@ -2110,30 +2134,50 @@ async fn process_chat_message(
+@@ -2374,28 +2398,48 @@ async fn process_chat_message(
                              }
                              approval = approval_event_rx.recv() => {
                                  let Some(event) = approval else { continue };
@@ -186,9 +186,7 @@ index 029f040..6633f49 100644
 -                                        "arguments_summary": arguments_summary,
 -                                        "timeout_secs": timeout_secs,
 -                                    });
--                                    if sender.send(Message::Text(frame.to_string().into())).await.is_err() {
--                                        detach_mid_turn(session_key, &turn_id, pending_approvals);
--                                        client_gone = true;
+-                                    send_to_viewer!(Message::Text(frame.to_string().into()));
 +                                    TurnEvent::AskUser {
 +                                        request_id,
 +                                        question,
@@ -203,7 +201,7 @@ index 029f040..6633f49 100644
 +                                            "timeout_secs": timeout_secs,
 +                                        });
 +                                        (request_id, frame)
-                                     }
++                                    }
 +                                    _ => continue,
 +                                };
 +                                if client_gone {
@@ -213,14 +211,12 @@ index 029f040..6633f49 100644
 +                                    // not at the timeout.
 +                                    drop(pending_approvals.lock().remove(&request_id));
 +                                    continue;
-+                                }
-+                                if sender.send(Message::Text(frame.to_string().into())).await.is_err() {
-+                                    detach_mid_turn(session_key, &turn_id, pending_approvals);
-+                                    client_gone = true;
                                  }
++                                send_to_viewer!(Message::Text(frame.to_string().into()));
                              }
                              _ = tick_websocket_ping(ping_interval), if !client_gone => {
-@@ -4850,7 +4894,9 @@ data: {{\"type\":\"message_stop\"}}\n\n"
+                                 send_to_viewer!(Message::Ping(Vec::new().into()));
+@@ -5973,7 +6017,9 @@ data: {\"type\":\"message_stop\"}\n\n",
      fn detach_mid_turn_drops_parked_approvals_so_they_fail_closed() {
          let pending = new_pending_approvals();
          let (tx, rx) = tokio::sync::oneshot::channel::<ChannelApprovalResponse>();
@@ -489,5 +485,5 @@ index 814de60..e742a72 100644
  
          // Format and send the question
 -- 
-2.56.0
+2.56.1
 

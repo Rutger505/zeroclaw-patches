@@ -1,7 +1,7 @@
-From f2035f587ba33200266fc5e05b72ce7a5ba782fa Mon Sep 17 00:00:00 2001
+From a7a53125f8d1f75cd3ebe04951ba5e4ff3055d12 Mon Sep 17 00:00:00 2001
 From: Rocky <rocky@zeroclaw>
 Date: Mon, 16 Nov 2026 05:53:59 +0000
-Subject: [PATCH 7/7] fix(cli): exit quietly on a closed stdout pipe instead of
+Subject: [PATCH 7/9] fix(cli): exit quietly on a closed stdout pipe instead of
  aborting
 
 Rust ignores SIGPIPE, so a one-shot command whose stdout pipe closes
@@ -14,10 +14,10 @@ tools. Long-running commands keep SIGPIPE ignored.
  1 file changed, 44 insertions(+)
 
 diff --git a/src/main.rs b/src/main.rs
-index 9e5451f..3ec4eb8 100644
+index 8263121..4295aa9 100644
 --- a/src/main.rs
 +++ b/src/main.rs
-@@ -8987,6 +8987,45 @@ fn install_daemon_sigbus_reset() -> Result<()> {
+@@ -9104,6 +9104,45 @@ fn install_daemon_sigbus_reset() -> Result<()> {
      Ok(())
  }
  
@@ -63,7 +63,7 @@ index 9e5451f..3ec4eb8 100644
  fn main() -> Result<()> {
      let command = Cli::command();
  
-@@ -9553,6 +9592,11 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
+@@ -9670,6 +9709,11 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
          install_daemon_sigbus_reset()?;
      }
  

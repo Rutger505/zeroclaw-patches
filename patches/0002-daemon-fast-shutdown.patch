@@ -1,7 +1,7 @@
-From 6a4f449550a9556a8decd0cf4f73e944fe716766 Mon Sep 17 00:00:00 2001
+From 393f8573630a43a1252cd4894c2641a684322c63 Mon Sep 17 00:00:00 2001
 From: Rutger Pronk <rutger.pronk11@gmail.com>
 Date: Mon, 9 Nov 2026 09:39:14 +0000
-Subject: [PATCH] fix(daemon): stop within milliseconds on SIGTERM
+Subject: [PATCH 2/9] fix(daemon): stop within milliseconds on SIGTERM
 
 A daemon stop with a turn running hung until systemd's SIGKILL (90 s):
 the agent-lifecycle drain waited without limit for admitted agent work,
@@ -24,7 +24,7 @@ same process.
  2 files changed, 56 insertions(+), 10 deletions(-)
 
 diff --git a/crates/zeroclaw-runtime/src/daemon/mod.rs b/crates/zeroclaw-runtime/src/daemon/mod.rs
-index 1c2b2aa..6acd9ae 100644
+index c38754b..3c2c8bf 100644
 --- a/crates/zeroclaw-runtime/src/daemon/mod.rs
 +++ b/crates/zeroclaw-runtime/src/daemon/mod.rs
 @@ -755,7 +755,11 @@ pub async fn run_with_authority(
@@ -40,7 +40,7 @@ index 1c2b2aa..6acd9ae 100644
      let mut channels_handle: Option<JoinHandle<()>> = None;
  
      // Reload channel: gateway's /admin/reload writes here; our wait loop
-@@ -1416,13 +1420,24 @@ pub async fn run_with_authority(
+@@ -1461,13 +1465,24 @@ pub async fn run_with_authority(
      // Keep that supervisor out of the generic 500 ms component pool: its
      // internal absolute deadline is five seconds, and a reload may start a
      // replacement generation only after this owner has actually retired.
@@ -66,7 +66,7 @@ index 1c2b2aa..6acd9ae 100644
      let deadline = tokio::time::Instant::now() + GRACE_WINDOW;
      let mut remaining: Vec<JoinHandle<()>> = Vec::new();
      for mut handle in handles {
-@@ -1455,7 +1470,27 @@ pub async fn run_with_authority(
+@@ -1500,7 +1515,27 @@ pub async fn run_with_authority(
              .await;
          live_config_authority.take_process_ownership()
      } else {
@@ -95,7 +95,7 @@ index 1c2b2aa..6acd9ae 100644
          None
      };
  
-@@ -1703,8 +1738,13 @@ fn settle_exit_against_drain(exit: Result<DaemonExit>, drain: RpcDrain) -> Resul
+@@ -1750,8 +1785,13 @@ fn settle_exit_against_drain(exit: Result<DaemonExit>, drain: RpcDrain) -> Resul
  }
  
  const CHANNEL_SUPERVISOR_SHUTDOWN_GRACE: Duration = Duration::from_secs(6);
@@ -110,7 +110,7 @@ index 1c2b2aa..6acd9ae 100644
      let Some(mut handle) = handle else {
          return true;
      };
-@@ -1724,7 +1764,7 @@ async fn retire_channels_supervisor(handle: Option<JoinHandle<()>>) -> bool {
+@@ -1771,7 +1811,7 @@ async fn retire_channels_supervisor(handle: Option<JoinHandle<()>>) -> bool {
                  true
              }
          }
@@ -119,7 +119,7 @@ index 1c2b2aa..6acd9ae 100644
              handle.abort();
              let _ = handle.await;
              ::zeroclaw_log::record!(
-@@ -3238,7 +3278,7 @@ mod tests {
+@@ -3518,7 +3558,7 @@ mod tests {
          });
  
          assert!(
@@ -128,7 +128,7 @@ index 1c2b2aa..6acd9ae 100644
              "channel cleanup longer than the generic 500 ms grace must still retire cleanly"
          );
          assert!(
-@@ -3263,7 +3303,8 @@ mod tests {
+@@ -3543,7 +3583,8 @@ mod tests {
              std::future::pending::<()>().await;
          });
  
@@ -139,10 +139,10 @@ index 1c2b2aa..6acd9ae 100644
          assert!(
              dropped.load(std::sync::atomic::Ordering::SeqCst),
 diff --git a/src/main.rs b/src/main.rs
-index 3b8fd34..9e5451f 100644
+index 4cbc8fa..8263121 100644
 --- a/src/main.rs
 +++ b/src/main.rs
-@@ -9011,11 +9011,16 @@ fn main() -> Result<()> {
+@@ -9128,11 +9128,16 @@ fn main() -> Result<()> {
  /// abort the daemon. The size matches the 8 MiB main-thread stacks the
  /// workspace already requests via linker args on other targets.
  fn async_main(command: clap::Command) -> Result<()> {
@@ -163,5 +163,5 @@ index 3b8fd34..9e5451f 100644
  
  /// True when a desktop entry's `Name` deliberately identifies ZeroClaw: it is
 -- 
-2.56.0
+2.56.1
 

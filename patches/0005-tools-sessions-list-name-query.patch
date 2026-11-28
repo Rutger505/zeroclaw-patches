@@ -1,7 +1,7 @@
-From ae5ed1815895775b2845d24f041f7eb65ec8fc2f Mon Sep 17 00:00:00 2001
+From 97e6e7ff5987da66aa5b8c7c1b5e4398c20a20b7 Mon Sep 17 00:00:00 2001
 From: Rocky <rocky@zeroclaw>
 Date: Sat, 14 Nov 2026 18:08:12 +0000
-Subject: [PATCH 5/5] feat(tools): sessions_list shows session names and
+Subject: [PATCH 5/9] feat(tools): sessions_list shows session names and
  searches with query
 
 sessions_list prints each session's name (session_metadata.name, the
@@ -18,10 +18,10 @@ with a quote no longer breaks the whole MATCH.
  2 files changed, 154 insertions(+), 23 deletions(-)
 
 diff --git a/crates/zeroclaw-infra/src/session_sqlite.rs b/crates/zeroclaw-infra/src/session_sqlite.rs
-index e30bcd015..93c419133 100644
+index 86bcf8b..be8d5b9 100644
 --- a/crates/zeroclaw-infra/src/session_sqlite.rs
 +++ b/crates/zeroclaw-infra/src/session_sqlite.rs
-@@ -1524,21 +1524,24 @@ impl SessionBackend for SqliteSessionBackend {
+@@ -1741,21 +1741,24 @@ impl SessionBackend for SqliteSessionBackend {
          #[allow(clippy::cast_possible_wrap)]
          let limit = query.limit.unwrap_or(50) as i64;
  
@@ -52,7 +52,7 @@ index e30bcd015..93c419133 100644
              .collect::<Vec<_>>()
              .join(" OR ");
  
-@@ -1780,6 +1783,34 @@ mod tests {
+@@ -2067,6 +2070,34 @@ mod tests {
          assert_eq!(results[0].key, "code_chat");
      }
  
@@ -88,7 +88,7 @@ index e30bcd015..93c419133 100644
      fn fts5_update_trigger_syncs_index() {
          let tmp = TempDir::new().unwrap();
 diff --git a/crates/zeroclaw-tools/src/sessions.rs b/crates/zeroclaw-tools/src/sessions.rs
-index a8d15aec6..7be8da3cc 100644
+index f9bd145..7b46c71 100644
 --- a/crates/zeroclaw-tools/src/sessions.rs
 +++ b/crates/zeroclaw-tools/src/sessions.rs
 @@ -11,7 +11,7 @@ use zeroclaw_config::policy::ToolOperation;
@@ -110,7 +110,7 @@ index a8d15aec6..7be8da3cc 100644
  pub struct SessionsListTool {
      backend: Arc<dyn SessionBackend>,
      acp_sessions: Option<AcpSessionReadView>,
-@@ -282,7 +283,7 @@ impl Tool for SessionsListTool {
+@@ -287,7 +288,7 @@ impl Tool for SessionsListTool {
      }
  
      fn description(&self) -> &str {
@@ -119,7 +119,7 @@ index a8d15aec6..7be8da3cc 100644
      }
  
      fn parameters_schema(&self) -> serde_json::Value {
-@@ -292,6 +293,10 @@ impl Tool for SessionsListTool {
+@@ -297,6 +298,10 @@ impl Tool for SessionsListTool {
                  "limit": {
                      "type": "integer",
                      "description": "Max sessions to return (default: 50)"
@@ -130,7 +130,7 @@ index a8d15aec6..7be8da3cc 100644
                  }
              }
          })
-@@ -303,14 +308,25 @@ impl Tool for SessionsListTool {
+@@ -308,14 +313,25 @@ impl Tool for SessionsListTool {
              .get("limit")
              .and_then(serde_json::Value::as_u64)
              .map_or(50, |v| v as usize);
@@ -160,7 +160,7 @@ index a8d15aec6..7be8da3cc 100644
                  last_activity: meta.last_activity,
                  message_count: meta.message_count,
              })
-@@ -321,29 +337,45 @@ impl Tool for SessionsListTool {
+@@ -326,29 +342,45 @@ impl Tool for SessionsListTool {
          {
              let acp_ids = view.all_session_ids()?;
              metadata.retain(|entry| !acp_ids.contains(&entry.key));
@@ -216,7 +216,7 @@ index a8d15aec6..7be8da3cc 100644
                  meta.key, meta.channel, meta.message_count, meta.last_activity
              );
          }
-@@ -359,6 +391,7 @@ impl Tool for SessionsListTool {
+@@ -364,6 +396,7 @@ impl Tool for SessionsListTool {
  struct SessionListEntry {
      key: String,
      channel: String,
@@ -224,7 +224,7 @@ index a8d15aec6..7be8da3cc 100644
      last_activity: chrono::DateTime<chrono::Utc>,
      message_count: usize,
  }
-@@ -1294,6 +1327,73 @@ mod tests {
+@@ -1319,6 +1352,73 @@ mod tests {
          assert!(tool.parameters_schema()["properties"]["limit"].is_object());
      }
  

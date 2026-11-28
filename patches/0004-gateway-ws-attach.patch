@@ -1,8 +1,8 @@
-From 35d17f52e1c04bd4b8118b91e92bf35601327336 Mon Sep 17 00:00:00 2001
+From 06e96c87f094d56200ad6437cf6f6ff4b7e926f9 Mon Sep 17 00:00:00 2001
 From: Rocky <rocky@zeroclaw>
 Date: Tue, 10 Nov 2026 10:40:11 +0000
-Subject: [PATCH] feat(gateway): attach to a running /ws/chat turn from another
- socket
+Subject: [PATCH 4/9] feat(gateway): attach to a running /ws/chat turn from
+ another socket
 
 A turn's only live viewer is the socket that started it: after a client
 restart the turn keeps running but its steps are lost. Every frame a turn
@@ -20,10 +20,10 @@ running:false}.
  create mode 100644 crates/zeroclaw-gateway/src/ws_turn_watch.rs
 
 diff --git a/crates/zeroclaw-gateway/src/lib.rs b/crates/zeroclaw-gateway/src/lib.rs
-index 90512b6..8dca46b 100644
+index 130ee9e..df3d6cb 100644
 --- a/crates/zeroclaw-gateway/src/lib.rs
 +++ b/crates/zeroclaw-gateway/src/lib.rs
-@@ -56,6 +56,7 @@ mod webhook_ingress;
+@@ -62,6 +62,7 @@ mod webhook_ingress;
  pub mod ws;
  pub mod ws_approval;
  pub mod ws_sop_runs;
@@ -32,10 +32,10 @@ index 90512b6..8dca46b 100644
  use anyhow::{Context, Result};
  #[cfg(any(
 diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
-index 6633f49..e5cda5a 100644
+index 19ae986..a88cdf5 100644
 --- a/crates/zeroclaw-gateway/src/ws.rs
 +++ b/crates/zeroclaw-gateway/src/ws.rs
-@@ -892,6 +892,10 @@ async fn handle_socket(
+@@ -1035,6 +1035,10 @@ async fn handle_socket(
                          }
                      }
                  }
@@ -46,7 +46,7 @@ index 6633f49..e5cda5a 100644
              } else {
                  let unknown_type = parsed["type"].as_str().unwrap_or("unknown");
                  let err = serde_json::json!({
-@@ -1021,6 +1025,14 @@ async fn handle_socket(
+@@ -1179,6 +1183,14 @@ async fn handle_socket(
                      continue;
                  }
  
@@ -61,7 +61,7 @@ index 6633f49..e5cda5a 100644
                  if msg_type != "message" {
                      let err = serde_json::json!({
                          "type": "error",
-@@ -1477,6 +1489,68 @@ fn detach_mid_turn(session_key: &str, turn_id: &str, pending_approvals: &Pending
+@@ -1694,6 +1706,68 @@ fn detach_mid_turn(session_key: &str, turn_id: &str, pending_approvals: &Pending
      drop(parked);
  }
  
@@ -130,7 +130,7 @@ index 6633f49..e5cda5a 100644
  fn has_assistant_chat_message(messages: &[zeroclaw_providers::ConversationMessage]) -> bool {
      messages.iter().any(|message| {
          matches!(
-@@ -1929,6 +2003,8 @@ async fn process_chat_message(
+@@ -2148,6 +2222,8 @@ async fn process_chat_message(
      if let Some(ref backend) = state.session_backend {
          let _ = backend.set_session_state(session_key, "running", Some(&turn_id));
      }
@@ -139,15 +139,15 @@ index 6633f49..e5cda5a 100644
  
      // ── Cancellation token lifecycle ─────────────────────────────
      // Create a token before the turn starts so the abort endpoint
-@@ -2175,6 +2251,7 @@ async fn process_chat_message(
+@@ -2439,6 +2515,7 @@ async fn process_chat_message(
                                      drop(pending_approvals.lock().remove(&request_id));
                                      continue;
                                  }
 +                                turn_watch.record(&frame);
-                                 if sender.send(Message::Text(frame.to_string().into())).await.is_err() {
-                                     detach_mid_turn(session_key, &turn_id, pending_approvals);
-                                     client_gone = true;
-@@ -2261,6 +2338,7 @@ async fn process_chat_message(
+                                 send_to_viewer!(Message::Text(frame.to_string().into()));
+                             }
+                             _ = tick_websocket_ping(ping_interval), if !client_gone => {
+@@ -2519,6 +2596,7 @@ async fn process_chat_message(
                                      }),
                                      _ => continue,
                                  };
@@ -155,7 +155,7 @@ index 6633f49..e5cda5a 100644
                                  if client_gone {
                                      continue;
                                  }
-@@ -2333,6 +2411,7 @@ async fn process_chat_message(
+@@ -2588,6 +2666,7 @@ async fn process_chat_message(
  
          // Inform the client the turn was aborted
          let aborted = serde_json::json!({ "type": "aborted" });
@@ -163,7 +163,7 @@ index 6633f49..e5cda5a 100644
          let _ = sender.send(Message::Text(aborted.to_string().into())).await;
  
          if let Some(ref backend) = state.session_backend
-@@ -2513,6 +2592,7 @@ async fn process_chat_message(
+@@ -2768,6 +2847,7 @@ async fn process_chat_message(
              let safeguard_notice = outcome.safeguard_fallback.as_ref();
              let done = build_done_frame_json(&meta, &usage_by_provider_vec);
              for frame in success_terminal_ws_frames(safeguard_notice, done) {
@@ -171,7 +171,7 @@ index 6633f49..e5cda5a 100644
                  let _ = sender.send(Message::Text(frame.to_string().into())).await;
              }
  
-@@ -2573,6 +2653,7 @@ async fn process_chat_message(
+@@ -2828,6 +2908,7 @@ async fn process_chat_message(
              let user_message =
                  zeroclaw_runtime::agent::terminal_completion_error_message(&e.error, None);
              let err = send_ws_turn_failure(sender, &e.error, user_message.as_deref()).await;
@@ -179,7 +179,7 @@ index 6633f49..e5cda5a 100644
  
              // Broadcast error event
              let _ = state.event_tx.send(serde_json::json!({
-@@ -3544,6 +3625,75 @@ data: {{\"type\":\"message_stop\"}}\n\n"
+@@ -4667,6 +4748,75 @@ data: {\"type\":\"message_stop\"}\n\n",
          fixture.shutdown();
      }
  
@@ -439,5 +439,5 @@ index 0000000..328c748
 +    }
 +}
 -- 
-2.56.0
+2.56.1
 

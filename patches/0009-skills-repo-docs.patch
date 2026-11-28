@@ -1,4 +1,4 @@
-From bd43624c46532b82f9b123eb0b9606d870ad7ac4 Mon Sep 17 00:00:00 2001
+From b5c529833db002fd746badff51241c024dfd34fb Mon Sep 17 00:00:00 2001
 From: Rocky <rocky@zeroclaw>
 Date: Mon, 23 Nov 2026 22:08:39 +0000
 Subject: [PATCH 9/9] feat(skills): append repo_docs files to delivered skill
@@ -19,10 +19,10 @@ frontmatter keys are unchanged.
  2 files changed, 164 insertions(+), 7 deletions(-)
 
 diff --git a/crates/zeroclaw-runtime/src/skills/mod.rs b/crates/zeroclaw-runtime/src/skills/mod.rs
-index a7827fe..8039931 100644
+index 4c693aa..d44d36a 100644
 --- a/crates/zeroclaw-runtime/src/skills/mod.rs
 +++ b/crates/zeroclaw-runtime/src/skills/mod.rs
-@@ -392,6 +392,10 @@ struct SkillMarkdownMeta {
+@@ -409,6 +409,10 @@ struct SkillMarkdownMeta {
      slash_options: Vec<SkillSlashOption>,
      /// See [`Skill::always`]. Parsed from a top-level `always: true` key.
      always: bool,
@@ -33,7 +33,7 @@ index a7827fe..8039931 100644
  }
  
  fn default_version() -> String {
-@@ -1451,6 +1455,7 @@ fn parse_skill_markdown(content: &str) -> ParsedSkillMarkdown {
+@@ -1558,6 +1562,7 @@ fn parse_skill_markdown(content: &str) -> ParsedSkillMarkdown {
  fn parse_simple_frontmatter(s: &str) -> SkillMarkdownMeta {
      let mut meta = SkillMarkdownMeta::default();
      let mut collecting_tags = false;
@@ -41,7 +41,7 @@ index a7827fe..8039931 100644
      let mut collecting_multiline: Option<String> = None;
      let mut multiline_parts: Vec<String> = Vec::new();
  
-@@ -1494,6 +1499,16 @@ fn parse_simple_frontmatter(s: &str) -> SkillMarkdownMeta {
+@@ -1601,6 +1606,16 @@ fn parse_simple_frontmatter(s: &str) -> SkillMarkdownMeta {
              // Non-list-item line → stop collecting tags
              collecting_tags = false;
          }
@@ -58,7 +58,7 @@ index a7827fe..8039931 100644
          let Some((key, val)) = line.split_once(':') else {
              continue;
          };
-@@ -1511,6 +1526,19 @@ fn parse_simple_frontmatter(s: &str) -> SkillMarkdownMeta {
+@@ -1618,6 +1633,19 @@ fn parse_simple_frontmatter(s: &str) -> SkillMarkdownMeta {
              "version" => meta.version = Some(val.to_string()),
              "author" => meta.author = Some(val.to_string()),
              "always" => meta.always = val.eq_ignore_ascii_case("true"),
@@ -78,7 +78,7 @@ index a7827fe..8039931 100644
              "tags" => {
                  if val.is_empty() {
                      // YAML block list follows on subsequent lines
-@@ -1538,6 +1566,41 @@ fn parse_simple_frontmatter(s: &str) -> SkillMarkdownMeta {
+@@ -1645,6 +1673,41 @@ fn parse_simple_frontmatter(s: &str) -> SkillMarkdownMeta {
      meta
  }
  
@@ -120,9 +120,9 @@ index a7827fe..8039931 100644
  fn split_skill_frontmatter(content: &str) -> Option<(String, String)> {
      let normalized = content.replace("\r\n", "\n");
      let rest = normalized.strip_prefix("---\n")?;
-@@ -1718,8 +1781,15 @@ pub(crate) fn skills_to_prompt_with_mode_and_availability(
-         // always-injected skills; other instructions load through `read_skill`.
-         if (is_full || skill.always) && !skill.prompts.is_empty() {
+@@ -1841,8 +1904,15 @@ pub(crate) fn skills_to_prompt_with_mode_and_availability(
+         // compact mode or the built-in's canonical definition opts out.
+         if !loads_on_demand && !skill.prompts.is_empty() {
              let _ = writeln!(prompt, "    <instructions>");
 -            for instruction in &skill.prompts {
 -                write_xml_text_element(&mut prompt, 6, "instruction", instruction);
@@ -138,7 +138,7 @@ index a7827fe..8039931 100644
              }
              let _ = writeln!(prompt, "    </instructions>");
          }
-@@ -3446,6 +3516,85 @@ mod registry_tests {
+@@ -3569,6 +3639,85 @@ mod registry_tests {
          assert!(!SlashOptionKind::Integer.supports_length_bounds());
      }
  
@@ -225,10 +225,10 @@ index a7827fe..8039931 100644
      fn parse_simple_frontmatter_keeps_blank_line_in_block_scalar() {
          // A blank line is a paragraph break *inside* a YAML block scalar, not a
 diff --git a/crates/zeroclaw-runtime/src/tools/read_skill.rs b/crates/zeroclaw-runtime/src/tools/read_skill.rs
-index 180e89d..c2f0842 100644
+index e7cbd42..f8bdc63 100644
 --- a/crates/zeroclaw-runtime/src/tools/read_skill.rs
 +++ b/crates/zeroclaw-runtime/src/tools/read_skill.rs
-@@ -99,11 +99,19 @@ impl Tool for ReadSkillTool {
+@@ -109,11 +109,19 @@ impl Tool for ReadSkillTool {
          };
  
          match tokio::fs::read_to_string(location).await {

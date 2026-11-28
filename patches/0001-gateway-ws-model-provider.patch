@@ -1,7 +1,7 @@
-From b28528393d36e601740499998d5b969588ebe516 Mon Sep 17 00:00:00 2001
+From 9f179132862dd5e8deb39182da6a61ebda3b0ce6 Mon Sep 17 00:00:00 2001
 From: Rutger Pronk <rutger.pronk11@gmail.com>
 Date: Sun, 8 Nov 2026 18:54:46 +0000
-Subject: [PATCH] feat(gateway): per-session model_provider on /ws/chat
+Subject: [PATCH 1/9] feat(gateway): per-session model_provider on /ws/chat
 
 /ws/chat?model_provider=<family>.<alias> switches that connection's agent
 to a configured provider profile and its model, without touching config.
@@ -14,10 +14,10 @@ close code 1008.
  2 files changed, 54 insertions(+)
 
 diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
-index 66c51f7c5..029f0400c 100644
+index a198715..44075a9 100644
 --- a/crates/zeroclaw-gateway/src/ws.rs
 +++ b/crates/zeroclaw-gateway/src/ws.rs
-@@ -98,6 +98,10 @@ pub struct WsQuery {
+@@ -99,6 +99,10 @@ pub struct WsQuery {
      pub cwd: Option<String>,
      #[serde(default, alias = "workspaceDir", alias = "workspace_dir")]
      pub workspace_dir: Option<String>,
@@ -28,31 +28,31 @@ index 66c51f7c5..029f0400c 100644
  }
  
  fn extract_ws_token<'a>(headers: &'a HeaderMap, query_token: Option<&'a str>) -> Option<&'a str> {
-@@ -200,6 +204,7 @@ pub async fn handle_ws_chat(
-     let session_id = params.session_id;
-     let session_name = params.name;
-     let session_cwd = params.cwd.or(params.workspace_dir);
+@@ -261,6 +265,7 @@ pub async fn handle_ws_chat(
+         approval_subject: auth_subject,
+         session: session_watch,
+     };
 +    let session_model_provider = params.model_provider.filter(|s| !s.trim().is_empty());
      ws.on_upgrade(move |socket| {
          handle_socket(
              socket,
-@@ -208,6 +213,7 @@ pub async fn handle_ws_chat(
+@@ -269,6 +274,7 @@ pub async fn handle_ws_chat(
              session_id,
              session_name,
              session_cwd,
 +            session_model_provider,
-             auth_subject,
+             caller,
          )
      })
-@@ -475,6 +481,7 @@ async fn handle_socket(
+@@ -596,6 +602,7 @@ async fn handle_socket(
      session_id: Option<String>,
      session_name: Option<String>,
      session_cwd: Option<String>,
 +    session_model_provider: Option<String>,
-     // The transport-authenticated approval subject (paired-token hash), if the
-     // connection was authenticated. Threaded to SOP approval frames so a policied
-     // gate can be satisfied by an identified WS caller.
-@@ -741,6 +748,23 @@ async fn handle_socket(
+     caller: SocketCaller,
+ ) {
+     let SocketCaller {
+@@ -867,6 +874,23 @@ async fn handle_socket(
      // so this must stay `wss` or a single turn is split across two names.
      // The back-channel is registered under the same `wss` key below, which is
      // what lets ask_user/poll/escalate_to_human default to this conversation.
@@ -77,11 +77,11 @@ index 66c51f7c5..029f0400c 100644
      agent.set_memory_session_id(Some(memory_session_id));
      // How much of the persisted transcript this connection's history reflects.
 diff --git a/crates/zeroclaw-runtime/src/agent/agent.rs b/crates/zeroclaw-runtime/src/agent/agent.rs
-index 2727a63af..9669aae89 100644
+index 15f68e6..081c858 100644
 --- a/crates/zeroclaw-runtime/src/agent/agent.rs
 +++ b/crates/zeroclaw-runtime/src/agent/agent.rs
-@@ -3561,6 +3561,36 @@ impl Agent {
-         Ok(())
+@@ -4033,6 +4033,36 @@ impl Agent {
+         })
      }
  
 +    /// Per-session model override, e.g. gateway `/ws/chat?model_provider=<family>.<alias>`:
@@ -118,5 +118,5 @@ index 2727a63af..9669aae89 100644
          &mut self,
          current_effective_model: &str,
 -- 
-2.56.0
+2.56.1
 

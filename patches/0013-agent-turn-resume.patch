@@ -1,4 +1,4 @@
-From 55161b65cd03e25a28808fb1ac81ea9f49e36606 Mon Sep 17 00:00:00 2001
+From 1b7c1a22450e0b7273d1b5494422dbe3a10054ea Mon Sep 17 00:00:00 2001
 From: Rocky <rocky@zeroclaw>
 Date: Sun, 29 Nov 2026 15:37:01 +0000
 Subject: [PATCH] feat(agent): resume turns killed by a daemon restart;
@@ -25,8 +25,8 @@ channel interrupts on new messages.
  crates/zeroclaw-gateway/src/api.rs            |  85 ++
  crates/zeroclaw-gateway/src/dashboard_core.rs |  19 +
  crates/zeroclaw-gateway/src/lib.rs            |   5 +
- crates/zeroclaw-gateway/src/ws.rs             | 884 +++++++++++++++--
- crates/zeroclaw-gateway/src/ws_turn_watch.rs  | 135 ++-
+ crates/zeroclaw-gateway/src/ws.rs             | 887 +++++++++++++++--
+ crates/zeroclaw-gateway/src/ws_turn_watch.rs  | 155 ++-
  crates/zeroclaw-infra/src/lib.rs              |   8 +-
  crates/zeroclaw-infra/src/turn_journal.rs     | 901 ++++++++++++++++++
  crates/zeroclaw-runtime/src/agent/agent.rs    |   7 +-
@@ -34,7 +34,7 @@ channel interrupts on new messages.
  crates/zeroclaw-runtime/src/agent/turn/mod.rs |  19 +
  .../src/agent/turn_journal.rs                 | 725 ++++++++++++++
  crates/zeroclaw-runtime/src/daemon/mod.rs     |   5 +
- 14 files changed, 3092 insertions(+), 85 deletions(-)
+ 14 files changed, 3115 insertions(+), 85 deletions(-)
  create mode 100644 crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
  create mode 100644 crates/zeroclaw-infra/src/turn_journal.rs
  create mode 100644 crates/zeroclaw-runtime/src/agent/turn_journal.rs
@@ -645,7 +645,7 @@ index c57ed56..4de2fbb 100644
      // One accept loop for plain and TLS connections. Every connection
      // watches this gateway's stop and serves through `admission`, so after
 diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
-index ca7d5a8..5f3e087 100644
+index ca7d5a8..f6e4bed 100644
 --- a/crates/zeroclaw-gateway/src/ws.rs
 +++ b/crates/zeroclaw-gateway/src/ws.rs
 @@ -363,12 +363,15 @@ enum Sent {
@@ -1548,7 +1548,7 @@ index ca7d5a8..5f3e087 100644
  
      // The caller holds the session permit, which every gateway transcript
      // writer takes. A socket that connected while a detached turn was still
-@@ -2284,13 +2945,58 @@ async fn process_chat_message(
+@@ -2284,13 +2945,61 @@ async fn process_chat_message(
          "model": turn_model,
      }));
  
@@ -1575,6 +1575,7 @@ index ca7d5a8..5f3e087 100644
 +            steering: steering_tx.clone(),
 +            approvals: pending_approvals.clone(),
 +            attempt: spec.resume.as_ref().map_or(0, |pending| pending.attempt),
++            ready: std::sync::atomic::AtomicBool::new(spec.resume.is_none()),
 +        },
 +    );
 +    // Durable steps, so a daemon restart resumes this turn instead of losing
@@ -1608,10 +1609,12 @@ index ca7d5a8..5f3e087 100644
 +            &serde_json::json!({ "content": content }),
 +        ),
 +    };
++    // The journal is read: steering may reach the turn now.
++    turn_watch.open_inbox();
  
      // ── Cancellation token lifecycle ─────────────────────────────
      // Create a token before the turn starts so the abort endpoint
-@@ -2307,8 +3013,6 @@ async fn process_chat_message(
+@@ -2307,8 +3016,6 @@ async fn process_chat_message(
  
      // Channel for streaming turn events from the agent.
      let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<TurnEvent>(64);
@@ -1620,7 +1623,7 @@ index ca7d5a8..5f3e087 100644
  
      let content_owned = content.to_string();
      let session_key_owned = session_key.to_string();
-@@ -2357,7 +3061,11 @@ async fn process_chat_message(
+@@ -2357,7 +3064,11 @@ async fn process_chat_message(
                      ),
                  ),
              ));
@@ -1633,7 +1636,7 @@ index ca7d5a8..5f3e087 100644
      });
  
      // Drive both futures concurrently: the agent turn produces events
-@@ -2530,8 +3238,12 @@ async fn process_chat_message(
+@@ -2530,8 +3241,12 @@ async fn process_chat_message(
                                              send_to_viewer!(Message::Text(err.to_string().into()));
                                              continue;
                                          }
@@ -1647,7 +1650,7 @@ index ca7d5a8..5f3e087 100644
                                              Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                                                  let err = serde_json::json!({
                                                      "type": "error",
-@@ -2540,13 +3252,16 @@ async fn process_chat_message(
+@@ -2540,13 +3255,16 @@ async fn process_chat_message(
                                                  });
                                                  send_to_viewer!(Message::Text(err.to_string().into()));
                                              }
@@ -1670,7 +1673,7 @@ index ca7d5a8..5f3e087 100644
                                              }
                                          }
                                      }
-@@ -2699,6 +3414,11 @@ async fn process_chat_message(
+@@ -2699,6 +3417,11 @@ async fn process_chat_message(
      };
  
      let (result, client_gone) = tokio::join!(turn_fut, forward_fut);
@@ -1682,7 +1685,7 @@ index ca7d5a8..5f3e087 100644
  
      // ── Remove cancel token (turn finished) ──────────────────────
      remove_cancel_token_if_current(
-@@ -2948,6 +3668,10 @@ async fn process_chat_message(
+@@ -2948,6 +3671,10 @@ async fn process_chat_message(
              let safeguard_notice = outcome.safeguard_fallback.as_ref();
              let mut done = build_done_frame_json(&meta, &usage_by_provider_vec);
              usage_fold.insert_subagent_totals(&mut done);
@@ -1693,7 +1696,7 @@ index ca7d5a8..5f3e087 100644
              for frame in success_terminal_ws_frames(safeguard_notice, done) {
                  turn_watch.record(&frame);
                  let _ = sender.send(Message::Text(frame.to_string().into())).await;
-@@ -5070,8 +5794,8 @@ data: {\"type\":\"message_stop\"}\n\n",
+@@ -5070,8 +5797,8 @@ data: {\"type\":\"message_stop\"}\n\n",
          assert_eq!(head["running"], true, "{head}");
          assert!(head["turn_id"].as_str().is_some_and(|id| !id.is_empty()));
  
@@ -1705,10 +1708,10 @@ index ca7d5a8..5f3e087 100644
          assert_eq!(refused.last().unwrap()["code"], "ATTACHED_READ_ONLY");
  
 diff --git a/crates/zeroclaw-gateway/src/ws_turn_watch.rs b/crates/zeroclaw-gateway/src/ws_turn_watch.rs
-index 328c748..ff1361e 100644
+index 328c748..4d7ac5c 100644
 --- a/crates/zeroclaw-gateway/src/ws_turn_watch.rs
 +++ b/crates/zeroclaw-gateway/src/ws_turn_watch.rs
-@@ -5,13 +5,37 @@
+@@ -5,13 +5,42 @@
  //! sees its steps. Every frame a turn sends is also recorded here, so a new
  //! socket on the same session can send `{"type":"attach"}` and get the frames
  //! so far plus the rest live, ending with the terminal frame (`done`,
@@ -1721,6 +1724,7 @@ index 328c748..ff1361e 100644
 +use crate::ws_approval::PendingApprovals;
  use parking_lot::Mutex;
  use std::collections::HashMap;
++use std::sync::atomic::{AtomicBool, Ordering};
  use std::sync::{Arc, OnceLock};
  use tokio::sync::mpsc;
 +use zeroclaw_runtime::agent::SteeringInput;
@@ -1731,6 +1735,10 @@ index 328c748..ff1361e 100644
 +    pub approvals: PendingApprovals,
 +    /// 0 for a fresh turn, n for the n-th resume of a killed one.
 +    pub attempt: i64,
++    /// Steering goes to the turn only once it is open
++    /// ([`TurnRecorder::open_inbox`]): a resumed turn opens it after reading
++    /// its journal, so nothing reaches it twice.
++    pub ready: AtomicBool,
 +}
 +
 +/// What became of a steering message.
@@ -1748,7 +1756,7 @@ index 328c748..ff1361e 100644
  
  #[derive(Default)]
  struct Inner {
-@@ -23,6 +47,7 @@ struct Inner {
+@@ -23,6 +52,7 @@ struct Inner {
  struct TurnWatch {
      session_key: String,
      turn_id: String,
@@ -1756,7 +1764,7 @@ index 328c748..ff1361e 100644
      inner: Mutex<Inner>,
  }
  
-@@ -39,9 +64,19 @@ pub struct TurnRecorder(Arc<TurnWatch>);
+@@ -39,9 +69,19 @@ pub struct TurnRecorder(Arc<TurnWatch>);
  /// Start recording the turn `turn_id` on `session_key` (one turn per session:
  /// the session permit serializes them).
  pub fn start(session_key: &str, turn_id: &str) -> TurnRecorder {
@@ -1776,7 +1784,21 @@ index 328c748..ff1361e 100644
          inner: Mutex::new(Inner::default()),
      });
      registry()
-@@ -90,6 +125,8 @@ impl Drop for TurnRecorder {
+@@ -51,6 +91,13 @@ pub fn start(session_key: &str, turn_id: &str) -> TurnRecorder {
+ }
+ 
+ impl TurnRecorder {
++    /// Let steering reach the turn (see [`TurnInbox::ready`]).
++    pub fn open_inbox(&self) {
++        if let Some(inbox) = &self.0.inbox {
++            inbox.ready.store(true, Ordering::SeqCst);
++        }
++    }
++
+     /// A frame the turn sent (or would have sent) to its own socket.
+     pub fn record(&self, frame: &serde_json::Value) {
+         let mut inner = self.0.inner.lock();
+@@ -90,6 +137,8 @@ impl Drop for TurnRecorder {
  
  pub struct Attached {
      pub turn_id: String,
@@ -1785,7 +1807,7 @@ index 328c748..ff1361e 100644
      /// Frames the turn sent before the attach, streamed deltas merged.
      pub replay: Vec<serde_json::Value>,
      /// Frames after the attach; closed once the turn has ended.
-@@ -108,11 +145,54 @@ pub fn attach(session_key: &str) -> Option<Attached> {
+@@ -108,11 +157,55 @@ pub fn attach(session_key: &str) -> Option<Attached> {
      inner.watchers.push(tx);
      Some(Attached {
          turn_id: watch.turn_id.clone(),
@@ -1805,6 +1827,7 @@ index 328c748..ff1361e 100644
 +        .filter(|watch| !watch.inner.lock().ended);
 +    if let Some(watch) = live
 +        && let Some(inbox) = watch.inbox.as_ref()
++        && inbox.ready.load(Ordering::SeqCst)
 +    {
 +        let text = input.text().to_string();
 +        return match inbox.steering.try_send(input) {
@@ -1840,7 +1863,7 @@ index 328c748..ff1361e 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -148,6 +228,57 @@ mod tests {
+@@ -148,6 +241,64 @@ mod tests {
          assert!(attach("gw_watch_a").is_none(), "ended turn is gone");
      }
  
@@ -1854,8 +1877,15 @@ index 328c748..ff1361e 100644
 +                steering: tx,
 +                approvals: crate::ws_approval::new_pending_approvals(),
 +                attempt: 1,
++                ready: AtomicBool::new(false),
 +            },
 +        );
++        // Not open yet (a resume reading its journal): nothing reaches it.
++        assert_eq!(
++            steer("gw_steer_a", SteeringInput::new("early")),
++            SteerOutcome::NoTurn
++        );
++        rec.open_inbox();
 +        assert_eq!(attach("gw_steer_a").unwrap().attempt, 1);
 +        assert!(is_running("gw_steer_a"));
 +        assert!(approvals("gw_steer_a").is_some());

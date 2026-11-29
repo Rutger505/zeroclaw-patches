@@ -1,8 +1,8 @@
-From b7d0e1dd12bc298f2bf72ff86da7a42e81141e87 Mon Sep 17 00:00:00 2001
+From 9f4e9df6459a06e1e4d3cef4e0ea90d2e47e3e9b Mon Sep 17 00:00:00 2001
 From: Rocky <rocky@zeroclaw>
 Date: Sat, 28 Nov 2026 23:43:51 +0000
-Subject: [PATCH] feat(agent): sticky context: pinned skills and repo docs
- across turns
+Subject: [PATCH 10/10] feat(agent): sticky context: pinned skills and repo
+ docs across turns
 
 Skills delivered by read_skill (plus their repo_docs) and the AGENTS.md of
 any repo a tool call touches below ~/Source are pinned per session. The
@@ -22,7 +22,7 @@ the provider-bound copy only (never history, transcript or system prompt).
  .../zeroclaw-channels/src/orchestrator/mod.rs |   19 +
  crates/zeroclaw-config/src/policy.rs          |   34 +
  crates/zeroclaw-config/src/schema.rs          |   72 +
- crates/zeroclaw-gateway/src/ws.rs             |   32 +-
+ crates/zeroclaw-gateway/src/ws.rs             |   63 +-
  crates/zeroclaw-infra/src/session_backend.rs  |   11 +
  crates/zeroclaw-infra/src/session_sqlite.rs   |   55 +-
  crates/zeroclaw-runtime/src/agent/mod.rs      |    1 +
@@ -32,7 +32,7 @@ the provider-bound copy only (never history, transcript or system prompt).
  crates/zeroclaw-runtime/src/skills/mod.rs     |    5 +
  .../zeroclaw-runtime/src/tools/read_skill.rs  |   16 +-
  .../src/tools/spawn_subagent.rs               |    9 +-
- 13 files changed, 1857 insertions(+), 12 deletions(-)
+ 13 files changed, 1874 insertions(+), 26 deletions(-)
  create mode 100644 crates/zeroclaw-runtime/src/agent/sticky_context.rs
 
 diff --git a/crates/zeroclaw-channels/src/orchestrator/mod.rs b/crates/zeroclaw-channels/src/orchestrator/mod.rs
@@ -236,7 +236,7 @@ index 84595eb..75cbaf3 100644
              pre_override_snapshots: std::collections::HashMap::new(),
              onepassword_reference_snapshots: std::collections::HashMap::new(),
 diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
-index a469b56..1b125d1 100644
+index a469b56..bdc57fc 100644
 --- a/crates/zeroclaw-gateway/src/ws.rs
 +++ b/crates/zeroclaw-gateway/src/ws.rs
 @@ -2312,6 +2312,17 @@ async fn process_chat_message(
@@ -257,27 +257,52 @@ index a469b56..1b125d1 100644
      // The shared Agent turn boundary owns safeguard attribution and returns it
      // alongside the undecorated transcript. This transport only renders the
      // typed result as a standalone WS frame.
-@@ -2326,7 +2337,7 @@ async fn process_chat_message(
+@@ -2326,24 +2337,27 @@ async fn process_chat_message(
              model = %turn_model,
              channel = WS_CHANNEL_KEY,
          );
 -        zeroclaw_runtime::agent::loop_::scope_session_key(
-+        let scoped = zeroclaw_runtime::agent::loop_::scope_session_key(
-             Some(session_key_owned.clone()),
-             zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
-                 turn_usage.clone(),
-@@ -2342,8 +2353,8 @@ async fn process_chat_message(
-                         .instrument(span),
+-            Some(session_key_owned.clone()),
+-            zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
+-                turn_usage.clone(),
+-                zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+-                    cost_tracking_context.clone(),
+-                    agent
+-                        .turn_streamed_with_steering_state(
+-                            &content_owned,
+-                            event_tx,
+-                            Some(cancel_token.as_ref().clone()),
+-                            Some(&mut steering_rx),
+-                        )
+-                        .instrument(span),
++        // Boxed as dyn: the extra pin scope otherwise overflows the
++        // `Send` check of the on_upgrade future (E0275).
++        let scoped: std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send + '_>> =
++            Box::pin(zeroclaw_runtime::agent::loop_::scope_session_key(
++                Some(session_key_owned.clone()),
++                zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
++                    turn_usage.clone(),
++                    zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
++                        cost_tracking_context.clone(),
++                        agent
++                            .turn_streamed_with_steering_state(
++                                &content_owned,
++                                event_tx,
++                                Some(cancel_token.as_ref().clone()),
++                                Some(&mut steering_rx),
++                            )
++                            .instrument(span),
++                    ),
                  ),
-             ),
+-            ),
 -        )
 -        .await
-+        );
++            ));
 +        zeroclaw_runtime::agent::sticky_context::with_session_pins(turn_pins, scoped).await
      });
  
      // Drive both futures concurrently: the agent turn produces events
-@@ -2735,6 +2746,11 @@ async fn process_chat_message(
+@@ -2735,6 +2749,11 @@ async fn process_chat_message(
                  &durable,
                  crumb,
              );
@@ -289,7 +314,7 @@ index a469b56..1b125d1 100644
              *persisted_watermark = PersistedWatermark {
                  generation: state.session_queue.advance_generation(session_key),
                  len: durable.len(),
-@@ -2792,6 +2808,11 @@ async fn process_chat_message(
+@@ -2792,6 +2811,11 @@ async fn process_chat_message(
                  persist_agent_conversation_state(backend.as_ref(), session_key, agent);
                  *persisted_watermark =
                      note_own_transcript_write(&state.session_queue, session_key, agent);
@@ -301,7 +326,7 @@ index a469b56..1b125d1 100644
              }
  
              // Fire-and-forget memory consolidation so facts from WS sessions
-@@ -2971,6 +2992,11 @@ async fn process_chat_message(
+@@ -2971,6 +2995,11 @@ async fn process_chat_message(
                  persist_agent_conversation_state(backend.as_ref(), session_key, agent);
                  *persisted_watermark =
                      note_own_transcript_write(&state.session_queue, session_key, agent);

@@ -27,7 +27,7 @@ Items
 Stays in someclaw: titles, pairing, search, drafts, archive, unread, previews, per-chat model (0001), ask_user routing (0003), attach (0004), holding sockets.
 
 Status
-- [x] 0 upgrade (v0.9.0)  - [x] 1 built (0010)  - [ ] 1 live (homelab-infrastructure#125 bumps p3; after merge: verify, then someclaw: drop server/skills.ts + unpin, truncate via 0011 route, 429 reset via 0012 frame)  - [ ] 2 - [ ] 3 (3a via 0.9.0; 0011 truncate, 0012 429 headers in p3)  - [x] 4 checked
+- [x] 0 upgrade (v0.9.0)  - [x] 1 built (0010)  - [x] 1 live (p3) + someclaw cleanup deployed 6dbccc6 (skills.ts/unpin gone, truncate via 0011, dead turns gone, 429 via 0012)  - [ ] 2 - [x] 3 (someclaw side deployed 2026-11-29; 0012 untested vs real 429)  - [x] 4 checked
 
 Item 2 design (draft, not agreed)
 - Journal: sqlite table `turn_journal` (turn_id, session_key, origin ws|channel + reply target, seq, kind user|assistant_calls|tool_result|steer, json, attempt). Written durably per step (shutdown aborts futures, nothing runs on cancel); deleted in the same tx as the final history write. History unchanged: only final answer.
@@ -38,3 +38,5 @@ Item 2 design (draft, not agreed)
 - Steers: per-session inbox owned by ZeroClaw. During turn → drained into loop (exists). While killed → journal → delivered on resume. After final drain (STEERING_CLOSED / NoActiveTurn today) → queued as next turn server-side.
 - Channels (WhatsApp): message during a running turn = steer into it (unless interrupt_on_new_message), not a queued next turn.
 - Pitfalls: config may change across restart (drop calls to removed tools); pending approval/ask_user re-asked; WS user msg not persisted at turn start (journal row 0); partial streamed text lost.
+
+Progress log (autonomous run from 2026-11-29 'go': steps 1 someclaw cleanup ✓ → 2 patch 0013 → release+bump → test kill/steer WS+channel → remove workarounds someclaw + sync defer → 5 watchdog, cron-to-origin, cross-channel session)

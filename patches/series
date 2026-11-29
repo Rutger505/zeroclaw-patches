@@ -11,3 +11,4 @@
 0010-agent-sticky-context.patch
 0011-gateway-session-truncate.patch
 0012-providers-rate-limit-reset.patch
+0013-agent-turn-resume.patch

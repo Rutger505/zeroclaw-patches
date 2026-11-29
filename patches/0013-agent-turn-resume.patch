@@ -1,0 +1,3272 @@
+From 72a82ddbc2f6a56e9fb2c33c71dfbfe5b8c419c1 Mon Sep 17 00:00:00 2001
+From: Rocky <rocky@zeroclaw>
+Date: Sun, 29 Nov 2026 15:37:01 +0000
+Subject: [PATCH] feat(agent): resume turns killed by a daemon restart;
+ ZeroClaw owns steering
+
+Every /ws/chat and channel turn journals its steps (user message, tool
+calls before they run, the finished round, steers) in sessions.db
+`turn_journal`. A finished turn deletes it; a turn killed with the process
+keeps it, and the next start resumes it (fewer than 2 resumes, newest step
+under 15 min) before running turns are settled: finished rounds replay,
+calls in flight are never re-run but get a synthetic "interrupted" result.
+WS turns resume headless (visible via attach), channel turns re-enter the
+inbound path.
+
+Steering: attached sockets steer and answer, a message from a socket that
+does not own the running turn steers it, a steer after a turn's last drain
+runs as the next turn (`steer_queued`), steers for a killed turn wait in
+its journal, POST /api/sessions/{id}/steer reaches all of these. Channel
+messages for a conversation with a running turn steer it unless the
+channel interrupts on new messages.
+---
+ .../zeroclaw-channels/src/orchestrator/mod.rs |  55 +-
+ .../src/orchestrator/turn_resume.rs           | 328 +++++++
+ crates/zeroclaw-gateway/src/api.rs            |  85 ++
+ crates/zeroclaw-gateway/src/dashboard_core.rs |  19 +
+ crates/zeroclaw-gateway/src/lib.rs            |   5 +
+ crates/zeroclaw-gateway/src/ws.rs             | 819 +++++++++++++++--
+ crates/zeroclaw-infra/src/lib.rs              |   8 +-
+ crates/zeroclaw-infra/src/turn_journal.rs     | 865 ++++++++++++++++++
+ crates/zeroclaw-runtime/src/agent/agent.rs    |   7 +-
+ crates/zeroclaw-runtime/src/agent/mod.rs      |   1 +
+ crates/zeroclaw-runtime/src/agent/turn/mod.rs |  19 +
+ .../src/agent/turn_journal.rs                 | 630 +++++++++++++
+ crates/zeroclaw-runtime/src/daemon/mod.rs     |   5 +
+ 13 files changed, 2765 insertions(+), 81 deletions(-)
+ create mode 100644 crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
+ create mode 100644 crates/zeroclaw-infra/src/turn_journal.rs
+ create mode 100644 crates/zeroclaw-runtime/src/agent/turn_journal.rs
+
+diff --git a/crates/zeroclaw-channels/src/orchestrator/mod.rs b/crates/zeroclaw-channels/src/orchestrator/mod.rs
+index ced9223..d45a636 100644
+--- a/crates/zeroclaw-channels/src/orchestrator/mod.rs
++++ b/crates/zeroclaw-channels/src/orchestrator/mod.rs
+@@ -7,6 +7,7 @@ pub mod acp_server;
+ pub mod media_pipeline;
+ #[cfg(feature = "channel-mqtt")]
+ pub mod mqtt;
++mod turn_resume;
+ 
+ // Channel types imported directly from source crates (no shim files)
+ #[cfg(feature = "channel-amqp")]
+@@ -1528,6 +1529,9 @@ async fn route_inbound_slot(
+     // within the source conversation. Waiting here holds neither an execution
+     // permit nor a conversation lane, and never waits on another conversation.
+     order.wait_admission().await;
++    // A running turn of this conversation may take the message as steering;
++    // it still queues, and is skipped once taken.
++    turn_resume::offer_steer(&turn.ctx, &turn.msg, &routed_key, &turn.delivery_message_id);
+     // The final cancellation check lives inside `enqueue`, under the registry
+     // lock: checked here, a cancellation landing between the check and the
+     // append could commit this turn into a lane behind the very successor
+@@ -9734,6 +9738,13 @@ async fn process_channel_message_body(
+         );
+         return;
+     };
++    // Durable steps so a daemon restart resumes this turn; a message that
++    // resumes a killed turn picks its journal up again.
++    let channel_turn_journal =
++        turn_resume::channel_turn_journal(&history_key, &msg, &timestamped_content);
++    // Messages for this conversation that arrive while it runs steer it.
++    let (_steering_registration, mut channel_steering_rx) =
++        turn_resume::register_steering(ctx.as_ref(), &msg, &conversation_history_key(&msg));
+ 
+     // Build history from per-sender conversation cache.
+     let mut prior_turns = provider_ready_cached_turns(known_prefix.clone());
+@@ -10520,7 +10531,7 @@ async fn process_channel_message_body(
+                     .as_ref()
+                     .map(|_| tool_receipts_collector.as_ref()),
+                 event_tx: None,
+-                steering: None,
++                steering: Some(&mut channel_steering_rx),
+                 new_messages_out: None,
+                 image_cache: None,
+                 memory: Some(zeroclaw_runtime::agent::memory_inject::TurnMemory {
+@@ -10573,6 +10584,10 @@ async fn process_channel_message_body(
+                 sticky_pins.clone(),
+                 tool_loop,
+             );
++            let tool_loop = zeroclaw_runtime::agent::turn_journal::scope(
++                channel_turn_journal.clone(),
++                tool_loop,
++            );
+             let tool_loop = zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION.scope(
+                 Some(zeroclaw_api::conversation_binding::ActiveConversation {
+                     surface: zeroclaw_api::conversation_binding::ConversationSurface::Channel,
+@@ -10937,6 +10952,17 @@ async fn process_channel_message_body(
+                 model_notice,
+             );
+ 
++            // The turn is done: its journal goes before the final history
++            // writes, so a death in between never runs it twice. Steering it
++            // took joins the transcript as user turns.
++            if let Some(journal) = &channel_turn_journal {
++                journal.finish();
++                if !history_resync_failed {
++                    for steer in journal.steers() {
++                        append_sender_turn(ctx.as_ref(), &history_key, ChatMessage::user(&steer));
++                    }
++                }
++            }
+             // Persist intermediate tool-call/result messages from this turn
+             // so the model retains concrete "I used tools" examples in
+             // context, preventing drift toward tool-less responses. How many
+@@ -11713,6 +11739,21 @@ async fn run_conversation_turn(
+     } = turn;
+     let execution_permit = permit;
+ 
++    // The turn before it already took this message as steering.
++    if turn_resume::take_steered(&conversation_history_key(&msg), &delivery_message_id) {
++        ::zeroclaw_log::record!(
++            DEBUG,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
++                .with_attrs(::serde_json::json!({"sender": msg.sender})),
++            "queued message was steered into the previous turn; not run again"
++        );
++        drop(registration);
++        dispatch_ownership.release();
++        drop(execution_permit);
++        drop(pending_work);
++        return;
++    }
++
+     let Some(registration) = registration else {
+         process_channel_message_with_delivery_id(
+             ctx,
+@@ -17891,6 +17932,18 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
+             )
+         })
+         .collect();
++    // Turns a killed daemon left behind re-enter the inbound path first.
++    for message in turn_resume::killed_turn_messages() {
++        if let Err(error) = tx.try_send(message) {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({"error": error.to_string()})),
++                "killed channel turn could not be queued for resume"
++            );
++        }
++    }
+     drop(tx);
+     drop(publication_guard);
+     zeroclaw_runtime::health::mark_component_ok("channels");
+diff --git a/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs b/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
+new file mode 100644
+index 0000000..f5ae154
+--- /dev/null
++++ b/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
+@@ -0,0 +1,328 @@
++//! Channel side of resumable turns and steering.
++//!
++//! - A channel turn journals its steps (`zeroclaw_runtime::agent::turn_journal`)
++//!   so a daemon restart resumes it: the killed turn's message re-enters the
++//!   inbound path at startup and its run picks the journal up again.
++//! - A message for a conversation whose turn is running steers that turn
++//!   (unless the channel interrupts on new messages). It is still queued in
++//!   the conversation lane as before; once the running turn has taken it,
++//!   the queued copy is skipped, and if the turn ended before taking it, it
++//!   runs as the next turn like it always did.
++
++use super::{
++    ChannelRuntimeContext, WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL, channel_ingress_context,
++    interrupt_on_new_message_enabled, timestamped_channel_user_history_content,
++};
++use std::collections::{HashMap, HashSet};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{LazyLock, Mutex, PoisonError};
++use zeroclaw_api::channel::{ChannelConversationScope, ChannelMessage};
++use zeroclaw_runtime::agent::turn_journal::{Origin, TurnJournal};
++use zeroclaw_runtime::agent::{SteeringAdmission, SteeringInput, SteeringPosture};
++
++/// Steering queue size of one running channel turn.
++const STEERING_CAPACITY: usize = 32;
++
++struct Inbox {
++    token: u64,
++    sender: tokio::sync::mpsc::Sender<SteeringInput>,
++}
++
++/// Running channel turns that take steering, by conversation lane key.
++static INBOXES: LazyLock<Mutex<HashMap<String, Inbox>>> = LazyLock::new(Default::default);
++/// Queued deliveries a running turn has already taken (`lane key` + `\n` +
++/// delivery id).
++static STEERED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
++static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
++
++fn steered_key(lane_key: &str, delivery_id: &str) -> String {
++    format!("{lane_key}\n{delivery_id}")
++}
++
++/// A running turn's place in [`INBOXES`]; leaving it unregisters the turn.
++pub(super) struct SteeringRegistration {
++    lane_key: String,
++    token: u64,
++}
++
++impl Drop for SteeringRegistration {
++    fn drop(&mut self) {
++        let mut inboxes = INBOXES.lock().unwrap_or_else(PoisonError::into_inner);
++        if inboxes
++            .get(&self.lane_key)
++            .is_some_and(|inbox| inbox.token == self.token)
++        {
++            inboxes.remove(&self.lane_key);
++        }
++    }
++}
++
++/// Open a running turn for steering. `None` (and a receiver nobody sends to)
++/// when the channel interrupts on new messages instead, or for the CLI.
++pub(super) fn register_steering(
++    ctx: &ChannelRuntimeContext,
++    msg: &ChannelMessage,
++    lane_key: &str,
++) -> (
++    Option<SteeringRegistration>,
++    tokio::sync::mpsc::Receiver<SteeringInput>,
++) {
++    let (sender, receiver) = tokio::sync::mpsc::channel(STEERING_CAPACITY);
++    if msg.channel == "cli" || interrupt_on_new_message_enabled(ctx, msg) {
++        return (None, receiver);
++    }
++    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
++    INBOXES
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner)
++        .insert(lane_key.to_string(), Inbox { token, sender });
++    (
++        Some(SteeringRegistration {
++            lane_key: lane_key.to_string(),
++            token,
++        }),
++        receiver,
++    )
++}
++
++/// A message about to be queued in its conversation lane: offer it to the
++/// conversation's running turn as steering. The turn marks it taken when it
++/// consumes it ([`take_steered`] then skips the queued copy).
++pub(super) fn offer_steer(
++    ctx: &ChannelRuntimeContext,
++    msg: &ChannelMessage,
++    lane_key: &str,
++    delivery_id: &str,
++) {
++    // Commands, media (transcribed only when its own turn runs) and passive
++    // context keep their own turn.
++    if msg.passive_context
++        || msg.channel == "cli"
++        || !msg.attachments.is_empty()
++        || msg.content.trim().is_empty()
++        || msg.content.trim_start().starts_with('/')
++        || interrupt_on_new_message_enabled(ctx, msg)
++    {
++        return;
++    }
++    let sender = INBOXES
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner)
++        .get(lane_key)
++        .map(|inbox| inbox.sender.clone());
++    let Some(sender) = sender else {
++        return;
++    };
++    let claim = steered_key(lane_key, delivery_id);
++    let text = timestamped_channel_user_history_content(msg, WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL);
++    let input = SteeringInput::with_admission(
++        text,
++        Box::new(move || {
++            STEERED
++                .lock()
++                .unwrap_or_else(PoisonError::into_inner)
++                .insert(claim.clone());
++            ::zeroclaw_log::record!(
++                INFO,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
++                "channel message steered into the running turn"
++            );
++            SteeringAdmission::Admitted(SteeringPosture::default())
++        }),
++    )
++    .with_ingress(channel_ingress_context(msg));
++    match sender.try_send(input) {
++        Ok(()) => ::zeroclaw_log::record!(
++            DEBUG,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Dispatch)
++                .with_attrs(::serde_json::json!({"conversation": lane_key})),
++            "channel message offered to the running turn as steering"
++        ),
++        Err(error) => ::zeroclaw_log::record!(
++            DEBUG,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip).with_attrs(
++                ::serde_json::json!({
++                    "conversation": lane_key,
++                    "reason": error.to_string(),
++                })
++            ),
++            "channel message not offered as steering; it runs as its own turn"
++        ),
++    }
++}
++
++/// Whether the running turn already took this queued delivery as steering.
++/// Consumes the mark.
++pub(super) fn take_steered(lane_key: &str, delivery_id: &str) -> bool {
++    STEERED
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner)
++        .remove(&steered_key(lane_key, delivery_id))
++}
++
++/// The journal of a channel turn whose user message `durable` was just
++/// persisted: the killed turn's own when this message resumes one, else a
++/// fresh journal.
++pub(super) fn channel_turn_journal(
++    history_key: &str,
++    msg: &ChannelMessage,
++    durable: &str,
++) -> Option<TurnJournal> {
++    if msg.channel == "cli" || msg.passive_context {
++        return None;
++    }
++    let resumed = zeroclaw_infra::turn_journal::claim_pending(history_key, |pending| {
++        pending.origin == Origin::Channel && pending.target["id"].as_str() == Some(msg.id.as_str())
++    });
++    if let Some(pending) = resumed
++        && let Some((journal, _input)) = TurnJournal::resume(&pending)
++    {
++        return Some(journal);
++    }
++    TurnJournal::begin(
++        &uuid::Uuid::new_v4().to_string(),
++        history_key,
++        Origin::Channel,
++        &resume_target(msg),
++        &serde_json::json!({ "content": msg.content, "durable": durable }),
++    )
++}
++
++/// What a resumed channel turn needs to re-enter the inbound path.
++fn resume_target(msg: &ChannelMessage) -> serde_json::Value {
++    serde_json::json!({
++        "id": msg.id,
++        "sender": msg.sender,
++        "platform_sender_id": msg.platform_sender_id,
++        "reply_target": msg.reply_target,
++        "content": msg.content,
++        "channel": msg.channel,
++        "channel_alias": msg.channel_alias,
++        "timestamp": msg.timestamp,
++        "thread_ts": msg.thread_ts,
++        "interruption_scope_id": msg.interruption_scope_id,
++        "subject": msg.subject,
++        "explicitly_addressed": msg.explicitly_addressed,
++        "conversation_scope": match msg.conversation_scope {
++            ChannelConversationScope::Sender => "sender",
++            ChannelConversationScope::ReplyTarget => "reply_target",
++        },
++        "references": msg.references,
++        "voice_origin": msg.voice_origin,
++    })
++}
++
++fn resume_message(target: &serde_json::Value) -> Option<ChannelMessage> {
++    let text = |key: &str| target[key].as_str().map(str::to_string);
++    Some(ChannelMessage {
++        id: text("id")?,
++        sender: text("sender")?,
++        platform_sender_id: text("platform_sender_id"),
++        reply_target: text("reply_target")?,
++        content: text("content")?,
++        channel: text("channel")?,
++        channel_alias: text("channel_alias"),
++        timestamp: target["timestamp"].as_u64().unwrap_or_default(),
++        thread_ts: text("thread_ts"),
++        interruption_scope_id: text("interruption_scope_id"),
++        subject: text("subject"),
++        explicitly_addressed: target["explicitly_addressed"].as_bool().unwrap_or(false),
++        conversation_scope: match target["conversation_scope"].as_str() {
++            Some("reply_target") => ChannelConversationScope::ReplyTarget,
++            _ => ChannelConversationScope::Sender,
++        },
++        references: target["references"]
++            .as_array()
++            .map(|refs| {
++                refs.iter()
++                    .filter_map(|r| r.as_str().map(str::to_string))
++                    .collect()
++            })
++            .unwrap_or_default(),
++        voice_origin: target["voice_origin"].as_bool().unwrap_or(false),
++        ..ChannelMessage::default()
++    })
++}
++
++/// The messages of channel turns a killed daemon left behind, to feed back
++/// into the inbound path once the channels listen. Each run claims its
++/// journal by message id.
++pub(super) fn killed_turn_messages() -> Vec<ChannelMessage> {
++    let mut messages = Vec::new();
++    for pending in zeroclaw_infra::turn_journal::pending_of(Origin::Channel) {
++        match resume_message(&pending.target) {
++            Some(message) => {
++                ::zeroclaw_log::record!(
++                    INFO,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Start)
++                        .with_attrs(::serde_json::json!({
++                            "session_key": pending.session_key,
++                            "trace_id": pending.turn_id,
++                            "attempt": pending.attempt,
++                        })),
++                    "resuming channel turn killed by a daemon restart"
++                );
++                messages.push(message);
++            }
++            None => {
++                zeroclaw_infra::turn_journal::claim_pending(&pending.session_key, |claimed| {
++                    claimed.turn_id == pending.turn_id
++                });
++                if let Some(journal) = zeroclaw_infra::turn_journal::store() {
++                    let _ = journal.delete_turn(&pending.turn_id);
++                }
++                ::zeroclaw_log::record!(
++                    WARN,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
++                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                        .with_attrs(::serde_json::json!({
++                            "session_key": pending.session_key,
++                            "trace_id": pending.turn_id,
++                        })),
++                    "killed channel turn not resumed: unreadable reply target"
++                );
++            }
++        }
++    }
++    messages
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn turn_resume_channel_target_round_trips() {
++        let msg = ChannelMessage {
++            id: "m1".into(),
++            sender: "+31600000000".into(),
++            reply_target: "chat@s.whatsapp.net".into(),
++            content: "hello".into(),
++            channel: "whatsapp".into(),
++            channel_alias: Some("default".into()),
++            timestamp: 1_700_000_000,
++            conversation_scope: ChannelConversationScope::ReplyTarget,
++            references: vec!["r1".into()],
++            ..ChannelMessage::default()
++        };
++        let back = resume_message(&resume_target(&msg)).unwrap();
++        assert_eq!(back.id, "m1");
++        assert_eq!(back.reply_target, msg.reply_target);
++        assert_eq!(back.channel_alias.as_deref(), Some("default"));
++        assert_eq!(back.timestamp, msg.timestamp);
++        assert_eq!(
++            back.conversation_scope,
++            ChannelConversationScope::ReplyTarget
++        );
++        assert_eq!(back.references, vec!["r1".to_string()]);
++    }
++
++    #[test]
++    fn steer_inbox_taken_delivery_is_skipped_once() {
++        let key = steered_key("lane", "d1");
++        STEERED.lock().unwrap().insert(key);
++        assert!(take_steered("lane", "d1"));
++        assert!(!take_steered("lane", "d1"));
++        assert!(!take_steered("lane", "d2"));
++    }
++}
+diff --git a/crates/zeroclaw-gateway/src/api.rs b/crates/zeroclaw-gateway/src/api.rs
+index 441ca7d..1572126 100644
+--- a/crates/zeroclaw-gateway/src/api.rs
++++ b/crates/zeroclaw-gateway/src/api.rs
+@@ -2118,6 +2118,91 @@ pub async fn handle_api_session_delete(
+     }
+ }
+ 
++/// Body of `POST /api/sessions/{id}/steer`.
++#[derive(Debug, Deserialize)]
++pub struct SessionSteerBody {
++    pub content: String,
++}
++
++/// POST /api/sessions/{id}/steer — hand a message to a gateway session
++/// without a socket: it steers the running turn, waits in the journal of a
++/// killed turn about to resume, or else runs as the session's next turn
++/// (server-side, visible through `attach`). Returns `{outcome}`:
++/// `steered` | `queued`; 429 `steering_queue_full`, 409 `no_agent` when no
++/// turn runs and the session has no agent to run one.
++pub async fn handle_api_session_steer(
++    State(state): State<AppState>,
++    headers: HeaderMap,
++    Path(id): Path<String>,
++    Json(body): Json<SessionSteerBody>,
++) -> impl IntoResponse {
++    if let Err(e) = require_auth(&state, &headers) {
++        return e.into_response();
++    }
++    if body.content.trim().is_empty() {
++        return (
++            StatusCode::BAD_REQUEST,
++            Json(serde_json::json!({"error": "empty_content"})),
++        )
++            .into_response();
++    }
++    let session_key = match state.session_backend.as_ref() {
++        Some(backend) => resolve_gateway_session_key(&id, |key| backend.session_exists(key)),
++        None => gateway_session_key(&id),
++    };
++    let Some(session_id) = session_key.strip_prefix(GW_SESSION_PREFIX).map(str::to_string) else {
++        return (
++            StatusCode::NOT_FOUND,
++            Json(serde_json::json!({"error": "not_a_gateway_session"})),
++        )
++            .into_response();
++    };
++    let agent_alias = state
++        .session_backend
++        .as_ref()
++        .and_then(|backend| backend.get_session_agent_alias(&session_key).ok().flatten());
++    let live = crate::ws_turn_watch::attach(&session_key).is_some()
++        || zeroclaw_infra::turn_journal::pending(&session_key).is_some();
++    let Some(agent_alias) = agent_alias else {
++        if !live {
++            return (
++                StatusCode::CONFLICT,
++                Json(serde_json::json!({"error": "no_agent"})),
++            )
++                .into_response();
++        }
++        // A running turn takes it; nothing needs an agent here.
++        return steer_response(crate::ws::steer_ws_session(
++            &state,
++            &session_key,
++            &crate::ws::WsTurnTarget::headless(String::new(), session_id),
++            body.content,
++        ));
++    };
++    steer_response(crate::ws::steer_ws_session(
++        &state,
++        &session_key,
++        &crate::ws::WsTurnTarget::headless(agent_alias, session_id),
++        body.content,
++    ))
++}
++
++fn steer_response(delivery: crate::ws::SteerDelivery) -> axum::response::Response {
++    match delivery {
++        crate::ws::SteerDelivery::Steered => {
++            Json(serde_json::json!({"outcome": "steered"})).into_response()
++        }
++        crate::ws::SteerDelivery::Queued => {
++            Json(serde_json::json!({"outcome": "queued"})).into_response()
++        }
++        crate::ws::SteerDelivery::Full => (
++            StatusCode::TOO_MANY_REQUESTS,
++            Json(serde_json::json!({"error": "steering_queue_full"})),
++        )
++            .into_response(),
++    }
++}
++
+ /// Body of `POST /api/sessions/{id}/truncate`.
+ #[derive(Debug, Deserialize)]
+ pub struct SessionTruncateBody {
+diff --git a/crates/zeroclaw-gateway/src/dashboard_core.rs b/crates/zeroclaw-gateway/src/dashboard_core.rs
+index faf4809..9e50709 100644
+--- a/crates/zeroclaw-gateway/src/dashboard_core.rs
++++ b/crates/zeroclaw-gateway/src/dashboard_core.rs
+@@ -1783,6 +1783,25 @@ pub async fn session_truncate(
+     }
+ }
+ 
++/// `POST /api/sessions/{id}/steer`.
++pub async fn session_steer(
++    State(state): State<AppState>,
++    core: Option<Extension<CoreRpc>>,
++    dashboard: Option<Extension<Arc<DashboardAuth>>>,
++    headers: HeaderMap,
++    Path(id): Path<String>,
++    Json(body): Json<crate::api::SessionSteerBody>,
++) -> Response {
++    match core_caller(&state, &headers, core, dashboard, Reach::ScopedOnly) {
++        Some(_) => CoreFailure::NotFound.into_response(),
++        None => {
++            crate::api::handle_api_session_steer(State(state), headers, Path(id), Json(body))
++                .await
++                .into_response()
++        }
++    }
++}
++
+ /// `POST /api/sessions/{id}/abort`.
+ pub async fn session_abort(
+     State(state): State<AppState>,
+diff --git a/crates/zeroclaw-gateway/src/lib.rs b/crates/zeroclaw-gateway/src/lib.rs
+index c57ed56..4de2fbb 100644
+--- a/crates/zeroclaw-gateway/src/lib.rs
++++ b/crates/zeroclaw-gateway/src/lib.rs
+@@ -2537,6 +2537,8 @@ pub async fn run_gateway_with_plugin_webhooks(
+     };
+ 
+     let dashboard_layer_state = state.clone();
++    // Turns a killed daemon left behind resume once this gateway serves.
++    let resume_state = state.clone();
+     // On every route that issues or redeems a pairing code: refused through a
+     // relay-served dashboard, where the relay would see the code.
+     let no_relayed_pairing = axum::middleware::from_fn(relay_ingress::no_pairing_through_a_relay);
+@@ -2742,6 +2744,7 @@ pub async fn run_gateway_with_plugin_webhooks(
+             "/api/sessions/{id}/truncate",
+             post(dashboard_core::session_truncate),
+         )
++        .route("/api/sessions/{id}/steer", post(dashboard_core::session_steer))
+         .route("/api/agents/available", get(dashboard_core::agents_available))
+         // ── Pairing + Device management API ──
+         .route(
+@@ -2954,6 +2957,8 @@ pub async fn run_gateway_with_plugin_webhooks(
+     if let Some(readiness) = readiness {
+         readiness.report_ready(actual_addr);
+     }
++    ws::resume_killed_ws_turns(&resume_state);
++    drop(resume_state);
+ 
+     // One accept loop for plain and TLS connections. Every connection
+     // watches this gateway's stop and serves through `admission`, so after
+diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
+index ca7d5a8..c25b452 100644
+--- a/crates/zeroclaw-gateway/src/ws.rs
++++ b/crates/zeroclaw-gateway/src/ws.rs
+@@ -363,12 +363,15 @@ enum Sent {
+ /// Send `message` unless the session behind the socket ends first. A peer
+ /// that stops reading stalls the send on the transport, and the session
+ /// ending must not wait for it.
+-async fn send_unless_lost(
+-    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
++async fn send_unless_lost<S>(
++    sender: &mut S,
+     message: Message,
+     session: &mut Option<crate::dashboard_session::SessionWatch>,
+     state: &AppState,
+-) -> Sent {
++) -> Sent
++where
++    S: futures_util::Sink<Message> + Unpin,
++{
+     tokio::select! {
+         biased;
+         code = crate::dashboard_session::session_lost(session, state) => Sent::SessionLost(code),
+@@ -895,6 +898,14 @@ async fn handle_socket(
+     }
+     agent.set_channel_name(WS_CHANNEL_KEY.to_string());
+     agent.set_memory_session_id(Some(memory_session_id));
++    let turn_target = WsTurnTarget {
++        agent_alias: agent_alias.clone(),
++        session_id: session_id.clone(),
++        cwd: Some(session_cwd.display().to_string()),
++        model_provider: session_model_provider.clone(),
++    };
++    // Steering that arrived after a turn's last drain; run as the next turns.
++    let mut queued_next = std::collections::VecDeque::<String>::new();
+     // How much of the persisted transcript this connection's history reflects.
+     // Read the generation before seeding so a write landing in between shows
+     // up as a changed generation on the next turn, which is the safe direction.
+@@ -1013,30 +1024,40 @@ async fn handle_socket(
+                                 return;
+                             }
+                         };
+-                        let client_gone = process_chat_message(
+-                            &state,
+-                            &mut agent,
+-                            &mut sender,
+-                            &mut receiver,
+-                            &mut approval_event_rx,
+-                            &pending_approvals,
+-                            &mut ping_interval,
+-                            &ws_memory,
+-                            &mut persisted_watermark,
+-                            &content,
+-                            &session_key,
+-                            &session_id,
+-                            auth_subject.as_deref(),
+-                            &mut session_watch,
+-                        )
+-                        .await;
+-                        if client_gone {
+-                            return;
++                        let mut next = Some(content);
++                        while let Some(content) = next.take() {
++                            let client_gone = process_chat_message(
++                                &state,
++                                &mut agent,
++                                &mut sender,
++                                &mut receiver,
++                                &mut approval_event_rx,
++                                &pending_approvals,
++                                &mut ping_interval,
++                                &ws_memory,
++                                &mut persisted_watermark,
++                                &content,
++                                &session_key,
++                                &session_id,
++                                auth_subject.as_deref(),
++                                &mut session_watch,
++                                ChatTurnSpec {
++                                    target: &turn_target,
++                                    resume: None,
++                                    queued_next: &mut queued_next,
++                                },
++                            )
++                            .await;
++                            if client_gone {
++                                spawn_queued_ws_turns(&state, &turn_target, &mut queued_next);
++                                return;
++                            }
++                            next = queued_next.pop_front();
+                         }
+                     }
+                 }
+             } else if parsed["type"].as_str() == Some("attach") {
+-                if !attach_running_turn(&mut sender, &mut receiver, &mut ping_interval, &session_key).await {
++                if !attach_running_turn(&state, &mut sender, &mut receiver, &mut ping_interval, &session_key, &turn_target).await {
+                     return;
+                 }
+             } else {
+@@ -1185,7 +1206,7 @@ async fn handle_socket(
+ 
+                 // ── attach: follow a turn another socket started ──
+                 if msg_type == "attach" {
+-                    if !attach_running_turn(&mut sender, &mut receiver, &mut ping_interval, &session_key).await {
++                    if !attach_running_turn(&state, &mut sender, &mut receiver, &mut ping_interval, &session_key, &turn_target).await {
+                         break;
+                     }
+                     continue;
+@@ -1249,24 +1270,38 @@ async fn handle_socket(
+                     }
+                 };
+ 
+-                let client_gone = process_chat_message(
+-                    &state,
+-                    &mut agent,
+-                    &mut sender,
+-                    &mut receiver,
+-                    &mut approval_event_rx,
+-                    &pending_approvals,
+-                    &mut ping_interval,
+-                    &ws_memory,
+-                    &mut persisted_watermark,
+-                    &content,
+-                    &session_key,
+-                    &session_id,
+-                    auth_subject.as_deref(),
+-                    &mut session_watch,
+-                )
+-                .await;
++                let mut client_gone = false;
++                let mut next = Some(content);
++                while let Some(content) = next.take() {
++                    client_gone = process_chat_message(
++                        &state,
++                        &mut agent,
++                        &mut sender,
++                        &mut receiver,
++                        &mut approval_event_rx,
++                        &pending_approvals,
++                        &mut ping_interval,
++                        &ws_memory,
++                        &mut persisted_watermark,
++                        &content,
++                        &session_key,
++                        &session_id,
++                        auth_subject.as_deref(),
++                        &mut session_watch,
++                        ChatTurnSpec {
++                            target: &turn_target,
++                            resume: None,
++                            queued_next: &mut queued_next,
++                        },
++                    )
++                    .await;
++                    if client_gone {
++                        break;
++                    }
++                    next = queued_next.pop_front();
++                }
+                 if client_gone {
++                    spawn_queued_ws_turns(&state, &turn_target, &mut queued_next);
+                     break;
+                 }
+             }
+@@ -1747,25 +1782,101 @@ fn detach_mid_turn(session_key: &str, turn_id: &str, pending_approvals: &Pending
+ 
+ /// `{"type":"attach"}`: follow the turn running on this session from another
+ /// socket (see `ws_turn_watch`). Sends `attached` (`running`, `turn_id`,
+-/// `replayed`), the turn's frames so far, then the rest live up to its
+-/// terminal frame. Read-only. Returns false once the client is gone.
+-async fn attach_running_turn(
+-    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+-    receiver: &mut futures_util::stream::SplitStream<WebSocket>,
++/// `replayed`, plus `resumed` + `attempt` for a turn resumed after a daemon
++/// restart), the turn's frames so far, then the rest live up to its terminal
++/// frame. A killed turn still waiting to resume counts as running
++/// (`pending: true`): its frames follow once it starts. While attached,
++/// `message` steers the turn, `approval_response` / `ask_user_response`
++/// answer it. Returns false once the client is gone.
++async fn attach_running_turn<S, R>(
++    state: &AppState,
++    sender: &mut S,
++    receiver: &mut R,
+     ping_interval: &mut Option<tokio::time::Interval>,
+     session_key: &str,
+-) -> bool {
+-    let Some(mut attached) = crate::ws_turn_watch::attach(session_key) else {
+-        let frame = serde_json::json!({ "type": "attached", "running": false });
+-        return sender.send(Message::Text(frame.to_string().into())).await.is_ok();
++    target: &WsTurnTarget,
++) -> bool
++where
++    S: futures_util::Sink<Message> + Unpin,
++    R: futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
++{
++    let mut announced = false;
++    let mut attached = loop {
++        if let Some(attached) = crate::ws_turn_watch::attach(session_key) {
++            break attached;
++        }
++        let pending = zeroclaw_infra::turn_journal::pending(session_key)
++            .filter(|pending| pending.origin == zeroclaw_infra::turn_journal::Origin::Ws);
++        let Some(pending) = pending else {
++            let frame = if announced {
++                // The resume this socket waited for never started.
++                serde_json::json!({
++                    "type": "error",
++                    "message": "the interrupted turn could not be resumed",
++                    "code": "RESUME_FAILED",
++                })
++            } else {
++                serde_json::json!({ "type": "attached", "running": false })
++            };
++            return sender.send(Message::Text(frame.to_string().into())).await.is_ok();
++        };
++        if !announced {
++            announced = true;
++            let head = serde_json::json!({
++                "type": "attached",
++                "running": true,
++                "pending": true,
++                "turn_id": pending.turn_id,
++                "replayed": 0,
++                "resumed": true,
++                "attempt": pending.attempt,
++            });
++            if sender.send(Message::Text(head.to_string().into())).await.is_err() {
++                return false;
++            }
++        }
++        // Wait for the resumer to start the turn, answering the client.
++        let wait = tokio::time::sleep(Duration::from_millis(200));
++        tokio::pin!(wait);
++        loop {
++            tokio::select! {
++                biased;
++                () = &mut wait => break,
++                client_msg = receiver.next() => match classify_client_frame(client_msg) {
++                    ClientFrame::Gone => return false,
++                    ClientFrame::Ping(payload) => {
++                        if sender.send(Message::Pong(payload)).await.is_err() {
++                            return false;
++                        }
++                    }
++                    ClientFrame::Ignore => {}
++                    ClientFrame::Text(text) => {
++                        if !attached_client_frame(state, sender, session_key, target, &text).await {
++                            return false;
++                        }
++                    }
++                },
++                _ = tick_websocket_ping(ping_interval) => {
++                    if sender.send(Message::Ping(Vec::new().into())).await.is_err() {
++                        return false;
++                    }
++                }
++            }
++        }
+     };
+-    let head = serde_json::json!({
++    let mut head = serde_json::json!({
+         "type": "attached",
+         "running": true,
+         "turn_id": attached.turn_id,
+         "replayed": attached.replay.len(),
+     });
+-    for frame in std::iter::once(head).chain(attached.replay.drain(..)) {
++    if attached.attempt > 0 {
++        head["resumed"] = serde_json::Value::Bool(true);
++        head["attempt"] = serde_json::Value::from(attached.attempt);
++    }
++    // A client told `pending` already has its head; it gets the frames.
++    let head = (!announced).then_some(head);
++    for frame in head.into_iter().chain(attached.replay.drain(..)) {
+         if sender.send(Message::Text(frame.to_string().into())).await.is_err() {
+             return false;
+         }
+@@ -1787,13 +1898,8 @@ async fn attach_running_turn(
+                     }
+                 }
+                 ClientFrame::Ignore => {}
+-                ClientFrame::Text(_) => {
+-                    let err = serde_json::json!({
+-                        "type": "error",
+-                        "message": "attached to a turn another socket started: read-only until its done/aborted/error frame (abort: POST /api/sessions/{id}/abort)",
+-                        "code": "ATTACHED_READ_ONLY"
+-                    });
+-                    if sender.send(Message::Text(err.to_string().into())).await.is_err() {
++                ClientFrame::Text(text) => {
++                    if !attached_client_frame(state, sender, session_key, target, &text).await {
+                         return false;
+                     }
+                 }
+@@ -1807,6 +1913,459 @@ async fn attach_running_turn(
+     }
+ }
+ 
++/// A frame from a socket attached to (or waiting for) a turn it did not
++/// start: `message` steers it, `approval_response` / `ask_user_response`
++/// answer it, anything else is refused. Returns false once the client is
++/// gone.
++async fn attached_client_frame<S>(
++    state: &AppState,
++    sender: &mut S,
++    session_key: &str,
++    target: &WsTurnTarget,
++    text: &str,
++) -> bool
++where
++    S: futures_util::Sink<Message> + Unpin,
++{
++    let reply = |frame: serde_json::Value| Message::Text(frame.to_string().into());
++    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text) else {
++        let err = serde_json::json!({
++            "type": "error",
++            "message": "Invalid JSON. Send {\"type\":\"message\",\"content\":\"your text\"}",
++            "code": "INVALID_JSON"
++        });
++        return sender.send(reply(err)).await.is_ok();
++    };
++    match parsed["type"].as_str() {
++        Some("message") => {
++            let content = parsed["content"].as_str().unwrap_or("").to_string();
++            if content.is_empty() {
++                let err = serde_json::json!({
++                    "type": "error",
++                    "message": "Message content cannot be empty",
++                    "code": "EMPTY_CONTENT"
++                });
++                return sender.send(reply(err)).await.is_ok();
++            }
++            match steer_ws_session(state, session_key, target, content) {
++                SteerDelivery::Steered => true,
++                SteerDelivery::Queued => {
++                    let queued = serde_json::json!({ "type": "steer_queued", "next_turn": true });
++                    sender.send(reply(queued)).await.is_ok()
++                }
++                SteerDelivery::Full => {
++                    let err = serde_json::json!({
++                        "type": "error",
++                        "message": "Steering queue is full for the running turn",
++                        "code": "STEERING_QUEUE_FULL"
++                    });
++                    sender.send(reply(err)).await.is_ok()
++                }
++            }
++        }
++        Some("approval_response") => {
++            let request_id = parsed["request_id"].as_str().unwrap_or("");
++            let decision = match parsed["decision"].as_str().unwrap_or("") {
++                "approve" => Some(ChannelApprovalResponse::Approve),
++                "always" => Some(ChannelApprovalResponse::AlwaysApprove),
++                "deny" => Some(ChannelApprovalResponse::Deny),
++                _ => None,
++            };
++            let resolved = match (crate::ws_turn_watch::approvals(session_key), decision) {
++                (Some(pending), Some(decision)) if !request_id.is_empty() => {
++                    resolve_approval(&pending, request_id, decision)
++                }
++                _ => false,
++            };
++            if !resolved {
++                ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"request_id": request_id})), "attached approval_response with no matching pending request");
++            }
++            true
++        }
++        Some("ask_user_response") => {
++            let request_id = parsed["request_id"].as_str().unwrap_or("");
++            let resolved = match (
++                crate::ws_turn_watch::approvals(session_key),
++                parsed["answer"].as_str(),
++            ) {
++                (Some(pending), Some(answer)) => {
++                    resolve_answer(&pending, request_id, answer.to_string())
++                }
++                _ => false,
++            };
++            if resolved {
++                return true;
++            }
++            let err = serde_json::json!({
++                "type": "error",
++                "message": format!("no pending ask_user question {request_id} (answered, timed out or unknown)"),
++                "code": "ASK_USER_NOT_PENDING"
++            });
++            sender.send(reply(err)).await.is_ok()
++        }
++        _ => {
++            let err = serde_json::json!({
++                "type": "error",
++                "message": "attached to a turn another socket started: send message, approval_response or ask_user_response until its done/aborted/error frame (abort: POST /api/sessions/{id}/abort)",
++                "code": "ATTACHED_READ_ONLY"
++            });
++            sender.send(reply(err)).await.is_ok()
++        }
++    }
++}
++
++/// Where a steering message for a WS session went.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum SteerDelivery {
++    /// Into the running turn, or journaled for the killed turn that resumes.
++    Steered,
++    /// No turn takes it any more: it runs as the session's next turn.
++    Queued,
++    /// The running turn's steering queue is full; nothing was done.
++    Full,
++}
++
++/// Steer whatever turn the session runs, from any socket (or route). With
++/// none taking it, the message becomes the session's next turn, run
++/// server-side once the session is free.
++pub(crate) fn steer_ws_session(
++    state: &AppState,
++    session_key: &str,
++    target: &WsTurnTarget,
++    content: String,
++) -> SteerDelivery {
++    use crate::ws_turn_watch::SteerOutcome;
++    let outcome = crate::ws_turn_watch::steer(session_key, gateway_steering_input(content.clone()));
++    ::zeroclaw_log::record!(
++        DEBUG,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Dispatch)
++            .with_attrs(::serde_json::json!({
++                "session_key": session_key,
++                "outcome": format!("{outcome:?}"),
++            })),
++        "ws steer routed"
++    );
++    match outcome {
++        SteerOutcome::Steered | SteerOutcome::Journaled => SteerDelivery::Steered,
++        SteerOutcome::Full => SteerDelivery::Full,
++        SteerOutcome::NoTurn => {
++            let mut queued = std::collections::VecDeque::from([content]);
++            spawn_queued_ws_turns(state, target, &mut queued);
++            SteerDelivery::Queued
++        }
++    }
++}
++
++/// Run each queued message as its own server-side turn on the session, in
++/// order, once the session is free (no socket needed; `attach` shows them).
++fn spawn_queued_ws_turns(
++    state: &AppState,
++    target: &WsTurnTarget,
++    queued: &mut std::collections::VecDeque<String>,
++) {
++    if queued.is_empty() {
++        return;
++    }
++    let messages: Vec<String> = queued.drain(..).collect();
++    ::zeroclaw_log::record!(
++        INFO,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Spawn).with_attrs(
++            ::serde_json::json!({
++                "session_id": target.session_id,
++                "turns": messages.len(),
++            })
++        ),
++        "queued steers run as server-side turns"
++    );
++    let state = state.clone();
++    let target = target.clone();
++    zeroclaw_spawn::spawn!(async move {
++        run_headless_ws_turns(state, target, HeadlessWork::Queued(messages)).await;
++    });
++}
++
++/// Resume the `/ws/chat` turns a killed daemon left behind (see
++/// `zeroclaw_infra::turn_journal`). Runs once per process, after the gateway
++/// listens: each turn runs headless, visible through `attach`.
++pub(crate) fn resume_killed_ws_turns(state: &AppState) {
++    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
++        return;
++    }
++    for pending in zeroclaw_infra::turn_journal::pending_of(zeroclaw_infra::turn_journal::Origin::Ws)
++    {
++        let target = match serde_json::from_value::<WsTurnTarget>(pending.target.clone()) {
++            Ok(target) => target,
++            Err(error) => {
++                abandon_ws_resume(state, &pending, &format!("unreadable target: {error}"));
++                continue;
++            }
++        };
++        ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Start).with_attrs(
++                ::serde_json::json!({
++                    "session_key": pending.session_key,
++                    "trace_id": pending.turn_id,
++                    "attempt": pending.attempt,
++                })
++            ),
++            "resuming /ws/chat turn killed by a daemon restart"
++        );
++        let state = state.clone();
++        zeroclaw_spawn::spawn!(async move {
++            run_headless_ws_turns(state, target, HeadlessWork::Resume(pending)).await;
++        });
++    }
++}
++
++/// A resume that cannot run: settle it like a turn without a journal.
++fn abandon_ws_resume(
++    state: &AppState,
++    pending: &zeroclaw_infra::turn_journal::PendingResume,
++    reason: &str,
++) {
++    zeroclaw_infra::turn_journal::claim_pending(&pending.session_key, |claimed| {
++        claimed.turn_id == pending.turn_id
++    });
++    if let Some(journal) = zeroclaw_infra::turn_journal::store() {
++        let _ = journal.delete_turn(&pending.turn_id);
++    }
++    if let Some(ref backend) = state.session_backend {
++        let _ = backend.set_session_state(&pending.session_key, "error", Some(&pending.turn_id));
++    }
++    ::zeroclaw_log::record!(
++        WARN,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
++            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++            .with_attrs(::serde_json::json!({
++                "session_key": pending.session_key,
++                "trace_id": pending.turn_id,
++                "reason": reason,
++            })),
++        "killed /ws/chat turn not resumed"
++    );
++}
++
++/// Server-side work on a WS session.
++enum HeadlessWork {
++    /// A killed turn to continue.
++    Resume(zeroclaw_infra::turn_journal::PendingResume),
++    /// Steers that missed their turn, each run as a turn of its own.
++    Queued(Vec<String>),
++}
++
++/// An agent built for a session the way its socket would have.
++struct HeadlessAgent {
++    agent: zeroclaw_runtime::agent::Agent,
++    approval_event_rx: tokio::sync::mpsc::Receiver<zeroclaw_api::agent::TurnEvent>,
++    pending_approvals: PendingApprovals,
++    ws_memory: Option<Arc<dyn zeroclaw_memory::Memory>>,
++    watermark: PersistedWatermark,
++    generation: u64,
++}
++
++async fn build_headless_ws_agent(
++    state: &AppState,
++    target: &WsTurnTarget,
++    session_key: &str,
++) -> anyhow::Result<HeadlessAgent> {
++    let alias = target.agent_alias.as_str();
++    let reservation = state
++        .agent_lifecycle
++        .reserve_admission(alias.to_string())
++        .map_err(|error| anyhow::anyhow!("agent lifecycle unavailable: {error}"))?;
++    let generation = state.agent_lifecycle.alias_generation(alias);
++    let config = state.config.read().clone();
++    if let Some(err) = needs_onboarding_ws_error(&config) {
++        anyhow::bail!("agent needs onboarding: {}", err["message"]);
++    }
++    let session_cwd = resolve_ws_session_cwd(target.cwd.as_deref(), &config, alias)?;
++    let execution_capability = zeroclaw_runtime::AgentExecutionCapability::from_parts(
++        state.config.clone(),
++        state.agent_lifecycle.clone(),
++    );
++    let mut agent =
++        zeroclaw_runtime::agent::Agent::from_live_config_with_session_cwd_and_mcp_backchannel_with_capability(
++            state.config.clone(),
++            alias,
++            Some(&session_cwd),
++            true,
++            false,
++            false,
++            state.sop_engine.clone(),
++            state.sop_audit.clone(),
++            Some(state.canvas_store.clone()),
++            Some(execution_capability),
++        )
++        .await
++        .map_err(|error| anyhow::anyhow!("agent initialization failed: {error}"))?;
++    if let Some(ref provider_ref) = target.model_provider {
++        agent
++            .override_model_provider(provider_ref)
++            .map_err(|error| anyhow::anyhow!("model_provider: {error}"))?;
++    }
++    agent.set_channel_name(WS_CHANNEL_KEY.to_string());
++    agent.set_memory_session_id(Some(zeroclaw_api::session_keys::sanitize_session_key(
++        &target.session_id,
++    )));
++    let connect_generation = state.session_queue.generation(session_key);
++    let stored = match state.session_backend.as_ref() {
++        Some(backend) => {
++            let _ = backend.set_session_agent_alias(session_key, alias);
++            backend
++                .try_load(session_key)
++                .map_err(|error| anyhow::anyhow!("session restore unavailable: {error}"))?
++        }
++        None => Vec::new(),
++    };
++    let restored = restore_agent_history(
++        state.session_backend.as_deref(),
++        &mut agent,
++        session_key,
++        &stored,
++    )
++    .map_err(|()| anyhow::anyhow!("session restore unavailable"))?;
++    let watermark = if restored.persisted {
++        note_own_transcript_write(&state.session_queue, session_key, &agent)
++    } else {
++        PersistedWatermark {
++            generation: connect_generation,
++            len: stored.len(),
++        }
++    };
++    let (approval_event_tx, approval_event_rx) =
++        tokio::sync::mpsc::channel::<zeroclaw_api::agent::TurnEvent>(8);
++    let pending_approvals: PendingApprovals = new_pending_approvals();
++    let approval_channel = Arc::new(WsApprovalChannel::new(
++        approval_event_tx,
++        pending_approvals.clone(),
++        Duration::from_secs(WS_APPROVAL_TIMEOUT_SECS),
++    ));
++    agent
++        .channel_handles()
++        .register_channel(WS_CHANNEL_KEY, approval_channel);
++    let ch = agent.channel_handles();
++    let _ = zeroclaw_channels::orchestrator::register_channels_for_tools(
++        &config,
++        &ch.ask_user,
++        &ch.channel_room,
++        &Some(ch.reaction.clone()),
++        &ch.poll,
++        &ch.escalate,
++    );
++    drop(reservation);
++    let ws_memory = resolve_ws_memory_handle(&config, alias)
++        .await
++        .ok()
++        .flatten();
++    Ok(HeadlessAgent {
++        agent,
++        approval_event_rx,
++        pending_approvals,
++        ws_memory,
++        watermark,
++        generation,
++    })
++}
++
++/// Run server-side turns on a WS session: a resumed killed turn, or queued
++/// steers. Waits for the session to be free like any socket, then runs each
++/// turn through [`process_chat_message`] with no viewer; steers that miss a
++/// headless turn run after it the same way.
++async fn run_headless_ws_turns(state: AppState, target: WsTurnTarget, work: HeadlessWork) {
++    let session_key = format!("{GW_SESSION_PREFIX}{}", target.session_id);
++    let (mut queued_next, mut resume) = match work {
++        HeadlessWork::Queued(messages) => (std::collections::VecDeque::from(messages), None),
++        HeadlessWork::Resume(pending) => {
++            match zeroclaw_runtime::agent::turn_journal::resume_input(&pending) {
++                Some(content) => (std::collections::VecDeque::from([content]), Some(pending)),
++                None => {
++                    abandon_ws_resume(&state, &pending, "journal holds no user message");
++                    return;
++                }
++            }
++        }
++    };
++    let failed = |reason: &str, resume: Option<&zeroclaw_infra::turn_journal::PendingResume>| {
++        match resume {
++            Some(pending) => abandon_ws_resume(&state, pending, reason),
++            None => ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({
++                        "session_key": session_key,
++                        "reason": reason,
++                    })),
++                "queued steer dropped: its turn could not run"
++            ),
++        }
++    };
++    // Like a socket's turn: wait for the session's permit for as long as the
++    // turn ahead runs.
++    let _session_guard = loop {
++        match state.session_queue.acquire(&session_key).await {
++            Ok(guard) => break guard,
++            Err(crate::session_queue::SessionQueueError::Timeout { .. }) => {
++                ::zeroclaw_log::record!(
++                    DEBUG,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Retry)
++                        .with_attrs(::serde_json::json!({"session_key": session_key})),
++                    "server-side turn still waiting for its session"
++                );
++            }
++            Err(error) => {
++                failed(&error.to_string(), resume.as_ref());
++                return;
++            }
++        }
++    };
++    let mut headless = match build_headless_ws_agent(&state, &target, &session_key).await {
++        Ok(headless) => headless,
++        Err(error) => {
++            failed(&format!("{error:#}"), resume.as_ref());
++            return;
++        }
++    };
++    let _turn_lease =
++        match state.reserve_agent_turn_at(target.agent_alias.clone(), headless.generation) {
++            Ok(lease) => lease,
++            Err(error) => {
++                failed(&error.to_string(), resume.as_ref());
++                return;
++            }
++        };
++    let mut sink = futures_util::sink::drain::<Message>();
++    let mut no_client = futures_util::stream::pending::<Result<Message, axum::Error>>();
++    let mut no_ping: Option<tokio::time::Interval> = None;
++    let mut no_session: Option<crate::dashboard_session::SessionWatch> = None;
++    while let Some(content) = queued_next.pop_front() {
++        process_chat_message(
++            &state,
++            &mut headless.agent,
++            &mut sink,
++            &mut no_client,
++            &mut headless.approval_event_rx,
++            &headless.pending_approvals,
++            &mut no_ping,
++            &headless.ws_memory,
++            &mut headless.watermark,
++            &content,
++            &session_key,
++            &target.session_id,
++            None,
++            &mut no_session,
++            ChatTurnSpec {
++                target: &target,
++                resume: resume.take(),
++                queued_next: &mut queued_next,
++            },
++        )
++        .await;
++    }
++}
++
+ fn has_assistant_chat_message(messages: &[zeroclaw_providers::ConversationMessage]) -> bool {
+     messages.iter().any(|message| {
+         matches!(
+@@ -2199,6 +2758,42 @@ fn build_done_frame_json(
+     done
+ }
+ 
++/// What a `/ws/chat` turn runs with besides its message, journaled with the
++/// turn so it can run again without its socket: resumed after a restart, or
++/// a steer queued as the next turn after the socket left.
++#[derive(Debug, Clone, serde::Serialize, Deserialize)]
++pub(crate) struct WsTurnTarget {
++    agent_alias: String,
++    session_id: String,
++    #[serde(default)]
++    cwd: Option<String>,
++    #[serde(default)]
++    model_provider: Option<String>,
++}
++
++impl WsTurnTarget {
++    /// A session reached without a socket: the agent's own workspace and
++    /// model.
++    pub(crate) fn headless(agent_alias: String, session_id: String) -> Self {
++        Self {
++            agent_alias,
++            session_id,
++            cwd: None,
++            model_provider: None,
++        }
++    }
++}
++
++/// How [`process_chat_message`] runs a turn beyond its message.
++struct ChatTurnSpec<'a> {
++    target: &'a WsTurnTarget,
++    /// The killed turn this run resumes; claimed once the turn is visible.
++    resume: Option<zeroclaw_infra::turn_journal::PendingResume>,
++    /// Steering that arrived after the turn's last drain, in order; the
++    /// caller runs each as the next turn.
++    queued_next: &'a mut std::collections::VecDeque<String>,
++}
++
+ /// Process a single chat message through the agent and send the response.
+ /// Uses [`Agent::turn_streamed`] so that intermediate text chunks, tool calls,
+ /// and tool results are forwarded to the WebSocket client in real time.
+@@ -2206,11 +2801,14 @@ fn build_done_frame_json(
+ /// Returns `true` when the client went away mid-turn. The turn still ran to
+ /// completion and was persisted; the caller should stop servicing the socket.
+ #[allow(clippy::too_many_arguments)]
+-async fn process_chat_message(
++async fn process_chat_message<S, R>(
+     state: &AppState,
+     agent: &mut zeroclaw_runtime::agent::Agent,
+-    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+-    receiver: &mut futures_util::stream::SplitStream<WebSocket>,
++    // The viewer socket. A headless turn (resumed after a restart, or a
++    // steer queued as the next turn) passes a sink that drops every frame
++    // and a stream that never yields; its frames reach `attach` only.
++    sender: &mut S,
++    receiver: &mut R,
+     approval_event_rx: &mut tokio::sync::mpsc::Receiver<zeroclaw_api::agent::TurnEvent>,
+     pending_approvals: &PendingApprovals,
+     ping_interval: &mut Option<tokio::time::Interval>,
+@@ -2226,9 +2824,15 @@ async fn process_chat_message(
+     auth_subject: Option<&str>,
+     // The dashboard session that opened the socket, if one did.
+     session: &mut Option<crate::dashboard_session::SessionWatch>,
+-) -> bool {
++    mut spec: ChatTurnSpec<'_>,
++) -> bool
++where
++    S: futures_util::Sink<Message> + Unpin,
++    R: futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
++{
+     use futures_util::StreamExt as _;
+     use zeroclaw_runtime::agent::TurnEvent;
++    use zeroclaw_runtime::agent::turn_journal::{Origin as JournalOrigin, TurnJournal};
+ 
+     // The caller holds the session permit, which every gateway transcript
+     // writer takes. A socket that connected while a detached turn was still
+@@ -2284,13 +2888,58 @@ async fn process_chat_message(
+         "model": turn_model,
+     }));
+ 
+-    // Set session state to running
+-    let turn_id = uuid::Uuid::new_v4().to_string();
++    // Set session state to running. A resumed turn keeps the killed one's id.
++    let turn_id = spec
++        .resume
++        .as_ref()
++        .map_or_else(|| uuid::Uuid::new_v4().to_string(), |pending| pending.turn_id.clone());
+     if let Some(ref backend) = state.session_backend {
+         let _ = backend.set_session_state(session_key, "running", Some(&turn_id));
+     }
+-    // Other sockets can follow this turn (`attach`); ends when this drops.
+-    let turn_watch = crate::ws_turn_watch::start(session_key, &turn_id);
++    let (steering_tx, mut steering_rx) =
++        tokio::sync::mpsc::channel::<zeroclaw_runtime::agent::SteeringInput>(32);
++    // Other sockets can follow this turn (`attach`), steer it and answer its
++    // questions; ends when this drops.
++    let turn_watch = crate::ws_turn_watch::start_with(
++        session_key,
++        &turn_id,
++        crate::ws_turn_watch::TurnInbox {
++            steering: steering_tx.clone(),
++            approvals: pending_approvals.clone(),
++            attempt: spec.resume.as_ref().map_or(0, |pending| pending.attempt),
++        },
++    );
++    // Durable steps, so a daemon restart resumes this turn instead of losing
++    // it. A resume claims its pending entry only now that the turn is
++    // visible, so an attach in between never finds it gone.
++    let turn_journal = match spec.resume.take() {
++        Some(pending) => {
++            if zeroclaw_infra::turn_journal::claim_pending(session_key, |claimed| {
++                claimed.turn_id == pending.turn_id
++            })
++            .is_none()
++            {
++                ::zeroclaw_log::record!(
++                    WARN,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Resolve)
++                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
++                        .with_attrs(::serde_json::json!({
++                            "session_key": session_key,
++                            "trace_id": turn_id,
++                        })),
++                    "resumed turn was no longer pending; running it anyway"
++                );
++            }
++            TurnJournal::resume(&pending).map(|(journal, _input)| journal)
++        }
++        None => TurnJournal::begin(
++            &turn_id,
++            session_key,
++            JournalOrigin::Ws,
++            &serde_json::to_value(spec.target).unwrap_or_default(),
++            &serde_json::json!({ "content": content }),
++        ),
++    };
+ 
+     // ── Cancellation token lifecycle ─────────────────────────────
+     // Create a token before the turn starts so the abort endpoint
+@@ -2307,8 +2956,6 @@ async fn process_chat_message(
+ 
+     // Channel for streaming turn events from the agent.
+     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<TurnEvent>(64);
+-    let (steering_tx, mut steering_rx) =
+-        tokio::sync::mpsc::channel::<zeroclaw_runtime::agent::SteeringInput>(32);
+ 
+     let content_owned = content.to_string();
+     let session_key_owned = session_key.to_string();
+@@ -2357,7 +3004,11 @@ async fn process_chat_message(
+                     ),
+                 ),
+             ));
+-        zeroclaw_runtime::agent::sticky_context::with_session_pins(turn_pins, scoped).await
++        zeroclaw_runtime::agent::turn_journal::scope(
++            turn_journal.clone(),
++            zeroclaw_runtime::agent::sticky_context::with_session_pins(turn_pins, scoped),
++        )
++        .await
+     });
+ 
+     // Drive both futures concurrently: the agent turn produces events
+@@ -2540,13 +3191,16 @@ async fn process_chat_message(
+                                                 });
+                                                 send_to_viewer!(Message::Text(err.to_string().into()));
+                                             }
+-                                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+-                                                let err = serde_json::json!({
+-                                                    "type": "error",
+-                                                    "message": "Running turn is no longer accepting steering messages",
+-                                                    "code": "STEERING_CLOSED"
++                                            Err(tokio::sync::mpsc::error::TrySendError::Closed(input)) => {
++                                                // Past the turn's last drain: it runs as the
++                                                // next turn instead of being refused.
++                                                spec.queued_next.push_back(input.into_text());
++                                                ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Defer).with_attrs(::serde_json::json!({"session_key": session_key, "trace_id": turn_id})), "steer after the turn's last drain queued as the next turn");
++                                                let queued = serde_json::json!({
++                                                    "type": "steer_queued",
++                                                    "next_turn": true,
+                                                 });
+-                                                send_to_viewer!(Message::Text(err.to_string().into()));
++                                                send_to_viewer!(Message::Text(queued.to_string().into()));
+                                             }
+                                         }
+                                     }
+@@ -2699,6 +3353,11 @@ async fn process_chat_message(
+     };
+ 
+     let (result, client_gone) = tokio::join!(turn_fut, forward_fut);
++    // The turn is over: its journal goes before anything is persisted, so a
++    // death from here on never runs it a second time.
++    if let Some(journal) = &turn_journal {
++        journal.finish();
++    }
+ 
+     // ── Remove cancel token (turn finished) ──────────────────────
+     remove_cancel_token_if_current(
+@@ -2948,6 +3607,10 @@ async fn process_chat_message(
+             let safeguard_notice = outcome.safeguard_fallback.as_ref();
+             let mut done = build_done_frame_json(&meta, &usage_by_provider_vec);
+             usage_fold.insert_subagent_totals(&mut done);
++            if let Some(journal) = turn_journal.as_ref().filter(|journal| journal.resumed()) {
++                done["resumed"] = serde_json::Value::Bool(true);
++                done["attempt"] = serde_json::Value::from(journal.attempt());
++            }
+             for frame in success_terminal_ws_frames(safeguard_notice, done) {
+                 turn_watch.record(&frame);
+                 let _ = sender.send(Message::Text(frame.to_string().into())).await;
+@@ -5070,8 +5733,8 @@ data: {\"type\":\"message_stop\"}\n\n",
+         assert_eq!(head["running"], true, "{head}");
+         assert!(head["turn_id"].as_str().is_some_and(|id| !id.is_empty()));
+ 
+-        // Read-only while attached.
+-        send_chat(&mut watcher, "steer").await;
++        // Attached sockets steer and answer; other frames are refused.
++        send_frame(&mut watcher, serde_json::json!({"type": "bogus"})).await;
+         let refused = frames_until(&mut watcher, "error").await;
+         assert_eq!(refused.last().unwrap()["code"], "ATTACHED_READ_ONLY");
+ 
+diff --git a/crates/zeroclaw-infra/src/lib.rs b/crates/zeroclaw-infra/src/lib.rs
+index 1d7faec..09386ad 100644
+--- a/crates/zeroclaw-infra/src/lib.rs
++++ b/crates/zeroclaw-infra/src/lib.rs
+@@ -10,6 +10,7 @@ pub mod session_queue;
+ pub mod session_sqlite;
+ pub mod session_store;
+ pub mod stall_watchdog;
++pub mod turn_journal;
+ 
+ use std::net::SocketAddr;
+ use std::path::Path;
+@@ -90,7 +91,12 @@ pub fn recover_abandoned_session_turns(data_dir: &Path) -> std::io::Result<usize
+     {
+         return Ok(0);
+     }
+-    let recovered = session_sqlite::SqliteSessionBackend::recover_abandoned_turns_at(data_dir)?;
++    // Journaled turns are sorted first: resumable ones are marked running
++    // again right after the settle, so they never show as dead.
++    let resumable = turn_journal::recover_at_boot(data_dir);
++    let settled = session_sqlite::SqliteSessionBackend::recover_abandoned_turns_at(data_dir);
++    turn_journal::restore_running(&resumable);
++    let recovered = settled?;
+     if recovered > 0 {
+         ::zeroclaw_log::record!(
+             WARN,
+diff --git a/crates/zeroclaw-infra/src/turn_journal.rs b/crates/zeroclaw-infra/src/turn_journal.rs
+new file mode 100644
+index 0000000..d8dc534
+--- /dev/null
++++ b/crates/zeroclaw-infra/src/turn_journal.rs
+@@ -0,0 +1,865 @@
++//! Durable journal of running agent turns, so a turn the daemon was killed in
++//! the middle of can be resumed by the next process instead of being lost.
++//!
++//! One row per step, written as it happens: the user message (row 0), the
++//! assistant's tool calls before they execute (stored as the round that
++//! would result if every call were interrupted), the round as actually
++//! appended once the calls finished, and steering messages. The table lives
++//! in the session store's `sessions.db`. A finished turn deletes its rows;
++//! rows left behind at startup belong to a turn whose process died.
++//!
++//! Startup ([`recover_at_boot`]) runs before running turns are settled: a
++//! journal younger than [`MAX_RESUME_AGE`] with fewer than
++//! [`MAX_RESUME_ATTEMPTS`] resumes behind it is kept and its session stays
++//! `running`; any other is dropped and settles like before. The gateway and
++//! the channel orchestrator each pick up the resumable turns of their own
++//! origin once they run.
++
++use parking_lot::Mutex;
++use rusqlite::{Connection, OptionalExtension, params};
++use std::collections::HashMap;
++use std::path::Path;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{LazyLock, OnceLock};
++
++/// A turn is resumed at most this many times; the next death settles it.
++pub const MAX_RESUME_ATTEMPTS: i64 = 2;
++/// A journal whose newest step is older than this is not resumed.
++pub const MAX_RESUME_AGE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
++
++const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
++
++const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS turn_journal (
++        turn_id     TEXT NOT NULL,
++        session_key TEXT NOT NULL,
++        origin      TEXT NOT NULL,
++        target      TEXT NOT NULL,
++        seq         INTEGER NOT NULL,
++        kind        TEXT NOT NULL,
++        payload     TEXT NOT NULL,
++        attempt     INTEGER NOT NULL DEFAULT 0,
++        created_at  INTEGER NOT NULL,
++        PRIMARY KEY (turn_id, seq)
++     );
++     CREATE INDEX IF NOT EXISTS idx_turn_journal_session ON turn_journal(session_key);";
++
++/// Where a journaled turn came from, which decides who resumes it.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub enum Origin {
++    /// A `/ws/chat` turn; resumed headless by the gateway.
++    Ws,
++    /// A channel turn (WhatsApp, Telegram, ...); resumed through the
++    /// channel orchestrator's conversation lane.
++    Channel,
++}
++
++impl Origin {
++    pub fn as_str(self) -> &'static str {
++        match self {
++            Self::Ws => "ws",
++            Self::Channel => "channel",
++        }
++    }
++
++    pub fn parse(raw: &str) -> Option<Self> {
++        match raw {
++            "ws" => Some(Self::Ws),
++            "channel" => Some(Self::Channel),
++            _ => None,
++        }
++    }
++}
++
++/// What one journal row records.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum RowKind {
++    /// Row 0: the turn's user message, `{"content": ...}` (channels add the
++    /// `durable` history text).
++    User,
++    /// Tool calls about to execute: `{"messages": [...]}`, the round as it
++    /// reads when every call was interrupted.
++    AssistantCalls,
++    /// The round as appended after the calls finished: `{"messages": [...]}`.
++    ToolResult,
++    /// A steering message: `{"content": ...}`.
++    Steer,
++}
++
++impl RowKind {
++    pub fn as_str(self) -> &'static str {
++        match self {
++            Self::User => "user",
++            Self::AssistantCalls => "assistant_calls",
++            Self::ToolResult => "tool_result",
++            Self::Steer => "steer",
++        }
++    }
++
++    pub fn parse(raw: &str) -> Option<Self> {
++        match raw {
++            "user" => Some(Self::User),
++            "assistant_calls" => Some(Self::AssistantCalls),
++            "tool_result" => Some(Self::ToolResult),
++            "steer" => Some(Self::Steer),
++            _ => None,
++        }
++    }
++}
++
++/// One stored step of a turn.
++#[derive(Debug, Clone, PartialEq)]
++pub struct JournalRow {
++    pub seq: i64,
++    pub kind: RowKind,
++    pub payload: serde_json::Value,
++    pub created_at_ms: i64,
++}
++
++/// Row 0 of a journaled turn plus its newest step time.
++#[derive(Debug, Clone, PartialEq)]
++pub struct TurnHead {
++    pub turn_id: String,
++    pub session_key: String,
++    pub origin: Option<Origin>,
++    pub target: serde_json::Value,
++    pub attempt: i64,
++    pub last_step_ms: i64,
++}
++
++/// A journaled turn kept for resuming.
++#[derive(Debug, Clone, PartialEq)]
++pub struct PendingResume {
++    pub turn_id: String,
++    pub session_key: String,
++    pub origin: Origin,
++    /// What the origin needs to rebuild the turn and its reply target.
++    pub target: serde_json::Value,
++    /// Resume number this run is (1 = first resume).
++    pub attempt: i64,
++}
++
++/// Startup verdict for one journaled turn.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum BootDecision {
++    Resume,
++    Settle(&'static str),
++}
++
++/// Resume or settle a turn found at startup. `session_running` says whether
++/// the session store still marks exactly this turn as running (WS turns set
++/// that at start and clear it at the end, so a journal left behind by a turn
++/// that did finish never resumes).
++pub fn classify(head: &TurnHead, now_ms: i64, session_running: bool) -> BootDecision {
++    let Some(origin) = head.origin else {
++        return BootDecision::Settle("unknown origin");
++    };
++    if head.attempt >= MAX_RESUME_ATTEMPTS {
++        return BootDecision::Settle("resume attempts exhausted");
++    }
++    let max_age_ms = i64::try_from(MAX_RESUME_AGE.as_millis()).unwrap_or(i64::MAX);
++    if now_ms.saturating_sub(head.last_step_ms) > max_age_ms {
++        return BootDecision::Settle("too old");
++    }
++    if origin == Origin::Ws && !session_running {
++        return BootDecision::Settle("session not marked running");
++    }
++    BootDecision::Resume
++}
++
++pub fn now_ms() -> i64 {
++    chrono::Utc::now().timestamp_millis()
++}
++
++/// The journal table, on its own connection to the session store.
++pub struct JournalStore {
++    conn: Mutex<Connection>,
++}
++
++impl JournalStore {
++    pub fn open(db_path: &Path) -> rusqlite::Result<Self> {
++        let conn = Connection::open(db_path)?;
++        Self::init(conn)
++    }
++
++    pub fn open_in_memory() -> rusqlite::Result<Self> {
++        Self::init(Connection::open_in_memory()?)
++    }
++
++    fn init(conn: Connection) -> rusqlite::Result<Self> {
++        conn.busy_timeout(BUSY_TIMEOUT)?;
++        // Same mode the session backend uses; persisted in the file.
++        let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
++        conn.execute_batch(SCHEMA)?;
++        Ok(Self {
++            conn: Mutex::new(conn),
++        })
++    }
++
++    /// Start a turn: drop whatever an earlier turn of the session left and
++    /// write row 0.
++    pub fn begin(
++        &self,
++        turn_id: &str,
++        session_key: &str,
++        origin: Origin,
++        target: &serde_json::Value,
++        user: &serde_json::Value,
++    ) -> rusqlite::Result<()> {
++        let mut conn = self.conn.lock();
++        let tx = conn.transaction()?;
++        tx.execute(
++            "DELETE FROM turn_journal WHERE session_key = ?1",
++            params![session_key],
++        )?;
++        tx.execute(
++            "INSERT INTO turn_journal \
++             (turn_id, session_key, origin, target, seq, kind, payload, attempt, created_at) \
++             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, 0, ?7)",
++            params![
++                turn_id,
++                session_key,
++                origin.as_str(),
++                target.to_string(),
++                RowKind::User.as_str(),
++                user.to_string(),
++                now_ms(),
++            ],
++        )?;
++        tx.commit()
++    }
++
++    /// Append a step after the turn's last one. Returns false when the turn
++    /// has no journal (already finished or never begun).
++    pub fn append(
++        &self,
++        turn_id: &str,
++        kind: RowKind,
++        payload: &serde_json::Value,
++    ) -> rusqlite::Result<bool> {
++        let conn = self.conn.lock();
++        let inserted = conn.execute(
++            "INSERT INTO turn_journal \
++             (turn_id, session_key, origin, target, seq, kind, payload, attempt, created_at) \
++             SELECT turn_id, session_key, origin, target, \
++                    (SELECT MAX(seq) + 1 FROM turn_journal WHERE turn_id = ?1), \
++                    ?2, ?3, attempt, ?4 \
++             FROM turn_journal WHERE turn_id = ?1 AND seq = 0",
++            params![turn_id, kind.as_str(), payload.to_string(), now_ms()],
++        )?;
++        Ok(inserted > 0)
++    }
++
++    /// Every step of a turn in order. Rows of an unknown kind are skipped.
++    pub fn rows(&self, turn_id: &str) -> rusqlite::Result<Vec<JournalRow>> {
++        let conn = self.conn.lock();
++        let mut stmt = conn.prepare(
++            "SELECT seq, kind, payload, created_at FROM turn_journal \
++             WHERE turn_id = ?1 ORDER BY seq",
++        )?;
++        let rows = stmt.query_map(params![turn_id], |row| {
++            Ok((
++                row.get::<_, i64>(0)?,
++                row.get::<_, String>(1)?,
++                row.get::<_, String>(2)?,
++                row.get::<_, i64>(3)?,
++            ))
++        })?;
++        let mut out = Vec::new();
++        for row in rows {
++            let (seq, kind, payload, created_at_ms) = row?;
++            let Some(kind) = RowKind::parse(&kind) else {
++                continue;
++            };
++            let payload = serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null);
++            out.push(JournalRow {
++                seq,
++                kind,
++                payload,
++                created_at_ms,
++            });
++        }
++        Ok(out)
++    }
++
++    /// Row 0 of every journaled turn.
++    pub fn heads(&self) -> rusqlite::Result<Vec<TurnHead>> {
++        let conn = self.conn.lock();
++        let mut stmt = conn.prepare(
++            "SELECT h.turn_id, h.session_key, h.origin, h.target, h.attempt, \
++                    (SELECT MAX(r.created_at) FROM turn_journal r WHERE r.turn_id = h.turn_id) \
++             FROM turn_journal h WHERE h.seq = 0",
++        )?;
++        let rows = stmt.query_map([], |row| {
++            Ok((
++                row.get::<_, String>(0)?,
++                row.get::<_, String>(1)?,
++                row.get::<_, String>(2)?,
++                row.get::<_, String>(3)?,
++                row.get::<_, i64>(4)?,
++                row.get::<_, i64>(5)?,
++            ))
++        })?;
++        let mut out = Vec::new();
++        for row in rows {
++            let (turn_id, session_key, origin, target, attempt, last_step_ms) = row?;
++            out.push(TurnHead {
++                turn_id,
++                session_key,
++                origin: Origin::parse(&origin),
++                target: serde_json::from_str(&target).unwrap_or(serde_json::Value::Null),
++                attempt,
++                last_step_ms,
++            });
++        }
++        Ok(out)
++    }
++
++    pub fn delete_turn(&self, turn_id: &str) -> rusqlite::Result<usize> {
++        self.conn.lock().execute(
++            "DELETE FROM turn_journal WHERE turn_id = ?1",
++            params![turn_id],
++        )
++    }
++
++    fn bump_attempt(&self, turn_id: &str) -> rusqlite::Result<()> {
++        self.conn.lock().execute(
++            "UPDATE turn_journal SET attempt = attempt + 1 WHERE turn_id = ?1",
++            params![turn_id],
++        )?;
++        Ok(())
++    }
++
++    /// Whether the session store marks exactly this turn as running. A store
++    /// without run state (or without the session) says no.
++    fn session_running(&self, session_key: &str, turn_id: &str) -> bool {
++        let conn = self.conn.lock();
++        conn.query_row(
++            "SELECT state, turn_id FROM session_metadata WHERE session_key = ?1",
++            params![session_key],
++            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
++        )
++        .optional()
++        .ok()
++        .flatten()
++        .is_some_and(|(state, running)| state == "running" && running.as_deref() == Some(turn_id))
++    }
++
++    /// Put the sticky-context pins of the turn's newest round back on the
++    /// session, so the resumed turn loads what the killed one had pinned.
++    fn restore_pins(&self, session_key: &str, rows: &[JournalRow]) {
++        let Some(pins) = rows
++            .iter()
++            .rev()
++            .filter(|row| row.kind == RowKind::ToolResult)
++            .find_map(|row| row.payload["pins"].as_str())
++        else {
++            return;
++        };
++        let result = self.conn.lock().execute(
++            "UPDATE session_metadata SET pinned_context = ?1 WHERE session_key = ?2",
++            params![pins, session_key],
++        );
++        if let Err(error) = result {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({
++                        "session_key": session_key,
++                        "error": error.to_string(),
++                    })),
++                "turn journal: restoring sticky pins for a resumed turn failed"
++            );
++        }
++    }
++
++    /// A channel turn persisted its user message before running. The resumed
++    /// run appends it again, so drop the trailing copy now (only when it is
++    /// exactly the journaled text). Returns whether a row was removed.
++    fn strip_trailing_user(&self, session_key: &str, durable: &str) -> rusqlite::Result<bool> {
++        let mut conn = self.conn.lock();
++        let tx = conn.transaction()?;
++        let last: Option<(i64, String, String)> = tx
++            .query_row(
++                "SELECT id, role, content FROM sessions WHERE session_key = ?1 \
++                 ORDER BY id DESC LIMIT 1",
++                params![session_key],
++                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
++            )
++            .optional()?;
++        let Some((id, role, content)) = last else {
++            return Ok(false);
++        };
++        if role != "user" || content != durable {
++            return Ok(false);
++        }
++        tx.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
++        tx.execute(
++            "UPDATE session_metadata SET message_count = MAX(0, message_count - 1) \
++             WHERE session_key = ?1",
++            params![session_key],
++        )?;
++        tx.commit()?;
++        Ok(true)
++    }
++
++    fn mark_running(&self, session_key: &str, turn_id: &str) -> rusqlite::Result<()> {
++        self.conn.lock().execute(
++            "UPDATE session_metadata SET state = 'running', turn_id = ?1, turn_started_at = ?2 \
++             WHERE session_key = ?3",
++            params![turn_id, chrono::Utc::now().to_rfc3339(), session_key],
++        )?;
++        Ok(())
++    }
++}
++
++static DB_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
++static STORE: OnceLock<Option<JournalStore>> = OnceLock::new();
++static PENDING: LazyLock<Mutex<HashMap<String, PendingResume>>> = LazyLock::new(Default::default);
++static STOPPING: AtomicBool = AtomicBool::new(false);
++
++/// The process's journal, once startup opened it. `None` disables journaling.
++pub fn store() -> Option<&'static JournalStore> {
++    let db_path = DB_PATH.get()?;
++    STORE.get_or_init(|| open_store(db_path)).as_ref()
++}
++
++/// The daemon is shutting down for good: turns dropped from here on are
++/// killed, not finished, and keep their journal.
++pub fn mark_process_stopping() {
++    if !STOPPING.swap(true, Ordering::SeqCst) {
++        ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
++            "turn journal: process stopping, running turns keep their journal for resume"
++        );
++    }
++}
++
++pub fn process_stopping() -> bool {
++    STOPPING.load(Ordering::SeqCst)
++}
++
++/// Point the journal at `data_dir` and sort the turns a previous process
++/// left behind into resumable (kept, returned and registered as pending) and
++/// dead (deleted). Must run before running turns are settled and before any
++/// turn is admitted. Without this call (CLI, tests) nothing is journaled.
++/// Failures disable journaling for this process and are logged; they never
++/// stop startup.
++pub fn recover_at_boot(data_dir: &Path) -> Vec<PendingResume> {
++    let db_path = data_dir.join("sessions").join("sessions.db");
++    let _ = DB_PATH.set(db_path.clone());
++    // No store yet: nothing to recover, and startup must not create one.
++    // The first journaled turn opens it.
++    if !db_path.exists() {
++        return Vec::new();
++    }
++    let Some(store) = store() else {
++        return Vec::new();
++    };
++    let pending = recover_with(store, now_ms());
++    let mut registry = PENDING.lock();
++    for resume in &pending {
++        registry.insert(resume.session_key.clone(), resume.clone());
++    }
++    pending
++}
++
++fn open_store(db_path: &Path) -> Option<JournalStore> {
++    if let Some(dir) = db_path.parent()
++        && let Err(error) = std::fs::create_dir_all(dir)
++    {
++        ::zeroclaw_log::record!(
++            WARN,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load)
++                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                .with_attrs(::serde_json::json!({"error": error.to_string()})),
++            "turn journal disabled: sessions directory unavailable"
++        );
++        return None;
++    }
++    match JournalStore::open(db_path) {
++        Ok(store) => {
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load),
++                "turn journal opened"
++            );
++            Some(store)
++        }
++        Err(error) => {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({"error": error.to_string()})),
++                "turn journal disabled: opening the journal failed"
++            );
++            None
++        }
++    }
++}
++
++fn recover_with(store: &JournalStore, now: i64) -> Vec<PendingResume> {
++    let heads = match store.heads() {
++        Ok(heads) => heads,
++        Err(error) => {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Read)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({"error": error.to_string()})),
++                "turn journal: reading journaled turns failed; nothing resumes"
++            );
++            return Vec::new();
++        }
++    };
++    let mut pending = Vec::new();
++    for head in heads {
++        let running = store.session_running(&head.session_key, &head.turn_id);
++        match (classify(&head, now, running), head.origin) {
++            (BootDecision::Resume, Some(origin)) => {
++                let rows = store.rows(&head.turn_id).unwrap_or_default();
++                if let Err(error) = store.bump_attempt(&head.turn_id) {
++                    ::zeroclaw_log::record!(
++                        WARN,
++                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
++                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                            .with_attrs(::serde_json::json!({
++                                "turn_id": head.turn_id,
++                                "error": error.to_string(),
++                            })),
++                        "turn journal: counting the resume failed; settling instead"
++                    );
++                    let _ = store.delete_turn(&head.turn_id);
++                    continue;
++                }
++                store.restore_pins(&head.session_key, &rows);
++                if origin == Origin::Channel
++                    && let Some(durable) = rows
++                        .first()
++                        .filter(|row| row.kind == RowKind::User)
++                        .and_then(|row| row.payload["durable"].as_str())
++                {
++                    match store.strip_trailing_user(&head.session_key, durable) {
++                        Ok(stripped) => {
++                            ::zeroclaw_log::record!(
++                                DEBUG,
++                                ::zeroclaw_log::Event::new(
++                                    module_path!(),
++                                    ::zeroclaw_log::Action::Note
++                                )
++                                .with_attrs(::serde_json::json!({
++                                    "session_key": head.session_key,
++                                    "stripped": stripped,
++                                })),
++                                "turn journal: channel user message prepared for the resumed run"
++                            );
++                        }
++                        Err(error) => {
++                            ::zeroclaw_log::record!(
++                                WARN,
++                                ::zeroclaw_log::Event::new(
++                                    module_path!(),
++                                    ::zeroclaw_log::Action::Write
++                                )
++                                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                                .with_attrs(::serde_json::json!({
++                                    "session_key": head.session_key,
++                                    "error": error.to_string(),
++                                })),
++                                "turn journal: removing the persisted user message failed; resumed run may repeat it"
++                            );
++                        }
++                    }
++                }
++                ::zeroclaw_log::record!(
++                    INFO,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Resolve)
++                        .with_attrs(::serde_json::json!({
++                            "turn_id": head.turn_id,
++                            "session_key": head.session_key,
++                            "origin": origin.as_str(),
++                            "attempt": head.attempt + 1,
++                            "steps": rows.len(),
++                        })),
++                    "turn journal: killed turn will resume"
++                );
++                pending.push(PendingResume {
++                    turn_id: head.turn_id,
++                    session_key: head.session_key,
++                    origin,
++                    target: head.target,
++                    attempt: head.attempt + 1,
++                });
++            }
++            (decision, _) => {
++                let reason = match decision {
++                    BootDecision::Settle(reason) => reason,
++                    BootDecision::Resume => "unknown origin",
++                };
++                ::zeroclaw_log::record!(
++                    INFO,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
++                        .with_attrs(::serde_json::json!({
++                            "turn_id": head.turn_id,
++                            "session_key": head.session_key,
++                            "attempt": head.attempt,
++                            "reason": reason,
++                        })),
++                    "turn journal: killed turn not resumed; settling it"
++                );
++                if let Err(error) = store.delete_turn(&head.turn_id) {
++                    ::zeroclaw_log::record!(
++                        WARN,
++                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Delete)
++                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                            .with_attrs(::serde_json::json!({
++                                "turn_id": head.turn_id,
++                                "error": error.to_string(),
++                            })),
++                        "turn journal: deleting a dead journal failed"
++                    );
++                }
++            }
++        }
++    }
++    pending
++}
++
++/// After the startup settle: mark the resumable WS turns running again, so a
++/// reconnecting client sees `running` and does not send the turn itself.
++pub fn restore_running(pending: &[PendingResume]) {
++    let Some(store) = store() else {
++        return;
++    };
++    for resume in pending.iter().filter(|r| r.origin == Origin::Ws) {
++        if let Err(error) = store.mark_running(&resume.session_key, &resume.turn_id) {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({
++                        "session_key": resume.session_key,
++                        "error": error.to_string(),
++                    })),
++                "turn journal: marking a resumable session running failed"
++            );
++        }
++    }
++}
++
++/// The pending resume of a session, if any.
++pub fn pending(session_key: &str) -> Option<PendingResume> {
++    PENDING.lock().get(session_key).cloned()
++}
++
++/// Every pending resume of `origin`, left registered.
++pub fn pending_of(origin: Origin) -> Vec<PendingResume> {
++    PENDING
++        .lock()
++        .values()
++        .filter(|resume| resume.origin == origin)
++        .cloned()
++        .collect()
++}
++
++/// Take a session's pending resume when `accept` agrees. Runs `accept`
++/// under the registry lock, so [`journal_steer_if_pending`] lands either
++/// before the claim (in the journal the resumed run reads) or after it.
++pub fn claim_pending(
++    session_key: &str,
++    accept: impl FnOnce(&PendingResume) -> bool,
++) -> Option<PendingResume> {
++    let mut registry = PENDING.lock();
++    let resume = registry.get(session_key)?;
++    if !accept(resume) {
++        return None;
++    }
++    registry.remove(session_key)
++}
++
++/// A steering message for a session whose killed turn has not resumed yet:
++/// journal it so the resumed run gets it. False when nothing is pending.
++pub fn journal_steer_if_pending(session_key: &str, content: &str) -> bool {
++    let registry = PENDING.lock();
++    let Some(resume) = registry.get(session_key) else {
++        return false;
++    };
++    let Some(store) = store() else {
++        return false;
++    };
++    match store.append(
++        &resume.turn_id,
++        RowKind::Steer,
++        &serde_json::json!({ "content": content }),
++    ) {
++        Ok(stored) => {
++            ::zeroclaw_log::record!(
++                INFO,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
++                    .with_attrs(::serde_json::json!({
++                        "session_key": session_key,
++                        "turn_id": resume.turn_id,
++                        "stored": stored,
++                    })),
++                "turn journal: steer for a turn waiting to resume journaled"
++            );
++            stored
++        }
++        Err(error) => {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({
++                        "session_key": session_key,
++                        "error": error.to_string(),
++                    })),
++                "turn journal: journaling a steer failed"
++            );
++            false
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    fn head(origin: Option<Origin>, attempt: i64, last_step_ms: i64) -> TurnHead {
++        TurnHead {
++            turn_id: "t".into(),
++            session_key: "s".into(),
++            origin,
++            target: json!({}),
++            attempt,
++            last_step_ms,
++        }
++    }
++
++    #[test]
++    fn turn_resume_classify_by_attempt_age_and_state() {
++        let now = 10_000_000;
++        let fresh = now - 60_000;
++        assert_eq!(
++            classify(&head(Some(Origin::Ws), 0, fresh), now, true),
++            BootDecision::Resume
++        );
++        assert_eq!(
++            classify(&head(Some(Origin::Ws), 1, fresh), now, true),
++            BootDecision::Resume
++        );
++        assert!(matches!(
++            classify(&head(Some(Origin::Ws), 2, fresh), now, true),
++            BootDecision::Settle(_)
++        ));
++        let stale = now - 16 * 60_000;
++        assert!(matches!(
++            classify(&head(Some(Origin::Channel), 0, stale), now, false),
++            BootDecision::Settle(_)
++        ));
++        // WS needs its session still marked running; channels don't track it.
++        assert!(matches!(
++            classify(&head(Some(Origin::Ws), 0, fresh), now, false),
++            BootDecision::Settle(_)
++        ));
++        assert_eq!(
++            classify(&head(Some(Origin::Channel), 0, fresh), now, false),
++            BootDecision::Resume
++        );
++        assert!(matches!(
++            classify(&head(None, 0, fresh), now, true),
++            BootDecision::Settle(_)
++        ));
++    }
++
++    #[test]
++    fn turn_resume_journal_write_read_delete() {
++        let store = JournalStore::open_in_memory().unwrap();
++        store
++            .begin(
++                "t1",
++                "gw_a",
++                Origin::Ws,
++                &json!({"x": 1}),
++                &json!({"content": "hi"}),
++            )
++            .unwrap();
++        assert!(
++            store
++                .append("t1", RowKind::AssistantCalls, &json!({"messages": []}))
++                .unwrap()
++        );
++        assert!(
++            store
++                .append("t1", RowKind::Steer, &json!({"content": "also"}))
++                .unwrap()
++        );
++        let rows = store.rows("t1").unwrap();
++        assert_eq!(
++            rows.iter().map(|r| (r.seq, r.kind)).collect::<Vec<_>>(),
++            vec![
++                (0, RowKind::User),
++                (1, RowKind::AssistantCalls),
++                (2, RowKind::Steer)
++            ]
++        );
++        let heads = store.heads().unwrap();
++        assert_eq!(heads.len(), 1);
++        assert_eq!(heads[0].origin, Some(Origin::Ws));
++        assert_eq!(heads[0].target, json!({"x": 1}));
++
++        // A new turn of the same session replaces the stale journal.
++        store
++            .begin(
++                "t2",
++                "gw_a",
++                Origin::Ws,
++                &json!({}),
++                &json!({"content": "next"}),
++            )
++            .unwrap();
++        assert!(store.rows("t1").unwrap().is_empty());
++        assert_eq!(store.delete_turn("t2").unwrap(), 1);
++        assert!(
++            !store
++                .append("t2", RowKind::Steer, &json!({"content": "late"}))
++                .unwrap()
++        );
++        assert!(store.heads().unwrap().is_empty());
++    }
++
++    #[test]
++    fn turn_resume_recover_keeps_fresh_and_drops_exhausted() {
++        let store = JournalStore::open_in_memory().unwrap();
++        store
++            .begin(
++                "fresh",
++                "whatsapp_a",
++                Origin::Channel,
++                &json!({}),
++                &json!({"content": "a"}),
++            )
++            .unwrap();
++        store
++            .begin(
++                "tired",
++                "whatsapp_b",
++                Origin::Channel,
++                &json!({}),
++                &json!({"content": "b"}),
++            )
++            .unwrap();
++        store.bump_attempt("tired").unwrap();
++        store.bump_attempt("tired").unwrap();
++
++        let pending = recover_with(&store, now_ms());
++        assert_eq!(pending.len(), 1);
++        assert_eq!(pending[0].turn_id, "fresh");
++        assert_eq!(pending[0].attempt, 1);
++        assert!(store.rows("tired").unwrap().is_empty());
++        assert_eq!(store.heads().unwrap()[0].attempt, 1);
++    }
++}
+diff --git a/crates/zeroclaw-runtime/src/agent/agent.rs b/crates/zeroclaw-runtime/src/agent/agent.rs
+index 081c858..d0b8b1f 100644
+--- a/crates/zeroclaw-runtime/src/agent/agent.rs
++++ b/crates/zeroclaw-runtime/src/agent/agent.rs
+@@ -5224,7 +5224,11 @@ impl Agent {
+             }
+ 
+             let mut round_added: Vec<ChatMessage> = if round == 0 {
+-                user_msg_for_loop.clone()
++                let mut first = user_msg_for_loop.clone();
++                // A resumed turn: the killed run's steps follow the user
++                // message, ahead of anything steered in since.
++                first.extend(crate::agent::turn_journal::take_seed_outside_loop());
++                first
+             } else {
+                 Vec::new()
+             };
+@@ -5242,6 +5246,7 @@ impl Agent {
+                     self.readmit_prepared_steering(pending, &turn_id)
+                 }
+             };
++            crate::agent::turn_journal::record_agent_steers(&steering_messages);
+             round_added.extend(steering_messages);
+             let initial_ingress_subject = if round == 0 {
+                 crate::agent::turn::InitialIngressSubject::Original(user_message)
+diff --git a/crates/zeroclaw-runtime/src/agent/mod.rs b/crates/zeroclaw-runtime/src/agent/mod.rs
+index 5f39b95..4a1eda5 100644
+--- a/crates/zeroclaw-runtime/src/agent/mod.rs
++++ b/crates/zeroclaw-runtime/src/agent/mod.rs
+@@ -26,6 +26,7 @@ pub(crate) mod tool_call_format;
+ pub mod tool_execution;
+ pub mod tool_receipts;
+ pub(crate) mod turn;
++pub mod turn_journal;
+ 
+ pub use turn::context::TurnMeta;
+ pub use turn::{
+diff --git a/crates/zeroclaw-runtime/src/agent/turn/mod.rs b/crates/zeroclaw-runtime/src/agent/turn/mod.rs
+index 8e394d8..4c3ca93 100644
+--- a/crates/zeroclaw-runtime/src/agent/turn/mod.rs
++++ b/crates/zeroclaw-runtime/src/agent/turn/mod.rs
+@@ -1754,6 +1754,9 @@ async fn run_tool_call_loop_impl<'a>(
+     let mut turn_state = TurnState::new(raw_history, raw_canonical, *history_has_trim_breadcrumb);
+ 
+     turn_state.sync_pending();
++    // Durable steps for resuming after a daemon restart; only the outermost
++    // loop of a turn journals.
++    let loop_journal = crate::agent::turn_journal::enter_loop();
+ 
+     let ingress_policy_cfg = IngressPolicy::default();
+ 
+@@ -1848,6 +1851,11 @@ async fn run_tool_call_loop_impl<'a>(
+         }
+     }
+ 
++    // A resumed turn continues after the killed run's steps.
++    for message in loop_journal.take_seed() {
++        turn_state.push_dual(message);
++    }
++
+     let max_iterations = if max_tool_iterations == 0 {
+         DEFAULT_MAX_TOOL_ITERATIONS
+     } else {
+@@ -2027,6 +2035,7 @@ async fn run_tool_call_loop_impl<'a>(
+                 }
+                 let msg = ChatMessage::user(steering_input.into_text());
+                 has_new_user_input |= !msg.content.trim_start().starts_with("[Tool results]");
++                loop_journal.record_steer(&msg.content);
+                 turn_state.push_dual(msg);
+             }
+         }
+@@ -3352,6 +3361,14 @@ async fn run_tool_call_loop_impl<'a>(
+                 .await;
+         }
+ 
++        // From here the calls may run (approvals included): a death now
++        // resumes with them interrupted, never re-run.
++        loop_journal.record_calls_in_flight(
++            &assistant_history_content,
++            &native_tool_calls,
++            &tool_calls,
++            use_native_tools,
++        );
+         let PreparedToolCalls {
+             mut ordered_results,
+             mut executable_indices,
+@@ -3659,6 +3676,7 @@ async fn run_tool_call_loop_impl<'a>(
+             )?;
+         }
+ 
++        let round_start = turn_state.history.len();
+         turn_state.append_tool_round(
+             assistant_history_content,
+             &native_tool_calls,
+@@ -3666,6 +3684,7 @@ async fn run_tool_call_loop_impl<'a>(
+             &tool_results,
+             use_native_tools,
+         );
++        loop_journal.record_round(&turn_state.history[round_start..]);
+ 
+         if cancelled_mid_batch {
+             return Err(ToolLoopCancelled.into());
+diff --git a/crates/zeroclaw-runtime/src/agent/turn_journal.rs b/crates/zeroclaw-runtime/src/agent/turn_journal.rs
+new file mode 100644
+index 0000000..65a5511
+--- /dev/null
++++ b/crates/zeroclaw-runtime/src/agent/turn_journal.rs
+@@ -0,0 +1,630 @@
++//! Turn journal on the agent side: writes each step of a running turn to the
++//! durable journal (`zeroclaw_infra::turn_journal`) and rebuilds a killed
++//! turn's steps when it resumes.
++//!
++//! Callers that own a turn (gateway `/ws/chat`, channel orchestrator) begin
++//! or resume a [`TurnJournal`] and run the turn inside [`scope`]. The tool
++//! loop and the `Agent` round loop write through the scoped journal, only at
++//! the outermost level: loops nested in a tool call (subagents, delegates,
++//! SOP steps) run deeper and never journal. Nothing persists on drop except
++//! the cleanup: a journal dropped while the process is not stopping is a
++//! finished turn and deletes its rows; one dropped while stopping is a killed
++//! turn and keeps them.
++
++use parking_lot::Mutex;
++use std::future::Future;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++use zeroclaw_infra::turn_journal::{self as store, JournalRow, PendingResume, RowKind};
++use zeroclaw_providers::{ChatMessage, ToolCall};
++use zeroclaw_tool_call_parser::ParsedToolCall;
++
++pub use zeroclaw_infra::turn_journal::Origin;
++
++/// Result of a tool call that was running when the daemon died. The call is
++/// never run again.
++pub const INTERRUPTED_TOOL_RESULT: &str =
++    "interrupted by daemon restart, result unknown; check state before retrying";
++
++struct Inner {
++    turn_id: String,
++    session_key: String,
++    attempt: i64,
++    /// Loops of this turn currently running (nested ones count too).
++    depth: AtomicUsize,
++    /// Steps of the killed run, taken once by the first outermost loop.
++    seed: Mutex<Option<Vec<ChatMessage>>>,
++    /// Steering texts this turn consumed, including the killed run's.
++    steers: Mutex<Vec<String>>,
++    finished: AtomicBool,
++}
++
++impl Drop for Inner {
++    fn drop(&mut self) {
++        if self.finished.load(Ordering::SeqCst) {
++            return;
++        }
++        if store::process_stopping() {
++            ::zeroclaw_log::record!(
++                INFO,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                    .with_attrs(::serde_json::json!({
++                        "turn_id": self.turn_id,
++                        "session_key": self.session_key,
++                    })),
++                "turn journal kept: turn stopped with the process"
++            );
++            return;
++        }
++        delete(&self.turn_id, &self.session_key);
++    }
++}
++
++fn delete(turn_id: &str, session_key: &str) {
++    let Some(journal) = store::store() else {
++        return;
++    };
++    match journal.delete_turn(turn_id) {
++        Ok(rows) => ::zeroclaw_log::record!(
++            DEBUG,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Delete).with_attrs(
++                ::serde_json::json!({
++                    "turn_id": turn_id,
++                    "session_key": session_key,
++                    "rows": rows,
++                })
++            ),
++            "turn journal cleared"
++        ),
++        Err(error) => ::zeroclaw_log::record!(
++            WARN,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Delete)
++                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                .with_attrs(::serde_json::json!({
++                    "turn_id": turn_id,
++                    "session_key": session_key,
++                    "error": error.to_string(),
++                })),
++            "turn journal: clearing a finished turn failed"
++        ),
++    }
++}
++
++/// The journal of one running turn. Cheap to clone; all clones are one turn.
++#[derive(Clone)]
++pub struct TurnJournal(Arc<Inner>);
++
++impl std::fmt::Debug for TurnJournal {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("TurnJournal")
++            .field("turn_id", &self.0.turn_id)
++            .field("attempt", &self.0.attempt)
++            .finish()
++    }
++}
++
++impl TurnJournal {
++    fn new(turn_id: &str, session_key: &str, attempt: i64, seed: Option<Vec<ChatMessage>>) -> Self {
++        Self(Arc::new(Inner {
++            turn_id: turn_id.to_string(),
++            session_key: session_key.to_string(),
++            attempt,
++            depth: AtomicUsize::new(0),
++            seed: Mutex::new(seed),
++            steers: Mutex::new(Vec::new()),
++            finished: AtomicBool::new(false),
++        }))
++    }
++
++    /// Start journaling a new turn. `target` is what `origin` needs to run
++    /// the turn again (and reply); `user` is row 0's payload and must carry
++    /// the turn's input as `content`. `None` when journaling is off or the
++    /// write failed (the turn runs unjournaled).
++    pub fn begin(
++        turn_id: &str,
++        session_key: &str,
++        origin: Origin,
++        target: &serde_json::Value,
++        user: &serde_json::Value,
++    ) -> Option<Self> {
++        let journal = store::store()?;
++        if let Err(error) = journal.begin(turn_id, session_key, origin, target, user) {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({
++                        "turn_id": turn_id,
++                        "session_key": session_key,
++                        "error": error.to_string(),
++                    })),
++                "turn journal: begin failed; turn runs without resume"
++            );
++            return None;
++        }
++        ::zeroclaw_log::record!(
++            DEBUG,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Start).with_attrs(
++                ::serde_json::json!({
++                    "turn_id": turn_id,
++                    "session_key": session_key,
++                    "origin": origin.as_str(),
++                })
++            ),
++            "turn journal begun"
++        );
++        Some(Self::new(turn_id, session_key, 0, None))
++    }
++
++    /// Continue a killed turn: its journal and its steps so far. Returns the
++    /// journal plus row 0's payload (the turn's input).
++    pub fn resume(pending: &PendingResume) -> Option<(Self, serde_json::Value)> {
++        let journal = store::store()?;
++        let rows = match journal.rows(&pending.turn_id) {
++            Ok(rows) => rows,
++            Err(error) => {
++                ::zeroclaw_log::record!(
++                    WARN,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Read)
++                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                        .with_attrs(::serde_json::json!({
++                            "turn_id": pending.turn_id,
++                            "error": error.to_string(),
++                        })),
++                    "turn journal: reading a killed turn failed; not resuming it"
++                );
++                return None;
++            }
++        };
++        let user = rows
++            .first()
++            .filter(|row| row.kind == RowKind::User)?
++            .payload
++            .clone();
++        let seed = build_seed(&rows);
++        ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Start).with_attrs(
++                ::serde_json::json!({
++                    "turn_id": pending.turn_id,
++                    "session_key": pending.session_key,
++                    "attempt": pending.attempt,
++                    "replayed_messages": seed.messages.len(),
++                    "interrupted_calls": seed.interrupted_rounds,
++                    "steers": seed.steers.len(),
++                })
++            ),
++            "turn journal: resuming killed turn"
++        );
++        let resumed = Self::new(
++            &pending.turn_id,
++            &pending.session_key,
++            pending.attempt,
++            Some(seed.messages),
++        );
++        *resumed.0.steers.lock() = seed.steers;
++        Some((resumed, user))
++    }
++
++    pub fn turn_id(&self) -> &str {
++        &self.0.turn_id
++    }
++
++    /// 0 for a fresh turn, n for its n-th resume.
++    pub fn attempt(&self) -> i64 {
++        self.0.attempt
++    }
++
++    pub fn resumed(&self) -> bool {
++        self.0.attempt > 0
++    }
++
++    /// Steering texts the turn consumed (killed run included), in order.
++    pub fn steers(&self) -> Vec<String> {
++        self.0.steers.lock().clone()
++    }
++
++    /// The turn finished: drop its journal. Call right before the final
++    /// history write, so a death in between loses the turn (as without a
++    /// journal) instead of running it twice.
++    pub fn finish(&self) {
++        if !self.0.finished.swap(true, Ordering::SeqCst) {
++            delete(&self.0.turn_id, &self.0.session_key);
++        }
++    }
++
++    fn record(&self, kind: RowKind, payload: &serde_json::Value) {
++        if self.0.finished.load(Ordering::SeqCst) {
++            return;
++        }
++        let Some(journal) = store::store() else {
++            return;
++        };
++        match journal.append(&self.0.turn_id, kind, payload) {
++            Ok(true) => ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
++                    .with_attrs(::serde_json::json!({
++                        "turn_id": self.0.turn_id,
++                        "kind": kind.as_str(),
++                    })),
++                "turn journal step written"
++            ),
++            Ok(false) => ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
++                    .with_attrs(::serde_json::json!({
++                        "turn_id": self.0.turn_id,
++                        "kind": kind.as_str(),
++                    })),
++                "turn journal step skipped: journal gone"
++            ),
++            Err(error) => ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({
++                        "turn_id": self.0.turn_id,
++                        "kind": kind.as_str(),
++                        "error": error.to_string(),
++                    })),
++                "turn journal: writing a step failed"
++            ),
++        }
++    }
++
++    fn record_steer(&self, content: &str) {
++        self.0.steers.lock().push(content.to_string());
++        self.record(RowKind::Steer, &serde_json::json!({ "content": content }));
++    }
++
++    fn take_seed(&self) -> Vec<ChatMessage> {
++        self.0.seed.lock().take().unwrap_or_default()
++    }
++}
++
++/// The input of a killed turn (row 0's `content`), without claiming it.
++pub fn resume_input(pending: &PendingResume) -> Option<String> {
++    let rows = store::store()?.rows(&pending.turn_id).ok()?;
++    rows.first()
++        .filter(|row| row.kind == RowKind::User)?
++        .payload["content"]
++        .as_str()
++        .map(str::to_string)
++}
++
++tokio::task_local! {
++    static CURRENT: Option<TurnJournal>;
++}
++
++/// Run a turn with `journal` as its journal.
++pub async fn scope<F: Future>(journal: Option<TurnJournal>, fut: F) -> F::Output {
++    CURRENT.scope(journal, fut).await
++}
++
++fn current() -> Option<TurnJournal> {
++    CURRENT.try_with(Clone::clone).ok().flatten()
++}
++
++/// Outside any tool loop (the `Agent` round loop): the turn's journal, if
++/// no loop of it is running right now.
++fn current_outside_loop() -> Option<TurnJournal> {
++    current().filter(|journal| journal.0.depth.load(Ordering::SeqCst) == 0)
++}
++
++/// `Agent` round 0: the killed run's steps, placed right after the user
++/// message so they come before anything steered in since.
++pub(crate) fn take_seed_outside_loop() -> Vec<ChatMessage> {
++    current_outside_loop()
++        .map(|journal| journal.take_seed())
++        .unwrap_or_default()
++}
++
++/// `Agent` round loop: steering messages entering the turn.
++pub(crate) fn record_agent_steers(messages: &[ChatMessage]) {
++    let Some(journal) = current_outside_loop() else {
++        return;
++    };
++    for message in messages {
++        journal.record_steer(&message.content);
++    }
++}
++
++/// One tool-loop run's handle on the turn journal. Only the outermost loop
++/// gets the journal; every loop counts its depth while it runs.
++pub(crate) struct LoopJournal {
++    top: Option<TurnJournal>,
++    held: Option<TurnJournal>,
++}
++
++impl Drop for LoopJournal {
++    fn drop(&mut self) {
++        if let Some(held) = &self.held {
++            held.0.depth.fetch_sub(1, Ordering::SeqCst);
++        }
++    }
++}
++
++pub(crate) fn enter_loop() -> LoopJournal {
++    let Some(journal) = current() else {
++        return LoopJournal {
++            top: None,
++            held: None,
++        };
++    };
++    let outer = journal.0.depth.fetch_add(1, Ordering::SeqCst) == 0;
++    LoopJournal {
++        top: outer.then(|| journal.clone()),
++        held: Some(journal),
++    }
++}
++
++impl LoopJournal {
++    /// The killed run's steps not yet placed (channel turns: no `Agent`).
++    pub(crate) fn take_seed(&self) -> Vec<ChatMessage> {
++        self.top
++            .as_ref()
++            .map(TurnJournal::take_seed)
++            .unwrap_or_default()
++    }
++
++    /// Tool calls about to run (approval and execution). Journals the round
++    /// as it reads if every call is interrupted, so a death from here on
++    /// resumes without running any of them again.
++    pub(crate) fn record_calls_in_flight(
++        &self,
++        assistant_history_content: &str,
++        native_tool_calls: &[ToolCall],
++        tool_calls: &[ParsedToolCall],
++        use_native_tools: bool,
++    ) {
++        let Some(journal) = &self.top else {
++            return;
++        };
++        let messages = interrupted_round(
++            assistant_history_content,
++            native_tool_calls,
++            tool_calls,
++            use_native_tools,
++        );
++        journal.record(
++            RowKind::AssistantCalls,
++            &serde_json::json!({ "messages": messages, "calls": tool_calls.len() }),
++        );
++    }
++
++    /// The round as appended to history once its calls finished, plus the
++    /// sticky-context pins as they stand now.
++    pub(crate) fn record_round(&self, messages: &[ChatMessage]) {
++        let Some(journal) = &self.top else {
++            return;
++        };
++        let pins = crate::agent::sticky_context::current().and_then(|pins| pins.to_json());
++        journal.record(
++            RowKind::ToolResult,
++            &serde_json::json!({ "messages": messages, "pins": pins }),
++        );
++    }
++
++    /// A steering message the loop drained into the turn.
++    pub(crate) fn record_steer(&self, content: &str) {
++        if let Some(journal) = &self.top {
++            journal.record_steer(content);
++        }
++    }
++}
++
++/// The history messages of a tool round whose every call was interrupted.
++pub(crate) fn interrupted_round(
++    assistant_history_content: &str,
++    native_tool_calls: &[ToolCall],
++    tool_calls: &[ParsedToolCall],
++    use_native_tools: bool,
++) -> Vec<ChatMessage> {
++    use std::fmt::Write as _;
++    let results: Vec<crate::agent::turn::results_collect::ToolRoundResult> = tool_calls
++        .iter()
++        .map(
++            |call| crate::agent::turn::results_collect::ToolRoundResult {
++                tool_call_id: call.tool_call_id.clone(),
++                output: INTERRUPTED_TOOL_RESULT.to_string(),
++                attachments: Vec::new(),
++            },
++        )
++        .collect();
++    let mut prompt_results = String::new();
++    for call in tool_calls {
++        let _ = writeln!(
++            prompt_results,
++            "<tool_result name=\"{}\">\n{}\n</tool_result>",
++            call.name, INTERRUPTED_TOOL_RESULT
++        );
++    }
++    let mut messages = Vec::new();
++    crate::agent::turn::history_append::append_tool_round_to_history(
++        &mut messages,
++        assistant_history_content.to_string(),
++        native_tool_calls,
++        &results,
++        &prompt_results,
++        use_native_tools,
++    );
++    messages
++}
++
++/// A killed run's steps as history messages.
++#[derive(Debug, Default)]
++pub struct Seed {
++    pub messages: Vec<ChatMessage>,
++    /// Rounds replayed as interrupted (their calls were in flight).
++    pub interrupted_rounds: usize,
++    pub steers: Vec<String>,
++}
++
++fn payload_messages(row: &JournalRow) -> Vec<ChatMessage> {
++    serde_json::from_value(row.payload["messages"].clone()).unwrap_or_default()
++}
++
++/// Rebuild the killed run's steps after row 0: finished rounds as they were
++/// appended, a round whose calls were in flight as interrupted, steers in
++/// their place (one that arrived after the death follows the open round).
++/// Calls journaled again without a result in between were abandoned by the
++/// loop and are dropped.
++pub fn build_seed(rows: &[JournalRow]) -> Seed {
++    let mut seed = Seed::default();
++    let mut open_round: Option<Vec<ChatMessage>> = None;
++    for row in rows.iter().filter(|row| row.kind != RowKind::User) {
++        match row.kind {
++            RowKind::AssistantCalls => open_round = Some(payload_messages(row)),
++            RowKind::ToolResult => {
++                open_round = None;
++                seed.messages.extend(payload_messages(row));
++            }
++            RowKind::Steer => {
++                if let Some(round) = open_round.take() {
++                    seed.interrupted_rounds += 1;
++                    seed.messages.extend(round);
++                }
++                let content = row.payload["content"].as_str().unwrap_or_default();
++                seed.steers.push(content.to_string());
++                seed.messages.push(ChatMessage::user(content));
++            }
++            RowKind::User => {}
++        }
++    }
++    if let Some(round) = open_round {
++        seed.interrupted_rounds += 1;
++        seed.messages.extend(round);
++    }
++    seed
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    fn row(seq: i64, kind: RowKind, payload: serde_json::Value) -> JournalRow {
++        JournalRow {
++            seq,
++            kind,
++            payload,
++            created_at_ms: 0,
++        }
++    }
++
++    fn call(id: &str, name: &str) -> ParsedToolCall {
++        ParsedToolCall {
++            name: name.into(),
++            arguments: json!({}),
++            tool_call_id: Some(id.into()),
++        }
++    }
++
++    #[test]
++    fn turn_resume_interrupted_round_gives_every_call_a_synthetic_result() {
++        let native = vec![ToolCall {
++            id: "c1".into(),
++            name: "shell".into(),
++            arguments: "{}".into(),
++            extra_content: None,
++        }];
++        let messages = interrupted_round("calling", &native, &[call("c1", "shell")], true);
++        assert_eq!(messages.len(), 2);
++        assert_eq!(messages[0].role, "assistant");
++        assert_eq!(messages[1].role, "tool");
++        let result: serde_json::Value = serde_json::from_str(&messages[1].content).unwrap();
++        assert_eq!(result["tool_call_id"], "c1");
++        assert_eq!(result["content"], INTERRUPTED_TOOL_RESULT);
++
++        // Prompt-mode tools: one user carrier with a result per call.
++        let mut text_call = call("x", "file_read");
++        text_call.tool_call_id = None;
++        let messages = interrupted_round("<tool_call>…", &[], &[text_call], false);
++        assert_eq!(messages.len(), 2);
++        assert_eq!(messages[1].role, "user");
++        assert!(messages[1].content.contains(INTERRUPTED_TOOL_RESULT));
++        assert!(messages[1].content.contains("file_read"));
++    }
++
++    #[test]
++    fn turn_resume_seed_replays_results_and_interrupts_open_calls() {
++        let finished = vec![ChatMessage::assistant("a1"), ChatMessage::tool("r1")];
++        let open = vec![
++            ChatMessage::assistant("a2"),
++            ChatMessage::tool(INTERRUPTED_TOOL_RESULT),
++        ];
++        let rows = vec![
++            row(0, RowKind::User, json!({"content": "do it"})),
++            row(
++                1,
++                RowKind::AssistantCalls,
++                json!({"messages": [{"role": "assistant", "content": "a1"}, {"role": "tool", "content": "x"}]}),
++            ),
++            row(2, RowKind::ToolResult, json!({"messages": finished})),
++            row(3, RowKind::Steer, json!({"content": "also this"})),
++            row(4, RowKind::AssistantCalls, json!({"messages": open})),
++            row(5, RowKind::Steer, json!({"content": "sent while dead"})),
++        ];
++        let seed = build_seed(&rows);
++        let roles: Vec<(&str, &str)> = seed
++            .messages
++            .iter()
++            .map(|m| (m.role.as_str(), m.content.as_str()))
++            .collect();
++        assert_eq!(
++            roles,
++            vec![
++                ("assistant", "a1"),
++                ("tool", "r1"),
++                ("user", "also this"),
++                ("assistant", "a2"),
++                ("tool", INTERRUPTED_TOOL_RESULT),
++                ("user", "sent while dead"),
++            ]
++        );
++        assert_eq!(seed.interrupted_rounds, 1);
++        assert_eq!(seed.steers, vec!["also this", "sent while dead"]);
++    }
++
++    #[test]
++    fn turn_resume_seed_drops_abandoned_calls_and_closes_trailing_open_round() {
++        let rows = vec![
++            row(0, RowKind::User, json!({"content": "go"})),
++            row(
++                1,
++                RowKind::AssistantCalls,
++                json!({"messages": [{"role": "assistant", "content": "abandoned"}]}),
++            ),
++            row(
++                2,
++                RowKind::AssistantCalls,
++                json!({"messages": [{"role": "assistant", "content": "open"}]}),
++            ),
++        ];
++        let seed = build_seed(&rows);
++        assert_eq!(seed.messages.len(), 1);
++        assert_eq!(seed.messages[0].content, "open");
++        assert_eq!(seed.interrupted_rounds, 1);
++    }
++
++    #[tokio::test]
++    async fn turn_resume_only_the_outermost_loop_journals() {
++        let journal = TurnJournal::new("t", "s", 0, Some(vec![ChatMessage::user("seed")]));
++        scope(Some(journal.clone()), async {
++            let outer = enter_loop();
++            assert!(outer.top.is_some());
++            {
++                let nested = enter_loop();
++                assert!(nested.top.is_none(), "subagent loops never journal");
++                assert!(nested.take_seed().is_empty());
++            }
++            assert!(take_seed_outside_loop().is_empty(), "a loop is running");
++            assert_eq!(outer.take_seed().len(), 1);
++            assert!(outer.take_seed().is_empty(), "seed is placed once");
++        })
++        .await;
++        assert_eq!(journal.0.depth.load(Ordering::SeqCst), 0);
++        journal.0.finished.store(true, Ordering::SeqCst);
++    }
++}
+diff --git a/crates/zeroclaw-runtime/src/daemon/mod.rs b/crates/zeroclaw-runtime/src/daemon/mod.rs
+index 3c2c8bf..32e5303 100644
+--- a/crates/zeroclaw-runtime/src/daemon/mod.rs
++++ b/crates/zeroclaw-runtime/src/daemon/mod.rs
+@@ -1412,6 +1412,11 @@ pub async fn run_with_authority(
+             exit.await
+         }
+     };
++    // Turns dropped from here on are killed, not finished: they keep their
++    // journal so the next process resumes them. A reload ends them as before.
++    if matches!(exit_result, Ok(DaemonExit::Shutdown)) {
++        zeroclaw_infra::turn_journal::mark_process_stopping();
++    }
+     match &exit_result {
+         Ok(exit) => crate::health::mark_component_error(
+             "daemon",
+-- 
+2.56.1
+

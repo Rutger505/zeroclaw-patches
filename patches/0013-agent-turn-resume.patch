@@ -1,4 +1,4 @@
-From 72a82ddbc2f6a56e9fb2c33c71dfbfe5b8c419c1 Mon Sep 17 00:00:00 2001
+From 08b0ab9933fab73f6d6deabf2895bf2e9b3be52f Mon Sep 17 00:00:00 2001
 From: Rocky <rocky@zeroclaw>
 Date: Sun, 29 Nov 2026 15:37:01 +0000
 Subject: [PATCH] feat(agent): resume turns killed by a daemon restart;
@@ -25,15 +25,16 @@ channel interrupts on new messages.
  crates/zeroclaw-gateway/src/api.rs            |  85 ++
  crates/zeroclaw-gateway/src/dashboard_core.rs |  19 +
  crates/zeroclaw-gateway/src/lib.rs            |   5 +
- crates/zeroclaw-gateway/src/ws.rs             | 819 +++++++++++++++--
+ crates/zeroclaw-gateway/src/ws.rs             | 878 ++++++++++++++++--
+ crates/zeroclaw-gateway/src/ws_turn_watch.rs  | 128 ++-
  crates/zeroclaw-infra/src/lib.rs              |   8 +-
- crates/zeroclaw-infra/src/turn_journal.rs     | 865 ++++++++++++++++++
+ crates/zeroclaw-infra/src/turn_journal.rs     | 865 +++++++++++++++++
  crates/zeroclaw-runtime/src/agent/agent.rs    |   7 +-
  crates/zeroclaw-runtime/src/agent/mod.rs      |   1 +
  crates/zeroclaw-runtime/src/agent/turn/mod.rs |  19 +
  .../src/agent/turn_journal.rs                 | 630 +++++++++++++
  crates/zeroclaw-runtime/src/daemon/mod.rs     |   5 +
- 13 files changed, 2765 insertions(+), 81 deletions(-)
+ 14 files changed, 2949 insertions(+), 84 deletions(-)
  create mode 100644 crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
  create mode 100644 crates/zeroclaw-infra/src/turn_journal.rs
  create mode 100644 crates/zeroclaw-runtime/src/agent/turn_journal.rs
@@ -488,7 +489,7 @@ index 0000000..f5ae154
 +    }
 +}
 diff --git a/crates/zeroclaw-gateway/src/api.rs b/crates/zeroclaw-gateway/src/api.rs
-index 441ca7d..1572126 100644
+index 441ca7d..bc8b481 100644
 --- a/crates/zeroclaw-gateway/src/api.rs
 +++ b/crates/zeroclaw-gateway/src/api.rs
 @@ -2118,6 +2118,91 @@ pub async fn handle_api_session_delete(
@@ -538,7 +539,7 @@ index 441ca7d..1572126 100644
 +        .session_backend
 +        .as_ref()
 +        .and_then(|backend| backend.get_session_agent_alias(&session_key).ok().flatten());
-+    let live = crate::ws_turn_watch::attach(&session_key).is_some()
++    let live = crate::ws_turn_watch::is_running(&session_key)
 +        || zeroclaw_infra::turn_journal::pending(&session_key).is_some();
 +    let Some(agent_alias) = agent_alias else {
 +        if !live {
@@ -644,7 +645,7 @@ index c57ed56..4de2fbb 100644
      // One accept loop for plain and TLS connections. Every connection
      // watches this gateway's stop and serves through `admission`, so after
 diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
-index ca7d5a8..c25b452 100644
+index ca7d5a8..bc75b93 100644
 --- a/crates/zeroclaw-gateway/src/ws.rs
 +++ b/crates/zeroclaw-gateway/src/ws.rs
 @@ -363,12 +363,15 @@ enum Sent {
@@ -681,7 +682,22 @@ index ca7d5a8..c25b452 100644
      // How much of the persisted transcript this connection's history reflects.
      // Read the generation before seeding so a write landing in between shows
      // up as a changed generation on the next turn, which is the safe direction.
-@@ -1013,30 +1024,40 @@ async fn handle_socket(
+@@ -971,7 +982,13 @@ async fn handle_socket(
+     if let Some(ref text) = first_msg_fallback {
+         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text) {
+             if parsed["type"].as_str() == Some("message") {
+-                if let Some(content) = first_chat_message_content(text) {
++                if let Some(content) = first_chat_message_content(text)
++                    && session_turn_elsewhere(&session_key)
++                {
++                    if !steer_and_follow(&state, &mut sender, &mut receiver, &mut ping_interval, &session_key, &turn_target, content).await {
++                        return;
++                    }
++                } else if let Some(content) = first_chat_message_content(text) {
+                     let turn_lease = match state
+                         .reserve_agent_turn_at(agent_alias.clone(), turn_generation)
+                     {
+@@ -1013,30 +1030,40 @@ async fn handle_socket(
                                  return;
                              }
                          };
@@ -742,7 +758,7 @@ index ca7d5a8..c25b452 100644
                      return;
                  }
              } else {
-@@ -1185,7 +1206,7 @@ async fn handle_socket(
+@@ -1185,7 +1212,7 @@ async fn handle_socket(
  
                  // ── attach: follow a turn another socket started ──
                  if msg_type == "attach" {
@@ -751,7 +767,24 @@ index ca7d5a8..c25b452 100644
                          break;
                      }
                      continue;
-@@ -1249,24 +1270,38 @@ async fn handle_socket(
+@@ -1214,6 +1241,16 @@ async fn handle_socket(
+                     continue;
+                 }
+ 
++                // Another turn of this session runs (another socket's, or one
++                // resumed after a restart): the message steers it and this
++                // socket follows it to its end.
++                if session_turn_elsewhere(&session_key) {
++                    if !steer_and_follow(&state, &mut sender, &mut receiver, &mut ping_interval, &session_key, &turn_target, content).await {
++                        break;
++                    }
++                    continue;
++                }
++
+                 let _turn_lease = match state
+                     .reserve_agent_turn_at(agent_alias.clone(), turn_generation)
+                 {
+@@ -1249,24 +1286,38 @@ async fn handle_socket(
                      }
                  };
  
@@ -807,7 +840,7 @@ index ca7d5a8..c25b452 100644
                      break;
                  }
              }
-@@ -1747,25 +1782,101 @@ fn detach_mid_turn(session_key: &str, turn_id: &str, pending_approvals: &Pending
+@@ -1747,25 +1798,101 @@ fn detach_mid_turn(session_key: &str, turn_id: &str, pending_approvals: &Pending
  
  /// `{"type":"attach"}`: follow the turn running on this session from another
  /// socket (see `ws_turn_watch`). Sends `attached` (`running`, `turn_id`,
@@ -920,7 +953,7 @@ index ca7d5a8..c25b452 100644
          if sender.send(Message::Text(frame.to_string().into())).await.is_err() {
              return false;
          }
-@@ -1787,13 +1898,8 @@ async fn attach_running_turn(
+@@ -1787,13 +1914,8 @@ async fn attach_running_turn(
                      }
                  }
                  ClientFrame::Ignore => {}
@@ -936,7 +969,7 @@ index ca7d5a8..c25b452 100644
                          return false;
                      }
                  }
-@@ -1807,6 +1913,459 @@ async fn attach_running_turn(
+@@ -1807,6 +1929,500 @@ async fn attach_running_turn(
      }
  }
  
@@ -1039,6 +1072,47 @@ index ca7d5a8..c25b452 100644
 +            sender.send(reply(err)).await.is_ok()
 +        }
 +    }
++}
++
++/// A turn of this session runs without this socket owning it, or a killed
++/// one waits to resume.
++fn session_turn_elsewhere(session_key: &str) -> bool {
++    crate::ws_turn_watch::is_running(session_key)
++        || zeroclaw_infra::turn_journal::pending(session_key)
++            .is_some_and(|pending| pending.origin == zeroclaw_infra::turn_journal::Origin::Ws)
++}
++
++/// A message for a session whose turn this socket does not own: steer that
++/// turn (or queue it as the next one) and follow it like `attach`. Returns
++/// false once the client is gone.
++async fn steer_and_follow<S, R>(
++    state: &AppState,
++    sender: &mut S,
++    receiver: &mut R,
++    ping_interval: &mut Option<tokio::time::Interval>,
++    session_key: &str,
++    target: &WsTurnTarget,
++    content: String,
++) -> bool
++where
++    S: futures_util::Sink<Message> + Unpin,
++    R: futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
++{
++    let notice = match steer_ws_session(state, session_key, target, content) {
++        SteerDelivery::Steered => None,
++        SteerDelivery::Queued => Some(serde_json::json!({ "type": "steer_queued", "next_turn": true })),
++        SteerDelivery::Full => Some(serde_json::json!({
++            "type": "error",
++            "message": "Steering queue is full for the running turn",
++            "code": "STEERING_QUEUE_FULL"
++        })),
++    };
++    if let Some(notice) = notice
++        && sender.send(Message::Text(notice.to_string().into())).await.is_err()
++    {
++        return false;
++    }
++    attach_running_turn(state, sender, receiver, ping_interval, session_key, target).await
 +}
 +
 +/// Where a steering message for a WS session went.
@@ -1396,7 +1470,7 @@ index ca7d5a8..c25b452 100644
  fn has_assistant_chat_message(messages: &[zeroclaw_providers::ConversationMessage]) -> bool {
      messages.iter().any(|message| {
          matches!(
-@@ -2199,6 +2758,42 @@ fn build_done_frame_json(
+@@ -2199,6 +2815,42 @@ fn build_done_frame_json(
      done
  }
  
@@ -1439,7 +1513,7 @@ index ca7d5a8..c25b452 100644
  /// Process a single chat message through the agent and send the response.
  /// Uses [`Agent::turn_streamed`] so that intermediate text chunks, tool calls,
  /// and tool results are forwarded to the WebSocket client in real time.
-@@ -2206,11 +2801,14 @@ fn build_done_frame_json(
+@@ -2206,11 +2858,14 @@ fn build_done_frame_json(
  /// Returns `true` when the client went away mid-turn. The turn still ran to
  /// completion and was persisted; the caller should stop servicing the socket.
  #[allow(clippy::too_many_arguments)]
@@ -1457,7 +1531,7 @@ index ca7d5a8..c25b452 100644
      approval_event_rx: &mut tokio::sync::mpsc::Receiver<zeroclaw_api::agent::TurnEvent>,
      pending_approvals: &PendingApprovals,
      ping_interval: &mut Option<tokio::time::Interval>,
-@@ -2226,9 +2824,15 @@ async fn process_chat_message(
+@@ -2226,9 +2881,15 @@ async fn process_chat_message(
      auth_subject: Option<&str>,
      // The dashboard session that opened the socket, if one did.
      session: &mut Option<crate::dashboard_session::SessionWatch>,
@@ -1474,7 +1548,7 @@ index ca7d5a8..c25b452 100644
  
      // The caller holds the session permit, which every gateway transcript
      // writer takes. A socket that connected while a detached turn was still
-@@ -2284,13 +2888,58 @@ async fn process_chat_message(
+@@ -2284,13 +2945,58 @@ async fn process_chat_message(
          "model": turn_model,
      }));
  
@@ -1537,7 +1611,7 @@ index ca7d5a8..c25b452 100644
  
      // ── Cancellation token lifecycle ─────────────────────────────
      // Create a token before the turn starts so the abort endpoint
-@@ -2307,8 +2956,6 @@ async fn process_chat_message(
+@@ -2307,8 +3013,6 @@ async fn process_chat_message(
  
      // Channel for streaming turn events from the agent.
      let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<TurnEvent>(64);
@@ -1546,7 +1620,7 @@ index ca7d5a8..c25b452 100644
  
      let content_owned = content.to_string();
      let session_key_owned = session_key.to_string();
-@@ -2357,7 +3004,11 @@ async fn process_chat_message(
+@@ -2357,7 +3061,11 @@ async fn process_chat_message(
                      ),
                  ),
              ));
@@ -1559,7 +1633,7 @@ index ca7d5a8..c25b452 100644
      });
  
      // Drive both futures concurrently: the agent turn produces events
-@@ -2540,13 +3191,16 @@ async fn process_chat_message(
+@@ -2540,13 +3248,16 @@ async fn process_chat_message(
                                                  });
                                                  send_to_viewer!(Message::Text(err.to_string().into()));
                                              }
@@ -1582,7 +1656,7 @@ index ca7d5a8..c25b452 100644
                                              }
                                          }
                                      }
-@@ -2699,6 +3353,11 @@ async fn process_chat_message(
+@@ -2699,6 +3410,11 @@ async fn process_chat_message(
      };
  
      let (result, client_gone) = tokio::join!(turn_fut, forward_fut);
@@ -1594,7 +1668,7 @@ index ca7d5a8..c25b452 100644
  
      // ── Remove cancel token (turn finished) ──────────────────────
      remove_cancel_token_if_current(
-@@ -2948,6 +3607,10 @@ async fn process_chat_message(
+@@ -2948,6 +3664,10 @@ async fn process_chat_message(
              let safeguard_notice = outcome.safeguard_fallback.as_ref();
              let mut done = build_done_frame_json(&meta, &usage_by_provider_vec);
              usage_fold.insert_subagent_totals(&mut done);
@@ -1605,7 +1679,7 @@ index ca7d5a8..c25b452 100644
              for frame in success_terminal_ws_frames(safeguard_notice, done) {
                  turn_watch.record(&frame);
                  let _ = sender.send(Message::Text(frame.to_string().into())).await;
-@@ -5070,8 +5733,8 @@ data: {\"type\":\"message_stop\"}\n\n",
+@@ -5070,8 +5790,8 @@ data: {\"type\":\"message_stop\"}\n\n",
          assert_eq!(head["running"], true, "{head}");
          assert!(head["turn_id"].as_str().is_some_and(|id| !id.is_empty()));
  
@@ -1616,6 +1690,193 @@ index ca7d5a8..c25b452 100644
          let refused = frames_until(&mut watcher, "error").await;
          assert_eq!(refused.last().unwrap()["code"], "ATTACHED_READ_ONLY");
  
+diff --git a/crates/zeroclaw-gateway/src/ws_turn_watch.rs b/crates/zeroclaw-gateway/src/ws_turn_watch.rs
+index 328c748..edab6a1 100644
+--- a/crates/zeroclaw-gateway/src/ws_turn_watch.rs
++++ b/crates/zeroclaw-gateway/src/ws_turn_watch.rs
+@@ -5,13 +5,37 @@
+ //! sees its steps. Every frame a turn sends is also recorded here, so a new
+ //! socket on the same session can send `{"type":"attach"}` and get the frames
+ //! so far plus the rest live, ending with the terminal frame (`done`,
+-//! `aborted` or `error`). Read-only: approvals, `ask_user` answers and steering
+-//! stay with the socket that started the turn.
++//! `aborted` or `error`). A turn started with a [`TurnInbox`] also takes
++//! steering messages and approval / `ask_user` answers from attached
++//! sockets (and is how a headless resumed turn is reached at all).
+ 
++use crate::ws_approval::PendingApprovals;
+ use parking_lot::Mutex;
+ use std::collections::HashMap;
+ use std::sync::{Arc, OnceLock};
+ use tokio::sync::mpsc;
++use zeroclaw_runtime::agent::SteeringInput;
++
++/// Where a running turn takes input from sockets other than its owner.
++pub struct TurnInbox {
++    pub steering: mpsc::Sender<SteeringInput>,
++    pub approvals: PendingApprovals,
++    /// 0 for a fresh turn, n for the n-th resume of a killed one.
++    pub attempt: i64,
++}
++
++/// What became of a steering message.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum SteerOutcome {
++    /// Queued into the running turn.
++    Steered,
++    /// The running turn's steering queue is full.
++    Full,
++    /// The session's killed turn waits to resume; journaled for it.
++    Journaled,
++    /// No turn takes it any more (none running, or past its last drain).
++    NoTurn,
++}
+ 
+ #[derive(Default)]
+ struct Inner {
+@@ -23,6 +47,7 @@ struct Inner {
+ struct TurnWatch {
+     session_key: String,
+     turn_id: String,
++    inbox: Option<TurnInbox>,
+     inner: Mutex<Inner>,
+ }
+ 
+@@ -39,9 +64,19 @@ pub struct TurnRecorder(Arc<TurnWatch>);
+ /// Start recording the turn `turn_id` on `session_key` (one turn per session:
+ /// the session permit serializes them).
+ pub fn start(session_key: &str, turn_id: &str) -> TurnRecorder {
++    start_watch(session_key, turn_id, None)
++}
++
++/// Like [`start`], reachable for steering and answers from other sockets.
++pub fn start_with(session_key: &str, turn_id: &str, inbox: TurnInbox) -> TurnRecorder {
++    start_watch(session_key, turn_id, Some(inbox))
++}
++
++fn start_watch(session_key: &str, turn_id: &str, inbox: Option<TurnInbox>) -> TurnRecorder {
+     let watch = Arc::new(TurnWatch {
+         session_key: session_key.to_string(),
+         turn_id: turn_id.to_string(),
++        inbox,
+         inner: Mutex::new(Inner::default()),
+     });
+     registry()
+@@ -90,6 +125,8 @@ impl Drop for TurnRecorder {
+ 
+ pub struct Attached {
+     pub turn_id: String,
++    /// 0 for a fresh turn, n for the n-th resume of a killed one.
++    pub attempt: i64,
+     /// Frames the turn sent before the attach, streamed deltas merged.
+     pub replay: Vec<serde_json::Value>,
+     /// Frames after the attach; closed once the turn has ended.
+@@ -108,11 +145,47 @@ pub fn attach(session_key: &str) -> Option<Attached> {
+     inner.watchers.push(tx);
+     Some(Attached {
+         turn_id: watch.turn_id.clone(),
++        attempt: watch.inbox.as_ref().map_or(0, |inbox| inbox.attempt),
+         replay: inner.frames.clone(),
+         live,
+     })
+ }
+ 
++/// Steer the session's running turn. With none running, a killed turn that
++/// waits to resume gets it journaled; both checks run under the registry
++/// lock the resumer registers under, so the message lands on one side.
++pub fn steer(session_key: &str, input: SteeringInput) -> SteerOutcome {
++    let registry = registry().lock();
++    let live = registry
++        .get(session_key)
++        .filter(|watch| !watch.inner.lock().ended);
++    if let Some(inbox) = live.and_then(|watch| watch.inbox.as_ref()) {
++        return match inbox.steering.try_send(input) {
++            Ok(()) => SteerOutcome::Steered,
++            Err(mpsc::error::TrySendError::Full(_)) => SteerOutcome::Full,
++            Err(mpsc::error::TrySendError::Closed(_)) => SteerOutcome::NoTurn,
++        };
++    }
++    if zeroclaw_infra::turn_journal::journal_steer_if_pending(session_key, input.text()) {
++        return SteerOutcome::Journaled;
++    }
++    SteerOutcome::NoTurn
++}
++
++/// Whether a turn that takes steering runs on the session.
++pub fn is_running(session_key: &str) -> bool {
++    registry()
++        .lock()
++        .get(session_key)
++        .is_some_and(|watch| watch.inbox.is_some() && !watch.inner.lock().ended)
++}
++
++/// Pending approvals / `ask_user` questions of the session's running turn.
++pub fn approvals(session_key: &str) -> Option<PendingApprovals> {
++    let watch = registry().lock().get(session_key).cloned()?;
++    watch.inbox.as_ref().map(|inbox| inbox.approvals.clone())
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -148,6 +221,57 @@ mod tests {
+         assert!(attach("gw_watch_a").is_none(), "ended turn is gone");
+     }
+ 
++    #[test]
++    fn steer_inbox_reaches_the_running_turn_then_reports_no_turn() {
++        let (tx, mut rx) = mpsc::channel(1);
++        let rec = start_with(
++            "gw_steer_a",
++            "turn-1",
++            TurnInbox {
++                steering: tx,
++                approvals: crate::ws_approval::new_pending_approvals(),
++                attempt: 1,
++            },
++        );
++        assert_eq!(attach("gw_steer_a").unwrap().attempt, 1);
++        assert!(is_running("gw_steer_a"));
++        assert!(approvals("gw_steer_a").is_some());
++        assert_eq!(
++            steer("gw_steer_a", SteeringInput::new("one")),
++            SteerOutcome::Steered
++        );
++        assert_eq!(
++            steer("gw_steer_a", SteeringInput::new("two")),
++            SteerOutcome::Full
++        );
++        assert_eq!(rx.try_recv().unwrap().text(), "one");
++        // The turn closed its steering after its last drain: queue elsewhere.
++        rx.close();
++        assert_eq!(
++            steer("gw_steer_a", SteeringInput::new("late")),
++            SteerOutcome::NoTurn
++        );
++        drop(rec);
++        assert_eq!(
++            steer("gw_steer_a", SteeringInput::new("after")),
++            SteerOutcome::NoTurn
++        );
++        assert!(approvals("gw_steer_a").is_none());
++        assert!(!is_running("gw_steer_a"));
++    }
++
++    #[test]
++    fn steer_inbox_read_only_turn_takes_no_steering() {
++        let rec = start("gw_steer_b", "turn-1");
++        assert_eq!(
++            steer("gw_steer_b", SteeringInput::new("x")),
++            SteerOutcome::NoTurn
++        );
++        assert!(approvals("gw_steer_b").is_none());
++        assert!(!is_running("gw_steer_b"));
++        drop(rec);
++    }
++
+     #[test]
+     fn ws_turn_watch_no_running_turn() {
+         assert!(attach("gw_watch_none").is_none());
 diff --git a/crates/zeroclaw-infra/src/lib.rs b/crates/zeroclaw-infra/src/lib.rs
 index 1d7faec..09386ad 100644
 --- a/crates/zeroclaw-infra/src/lib.rs

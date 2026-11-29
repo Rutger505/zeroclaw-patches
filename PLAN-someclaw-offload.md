@@ -27,7 +27,7 @@ Items
 Stays in someclaw: titles, pairing, search, drafts, archive, unread, previews, per-chat model (0001), ask_user routing (0003), attach (0004), holding sockets.
 
 Status
-- [x] 0 upgrade (v0.9.0)  - [x] 1 built (0010)  - [x] 1 live (p3) + someclaw cleanup deployed 6dbccc6 (skills.ts/unpin gone, truncate via 0011, dead turns gone, 429 via 0012)  - [ ] 2 - [x] 3 (someclaw side deployed 2026-11-29; 0012 untested vs real 429)  - [x] 4 checked
+- [x] 0 upgrade (v0.9.0)  - [x] 1 built (0010)  - [x] 1 live (p3) + someclaw cleanup deployed 6dbccc6 (skills.ts/unpin gone, truncate via 0011, dead turns gone, 429 via 0012)  - [~] 2 built (0013, v0.9.0-p4 released, x86_64 sha256 66bcf888b5deddf2eeedb7699e63babe433745d9752a283bfa07ca7041d60d52) - [x] 3 (someclaw side deployed 2026-11-29; 0012 untested vs real 429)  - [x] 4 checked
 
 Item 2 design (draft, not agreed)
 - Journal: sqlite table `turn_journal` (turn_id, session_key, origin ws|channel + reply target, seq, kind user|assistant_calls|tool_result|steer, json, attempt). Written durably per step (shutdown aborts futures, nothing runs on cancel); deleted in the same tx as the final history write. History unchanged: only final answer.
@@ -40,3 +40,5 @@ Item 2 design (draft, not agreed)
 - Pitfalls: config may change across restart (drop calls to removed tools); pending approval/ask_user re-asked; WS user msg not persisted at turn start (journal row 0); partial streamed text lost.
 
 Progress log (autonomous run from 2026-11-29 'go': steps 1 someclaw cleanup ✓ → 2 patch 0013 → release+bump → test kill/steer WS+channel → remove workarounds someclaw + sync defer → 5 watchdog, cron-to-origin, cross-channel session)
+
+- 2026-11-29 17:05: p4 CI green + released. Next: homelab bump PR → p4, merge, verify live; then kill/steer tests.

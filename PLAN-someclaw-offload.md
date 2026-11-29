@@ -27,7 +27,7 @@ Items
 Stays in someclaw: titles, pairing, search, drafts, archive, unread, previews, per-chat model (0001), ask_user routing (0003), attach (0004), holding sockets.
 
 Status
-- [x] 0 upgrade (v0.9.0)  - [x] 1 built (0010)  - [x] 1 live (p3) + someclaw cleanup deployed 6dbccc6 (skills.ts/unpin gone, truncate via 0011, dead turns gone, 429 via 0012)  - [~] 2 built (0013, v0.9.0-p4 released, x86_64 sha256 66bcf888b5deddf2eeedb7699e63babe433745d9752a283bfa07ca7041d60d52) - [x] 3 (someclaw side deployed 2026-11-29; 0012 untested vs real 429)  - [x] 4 checked
+- [x] 0 upgrade (v0.9.0)  - [x] 1 built (0010)  - [x] 1 live (p3) + someclaw cleanup deployed 6dbccc6 (skills.ts/unpin gone, truncate via 0011, dead turns gone, 429 via 0012)  - [x] 2 live p4, WS kill-tested 2x (resume attempt 1+2 OK, someclaw dc19e63 reattaches, no resend); channel resume untested live (0013, v0.9.0-p4 released, x86_64 sha256 66bcf888b5deddf2eeedb7699e63babe433745d9752a283bfa07ca7041d60d52) - [x] 3 (someclaw side deployed 2026-11-29; 0012 untested vs real 429)  - [x] 4 checked
 
 Item 2 design (draft, not agreed)
 - Journal: sqlite table `turn_journal` (turn_id, session_key, origin ws|channel + reply target, seq, kind user|assistant_calls|tool_result|steer, json, attempt). Written durably per step (shutdown aborts futures, nothing runs on cancel); deleted in the same tx as the final history write. History unchanged: only final answer.
@@ -47,3 +47,4 @@ Progress log (autonomous run from 2026-11-29 'go': steps 1 someclaw cleanup ✓ 
 - 2026-11-29 18:35: kill test #1: `sudo systemd-run --on-active=20 systemctl restart zeroclaw` from session gw_dab9a060 turn d49549f6 (also applies config.toml schema-4 rewrite warning). After: check journalctl resume lines, turn_journal attempt=1, someclaw did NOT resend (no <cut-off-turn> in next msg).
 - 2026-11-29 18:50: kill test 1 OK on ZeroClaw side (resumed, attempt 1, in-flight sleep got synthetic interrupted result) BUT someclaw still resent <cut-off-turn> (landed as steer). someclaw dc19e63 drops resend/inflight steps/steer-forwarding, attaches instead: deploying. Next: kill test 2 (expect no resend), then sync restart-deferral removal.
 - 18:41: kill test 2 fired (someclaw dc19e63 live). Check: someclaw log 'attached ... resumed', no 'resending'.
+- 2026-11-29 18:55: kill test 2 OK (attached resumed attempt 2, no resend). zeroclaw-config PR #163 drops sync restart deferral: HOLD until WhatsApp kill test. Next: WhatsApp kill test with Rutger, merge #163; item 5 needs design talk (cross-channel session).

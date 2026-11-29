@@ -1,0 +1,1290 @@
+From 93add5c593c55ef20486edb7289e42acbdbeb2b0 Mon Sep 17 00:00:00 2001
+From: Rocky <rocky@zeroclaw>
+Date: Sun, 29 Nov 2026 02:18:18 +0000
+Subject: [PATCH] feat(providers): carry rate-limit reset headers on 429 to the
+ ws error frame
+
+---
+ Cargo.lock                                    |   1 +
+ crates/zeroclaw-api/Cargo.toml                |   1 +
+ crates/zeroclaw-api/src/model_provider.rs     |  44 ++-
+ crates/zeroclaw-gateway/src/ws.rs             | 175 +++++++++-
+ crates/zeroclaw-providers/src/anthropic.rs    |  24 +-
+ crates/zeroclaw-providers/src/azure_openai.rs |   2 +-
+ crates/zeroclaw-providers/src/compatible.rs   |  83 ++++-
+ crates/zeroclaw-providers/src/lib.rs          |  19 ++
+ crates/zeroclaw-providers/src/openai.rs       |  10 +-
+ crates/zeroclaw-providers/src/openrouter.rs   |   8 +-
+ crates/zeroclaw-providers/src/rate_limit.rs   | 303 ++++++++++++++++++
+ crates/zeroclaw-providers/src/reliable.rs     | 104 +++++-
+ crates/zeroclaw-runtime/src/agent/loop_.rs    |   1 +
+ crates/zeroclaw-runtime/src/agent/turn/mod.rs |   1 +
+ .../src/agent/turn/provider_call.rs           |   7 +
+ 15 files changed, 745 insertions(+), 38 deletions(-)
+ create mode 100644 crates/zeroclaw-providers/src/rate_limit.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 3d8c633..140cbbe 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -13905,6 +13905,7 @@ version = "0.9.0"
+ dependencies = [
+  "anyhow",
+  "async-trait",
++ "chrono",
+  "futures-util",
+  "parking_lot",
+  "schemars 1.2.2",
+diff --git a/crates/zeroclaw-api/Cargo.toml b/crates/zeroclaw-api/Cargo.toml
+index b508d29..aeb285f 100644
+--- a/crates/zeroclaw-api/Cargo.toml
++++ b/crates/zeroclaw-api/Cargo.toml
+@@ -11,6 +11,7 @@ publish = true
+ [dependencies]
+ anyhow = "1.0"
+ async-trait = "0.1"
++chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+ futures-util = { version = "0.3", default-features = false, features = ["sink", "alloc"] }
+ serde = { version = "1.0", default-features = false, features = ["derive", "std", "rc"] }
+ serde_json = { version = "1.0", default-features = false, features = ["std"] }
+diff --git a/crates/zeroclaw-api/src/model_provider.rs b/crates/zeroclaw-api/src/model_provider.rs
+index 6d17009..58bca2c 100644
+--- a/crates/zeroclaw-api/src/model_provider.rs
++++ b/crates/zeroclaw-api/src/model_provider.rs
+@@ -518,6 +518,43 @@ pub struct ModelRefusalError {
+     pub attempted_candidate_index: Option<usize>,
+ }
+ 
++/// Rate-limit hints a provider returned with a throttled (429) response.
++///
++/// Parsed from response headers by the provider crate; carried on typed HTTP
++/// errors so retry policy and delivery boundaries can say when to resume.
++#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
++pub struct RateLimitInfo {
++    /// Seconds the provider asked the client to wait (`retry-after`).
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub retry_after_secs: Option<u64>,
++    /// Absolute instant the relevant limit resets.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub reset_at: Option<chrono::DateTime<chrono::Utc>>,
++    /// Which limit window was hit (e.g. Anthropic's representative claim).
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub window: Option<String>,
++}
++
++impl RateLimitInfo {
++    /// When the caller may try again: `reset_at`, else `now + retry_after_secs`.
++    #[must_use]
++    pub fn resume_at(
++        &self,
++        now: chrono::DateTime<chrono::Utc>,
++    ) -> Option<chrono::DateTime<chrono::Utc>> {
++        self.reset_at.or_else(|| {
++            let secs = i64::try_from(self.retry_after_secs?).ok()?;
++            now.checked_add_signed(chrono::TimeDelta::try_seconds(secs)?)
++        })
++    }
++
++    /// True when no hint was found.
++    #[must_use]
++    pub fn is_empty(&self) -> bool {
++        self.retry_after_secs.is_none() && self.reset_at.is_none() && self.window.is_none()
++    }
++}
++
+ /// Errors that can occur during streaming.
+ #[derive(Debug, thiserror::Error)]
+ pub enum StreamError {
+@@ -547,7 +584,12 @@ pub enum StreamError {
+ 
+     /// A provider returned a non-success HTTP response before streaming began.
+     #[error("ModelProvider HTTP {status}: {message}")]
+-    HttpStatus { status: u16, message: String },
++    HttpStatus {
++        status: u16,
++        message: String,
++        /// Rate-limit hints from the response headers (429 only).
++        rate_limit: Option<RateLimitInfo>,
++    },
+ 
+     #[error(transparent)]
+     ModelRefusal(#[from] Box<ModelRefusalError>),
+diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
+index bdc57fc..ca7d5a8 100644
+--- a/crates/zeroclaw-gateway/src/ws.rs
++++ b/crates/zeroclaw-gateway/src/ws.rs
+@@ -3016,15 +3016,44 @@ async fn process_chat_message(
+             );
+             let user_message =
+                 zeroclaw_runtime::agent::terminal_completion_error_message(&e.error, None);
+-            let err = send_ws_turn_failure(sender, &e.error, user_message.as_deref()).await;
++            let rate_limit = ws_turn_rate_limit(&e.error);
++            if let Some(ref rate_limit) = rate_limit {
++                ::zeroclaw_log::record!(
++                    WARN,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
++                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                        .with_attrs(::serde_json::json!({
++                            "model_provider": &provider_label,
++                            "session_key": session_key,
++                            "retry_after_secs": rate_limit.retry_after_secs,
++                            "reset_at": rate_limit
++                                .resume_at(chrono::Utc::now())
++                                .map(|at| at.to_rfc3339()),
++                            "window": rate_limit.window.as_deref(),
++                            "trace_id": turn_id,
++                        })),
++                    "provider rate limited"
++                );
++            }
++            let err = send_ws_turn_failure(
++                sender,
++                &e.error,
++                user_message.as_deref(),
++                rate_limit.as_ref(),
++            )
++            .await;
+             turn_watch.record(&err);
+ 
+             // Broadcast error event
+-            let _ = state.event_tx.send(serde_json::json!({
++            let mut event = serde_json::json!({
+                 "type": "error",
+                 "component": "ws_chat",
+                 "message": err["message"],
+-            }));
++            });
++            if let Some(ref rate_limit) = rate_limit {
++                apply_ws_rate_limit(&mut event, rate_limit, chrono::Utc::now());
++            }
++            let _ = state.event_tx.send(event);
+ 
+             // Trace the failed turn so the doctor / replay tool sees the
+             // failure mode and the turn_id can be cross-referenced with
+@@ -3078,15 +3107,67 @@ fn ws_turn_failure_frame(
+     })
+ }
+ 
++/// Rate-limit hints for a failed turn: the typed HTTP failure in the error
++/// chain (through Reliable's terminal cause) when it is a 429 or carries
++/// hints, or a Reliable terminal failure classified as rate limited.
++fn ws_turn_rate_limit(
++    error: &anyhow::Error,
++) -> Option<zeroclaw_api::model_provider::RateLimitInfo> {
++    if let Some((status, rate_limit)) = zeroclaw_providers::reliable::typed_http_failure(error)
++        && (status == 429 || rate_limit.is_some())
++    {
++        return Some(rate_limit.cloned().unwrap_or_default());
++    }
++    error
++        .chain()
++        .filter_map(|cause| {
++            cause.downcast_ref::<zeroclaw_providers::reliable::ReliableProviderTerminalFailure>()
++        })
++        .any(|failure| {
++            failure.kind()
++                == zeroclaw_providers::reliable::ReliableProviderTerminalFailureKind::RateLimited
++        })
++        .then(zeroclaw_api::model_provider::RateLimitInfo::default)
++}
++
++/// Mark a ws error frame (or its event mirror) as rate limited; null fields
++/// are omitted.
++fn apply_ws_rate_limit(
++    frame: &mut serde_json::Value,
++    rate_limit: &zeroclaw_api::model_provider::RateLimitInfo,
++    now: chrono::DateTime<chrono::Utc>,
++) {
++    let Some(object) = frame.as_object_mut() else {
++        return;
++    };
++    object.insert("code".into(), serde_json::json!("RATE_LIMITED"));
++    if let Some(secs) = rate_limit.retry_after_secs {
++        object.insert("retry_after_secs".into(), serde_json::json!(secs));
++    }
++    if let Some(reset_at) = rate_limit.resume_at(now) {
++        object.insert(
++            "reset_at".into(),
++            serde_json::json!(reset_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
++        );
++    }
++    if let Some(window) = rate_limit.window.as_deref() {
++        object.insert("rate_limit_window".into(), serde_json::json!(window));
++    }
++}
++
+ async fn send_ws_turn_failure<S>(
+     sender: &mut S,
+     error: &anyhow::Error,
+     user_message: Option<&str>,
++    rate_limit: Option<&zeroclaw_api::model_provider::RateLimitInfo>,
+ ) -> serde_json::Value
+ where
+     S: futures_util::Sink<Message> + Unpin,
+ {
+-    let frame = ws_turn_failure_frame(&error.to_string(), user_message, user_message.is_some());
++    let mut frame = ws_turn_failure_frame(&error.to_string(), user_message, user_message.is_some());
++    if let Some(rate_limit) = rate_limit {
++        apply_ws_rate_limit(&mut frame, rate_limit, chrono::Utc::now());
++    }
+     let _ = sender.send(Message::Text(frame.to_string().into())).await;
+     frame
+ }
+@@ -3101,6 +3182,92 @@ mod tests {
+     };
+     use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+ 
++    fn rate_limit_test_now() -> chrono::DateTime<chrono::Utc> {
++        chrono::DateTime::parse_from_rfc3339("2026-11-29T02:00:00Z")
++            .unwrap()
++            .with_timezone(&chrono::Utc)
++    }
++
++    #[test]
++    fn rate_limit_ws_frame_carries_reset_fields() {
++        let info = zeroclaw_api::model_provider::RateLimitInfo {
++            retry_after_secs: Some(30),
++            reset_at: None,
++            window: Some("five_hour".into()),
++        };
++        let mut frame = ws_turn_failure_frame(
++            "Anthropic API error (429 Too Many Requests): rate limited",
++            None,
++            false,
++        );
++        apply_ws_rate_limit(&mut frame, &info, rate_limit_test_now());
++
++        assert_eq!(frame["type"], "error");
++        assert_eq!(frame["code"], "RATE_LIMITED");
++        assert_eq!(frame["retry_after_secs"], 30);
++        assert_eq!(frame["reset_at"], "2026-11-29T02:00:30Z");
++        assert_eq!(frame["rate_limit_window"], "five_hour");
++    }
++
++    #[test]
++    fn rate_limit_ws_frame_prefers_reset_at_and_omits_nulls() {
++        let info = zeroclaw_api::model_provider::RateLimitInfo {
++            retry_after_secs: None,
++            reset_at: Some(rate_limit_test_now() + chrono::TimeDelta::try_hours(5).unwrap()),
++            window: None,
++        };
++        let mut frame = ws_turn_failure_frame("rate limited", None, true);
++        apply_ws_rate_limit(&mut frame, &info, rate_limit_test_now());
++
++        assert_eq!(frame["code"], "RATE_LIMITED");
++        assert_eq!(frame["reset_at"], "2026-11-29T07:00:00Z");
++        assert!(frame.get("retry_after_secs").is_none());
++        assert!(frame.get("rate_limit_window").is_none());
++
++        let mut bare = ws_turn_failure_frame("rate limited", None, true);
++        apply_ws_rate_limit(
++            &mut bare,
++            &zeroclaw_api::model_provider::RateLimitInfo::default(),
++            rate_limit_test_now(),
++        );
++        assert_eq!(bare["code"], "RATE_LIMITED");
++        assert!(bare.get("reset_at").is_none());
++    }
++
++    #[test]
++    fn rate_limit_ws_finds_typed_429_in_error_chain() {
++        let info = zeroclaw_api::model_provider::RateLimitInfo {
++            retry_after_secs: Some(12),
++            reset_at: None,
++            window: None,
++        };
++        let error = anyhow::Error::new(zeroclaw_api::model_provider::StreamError::HttpStatus {
++            status: 429,
++            message: "rate limited".into(),
++            rate_limit: Some(info.clone()),
++        })
++        .context("turn failed");
++        assert_eq!(ws_turn_rate_limit(&error), Some(info));
++
++        let bare_429 = anyhow::Error::new(zeroclaw_api::model_provider::StreamError::HttpStatus {
++            status: 429,
++            message: "rate limited".into(),
++            rate_limit: None,
++        });
++        assert_eq!(
++            ws_turn_rate_limit(&bare_429),
++            Some(zeroclaw_api::model_provider::RateLimitInfo::default())
++        );
++
++        let not_limited =
++            anyhow::Error::new(zeroclaw_api::model_provider::StreamError::HttpStatus {
++                status: 400,
++                message: "bad request".into(),
++                rate_limit: None,
++            });
++        assert_eq!(ws_turn_rate_limit(&not_limited), None);
++    }
++
+     #[test]
+     fn ws_terminal_failure_uses_localized_message_without_reclassifying_diagnostic() {
+         let diagnostic = "provider completed without final text or tool calls";
+diff --git a/crates/zeroclaw-providers/src/anthropic.rs b/crates/zeroclaw-providers/src/anthropic.rs
+index 6db50eb..a93c3f1 100644
+--- a/crates/zeroclaw-providers/src/anthropic.rs
++++ b/crates/zeroclaw-providers/src/anthropic.rs
+@@ -2967,11 +2967,12 @@ impl ModelProvider for AnthropicModelProvider {
+ 
+         if !response.status().is_success() {
+             let status = response.status();
++            let rate_limit = crate::rate_limit::rate_limit_for_status(status, response.headers());
+             let error = super::api_error("Anthropic", response).await;
+-            return Err(anyhow::Error::new(crate::reliable::ProviderHttpError::new(
+-                status,
+-                error.to_string(),
+-            )));
++            return Err(anyhow::Error::new(
++                crate::reliable::ProviderHttpError::new(status, error.to_string())
++                    .with_rate_limit(rate_limit),
++            ));
+         }
+ 
+         let chat_response: NativeChatResponse = response.json().await?;
+@@ -3121,11 +3122,12 @@ impl ModelProvider for AnthropicModelProvider {
+             .await?;
+         if !response.status().is_success() {
+             let status = response.status();
++            let rate_limit = crate::rate_limit::rate_limit_for_status(status, response.headers());
+             let error = super::api_error("Anthropic", response).await;
+-            return Err(anyhow::Error::new(crate::reliable::ProviderHttpError::new(
+-                status,
+-                error.to_string(),
+-            )));
++            return Err(anyhow::Error::new(
++                crate::reliable::ProviderHttpError::new(status, error.to_string())
++                    .with_rate_limit(rate_limit),
++            ));
+         }
+ 
+         let native_response: NativeChatResponse = response.json().await?;
+@@ -3387,6 +3389,8 @@ impl ModelProvider for AnthropicModelProvider {
+                 })?;
+                 if !response.status().is_success() {
+                     let status = response.status();
++                    let rate_limit =
++                        crate::rate_limit::rate_limit_for_status(status, response.headers());
+                     let body = response
+                         .text()
+                         .await
+@@ -3394,6 +3398,7 @@ impl ModelProvider for AnthropicModelProvider {
+                     return Err(StreamError::HttpStatus {
+                         status: status.as_u16(),
+                         message: super::sanitize_api_error(&body),
++                        rate_limit,
+                     });
+                 }
+                 let parsed: NativeChatResponse = response
+@@ -3561,6 +3566,8 @@ impl ModelProvider for AnthropicModelProvider {
+ 
+             if !response.status().is_success() {
+                 let status = response.status();
++                let rate_limit =
++                    crate::rate_limit::rate_limit_for_status(status, response.headers());
+                 let error = match tokio::time::timeout(phase_timeout, response.text()).await {
+                     Ok(Ok(body)) => body,
+                     Ok(Err(error)) => format!("error response body read failed: {error}"),
+@@ -3573,6 +3580,7 @@ impl ModelProvider for AnthropicModelProvider {
+                     .send(Err(StreamError::HttpStatus {
+                         status: status.as_u16(),
+                         message: super::sanitize_api_error(&error),
++                        rate_limit,
+                     }))
+                     .await;
+                 return;
+diff --git a/crates/zeroclaw-providers/src/azure_openai.rs b/crates/zeroclaw-providers/src/azure_openai.rs
+index 30fb6c5..c385e7d 100644
+--- a/crates/zeroclaw-providers/src/azure_openai.rs
++++ b/crates/zeroclaw-providers/src/azure_openai.rs
+@@ -583,7 +583,7 @@ impl ModelProvider for AzureOpenAiModelProvider {
+             .await?;
+ 
+         if !response.status().is_success() {
+-            return Err(super::api_error("Azure OpenAI", response).await);
++            return Err(super::api_error_with_headers("Azure OpenAI", response).await);
+         }
+ 
+         let chat_response: ChatResponse = response.json().await?;
+diff --git a/crates/zeroclaw-providers/src/compatible.rs b/crates/zeroclaw-providers/src/compatible.rs
+index 744487f..b25d614 100644
+--- a/crates/zeroclaw-providers/src/compatible.rs
++++ b/crates/zeroclaw-providers/src/compatible.rs
+@@ -358,7 +358,16 @@ fn structured_api_error_message(value: &serde_json::Value) -> Option<String> {
+         .map(str::to_string)
+ }
+ 
++#[cfg(test)]
+ fn streaming_api_error(status: reqwest::StatusCode, body: &str) -> StreamError {
++    streaming_api_error_with_rate_limit(status, body, None)
++}
++
++fn streaming_api_error_with_rate_limit(
++    status: reqwest::StatusCode,
++    body: &str,
++    rate_limit: Option<crate::rate_limit::RateLimitInfo>,
++) -> StreamError {
+     let message = serde_json::from_str(body)
+         .ok()
+         .and_then(|value| structured_api_error_message(&value));
+@@ -366,15 +375,26 @@ fn streaming_api_error(status: reqwest::StatusCode, body: &str) -> StreamError {
+     StreamError::HttpStatus {
+         status: status.as_u16(),
+         message: sanitized,
++        rate_limit,
+     }
+ }
+ 
++#[cfg(test)]
+ fn provider_http_error(name: &str, status: reqwest::StatusCode, body: &str) -> anyhow::Error {
++    provider_http_error_with_rate_limit(name, status, body, None)
++}
++
++fn provider_http_error_with_rate_limit(
++    name: &str,
++    status: reqwest::StatusCode,
++    body: &str,
++    rate_limit: Option<crate::rate_limit::RateLimitInfo>,
++) -> anyhow::Error {
+     let error = super::api_error_from_parts(name, status, body);
+-    anyhow::Error::new(crate::reliable::ProviderHttpError::new(
+-        status,
+-        error.to_string(),
+-    ))
++    anyhow::Error::new(
++        crate::reliable::ProviderHttpError::new(status, error.to_string())
++            .with_rate_limit(rate_limit),
++    )
+ }
+ 
+ /// Upper bound on a `/models` catalog response buffered before parsing. Real
+@@ -1581,8 +1601,11 @@ impl OpenAiCompatibleModelProvider {
+ 
+         if !response.status().is_success() {
+             let status = response.status();
++            let rate_limit = crate::rate_limit::rate_limit_for_status(status, response.headers());
+             let body = response.text().await?;
+-            return Err(provider_http_error(&self.name, status, &body));
++            return Err(provider_http_error_with_rate_limit(
++                &self.name, status, &body, rate_limit,
++            ));
+         }
+ 
+         let body = response.text().await?;
+@@ -4436,8 +4459,11 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
+ 
+         if !response.status().is_success() {
+             let status = response.status();
++            let rate_limit = crate::rate_limit::rate_limit_for_status(status, response.headers());
+             let error = response.text().await?;
+-            return Err(provider_http_error(&self.name, status, &error));
++            return Err(provider_http_error_with_rate_limit(
++                &self.name, status, &error, rate_limit,
++            ));
+         }
+ 
+         let body = response.text().await?;
+@@ -4555,6 +4581,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
+             }
+ 
+             let status = response.status();
++            let rate_limit = crate::rate_limit::rate_limit_for_status(status, response.headers());
+             let error = response.text().await?;
+             if !exact_request_replay
+                 && tools_count > 0
+@@ -4582,7 +4609,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
+                 continue;
+             }
+ 
+-            return Err(provider_http_error(&self.name, status, &error));
++            return Err(provider_http_error_with_rate_limit(
++                &self.name, status, &error, rate_limit,
++            ));
+         };
+ 
+         let body = response.text().await?;
+@@ -4681,6 +4710,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
+             }
+ 
+             let status = response.status();
++            let rate_limit = crate::rate_limit::rate_limit_for_status(status, response.headers());
+             let error = response.text().await?;
+             let sanitized = super::sanitize_api_error(&error);
+ 
+@@ -4729,7 +4759,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
+                 return Ok(response);
+             }
+ 
+-            return Err(provider_http_error(&self.name, status, &error));
++            return Err(provider_http_error_with_rate_limit(
++                &self.name, status, &error, rate_limit,
++            ));
+         };
+ 
+         let body = response.text().await?;
+@@ -4978,6 +5010,8 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
+                 }
+ 
+                 let status = response.status();
++                let rate_limit =
++                    crate::rate_limit::rate_limit_for_status(status, response.headers());
+                 let error = match response.text().await {
+                     Ok(text) => text,
+                     Err(_) => format!("HTTP error: {}", status),
+@@ -5008,7 +5042,11 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
+                     continue;
+                 }
+ 
+-                let _ = tx.send(Err(streaming_api_error(status, &error))).await;
++                let _ = tx
++                    .send(Err(streaming_api_error_with_rate_limit(
++                        status, &error, rate_limit,
++                    )))
++                    .await;
+                 return;
+             };
+ 
+@@ -5186,11 +5224,17 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
+             // Check status
+             if !response.status().is_success() {
+                 let status = response.status();
++                let rate_limit =
++                    crate::rate_limit::rate_limit_for_status(status, response.headers());
+                 let error = match response.text().await {
+                     Ok(e) => e,
+                     Err(_) => format!("HTTP error: {}", status),
+                 };
+-                let _ = tx.send(Err(streaming_api_error(status, &error))).await;
++                let _ = tx
++                    .send(Err(streaming_api_error_with_rate_limit(
++                        status, &error, rate_limit,
++                    )))
++                    .await;
+                 return;
+             }
+ 
+@@ -5332,11 +5376,17 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
+ 
+             if !response.status().is_success() {
+                 let status = response.status();
++                let rate_limit =
++                    crate::rate_limit::rate_limit_for_status(status, response.headers());
+                 let error = match response.text().await {
+                     Ok(e) => e,
+                     Err(_) => format!("HTTP error: {}", status),
+                 };
+-                let _ = tx.send(Err(streaming_api_error(status, &error))).await;
++                let _ = tx
++                    .send(Err(streaming_api_error_with_rate_limit(
++                        status, &error, rate_limit,
++                    )))
++                    .await;
+                 return;
+             }
+ 
+@@ -5512,7 +5562,10 @@ mod tests {
+         let body = format!(r#"{{"error":"{secret} {}"}}"#, "x".repeat(4_000));
+         let error = streaming_api_error(reqwest::StatusCode::UNAUTHORIZED, &body);
+ 
+-        let StreamError::HttpStatus { status, message } = error else {
++        let StreamError::HttpStatus {
++            status, message, ..
++        } = error
++        else {
+             panic!("expected HTTP status error, got {error}");
+         };
+         assert_eq!(status, 401);
+@@ -5544,6 +5597,7 @@ mod tests {
+         let StreamError::HttpStatus {
+             status,
+             message: actual_message,
++            ..
+         } = error
+         else {
+             panic!("expected HTTP status error, got {error}");
+@@ -11338,7 +11392,10 @@ mod tests {
+     }
+ 
+     fn assert_sanitized_streaming_error(error: StreamError, secret: &str) {
+-        let StreamError::HttpStatus { status, message } = error else {
++        let StreamError::HttpStatus {
++            status, message, ..
++        } = error
++        else {
+             panic!("expected HTTP status error, got {error}");
+         };
+         assert_eq!(status, 401);
+diff --git a/crates/zeroclaw-providers/src/lib.rs b/crates/zeroclaw-providers/src/lib.rs
+index 580d8b9..d2e3a66 100644
+--- a/crates/zeroclaw-providers/src/lib.rs
++++ b/crates/zeroclaw-providers/src/lib.rs
+@@ -27,6 +27,7 @@ pub mod opencode_session;
+ pub mod openrouter;
+ pub mod openrouter_catalog;
+ pub mod pricing;
++pub mod rate_limit;
+ pub mod reliable;
+ pub mod router;
+ pub mod safeguard_notice;
+@@ -1305,6 +1306,24 @@ pub async fn api_error(model_provider: &str, response: reqwest::Response) -> any
+     api_error_from_parts(model_provider, status, &body)
+ }
+ 
++/// Like [`api_error`], but a 429 keeps its rate-limit headers: the error is a
++/// typed [`reliable::ProviderHttpError`] carrying [`rate_limit::RateLimitInfo`]
++/// (read before the body is consumed). Display text is unchanged.
++pub async fn api_error_with_headers(
++    model_provider: &str,
++    response: reqwest::Response,
++) -> anyhow::Error {
++    let status = response.status();
++    let rate_limit = rate_limit::rate_limit_for_status(status, response.headers());
++    let error = api_error(model_provider, response).await;
++    if rate_limit.is_none() {
++        return error;
++    }
++    anyhow::Error::new(
++        reliable::ProviderHttpError::new(status, error.to_string()).with_rate_limit(rate_limit),
++    )
++}
++
+ /// Build a sanitized model_provider error after a caller has already consumed
+ /// the response body to classify a narrowly bounded fallback.
+ pub(crate) fn api_error_from_parts(
+diff --git a/crates/zeroclaw-providers/src/openai.rs b/crates/zeroclaw-providers/src/openai.rs
+index d6c0a85..94c1ebe 100644
+--- a/crates/zeroclaw-providers/src/openai.rs
++++ b/crates/zeroclaw-providers/src/openai.rs
+@@ -536,7 +536,7 @@ impl ModelProvider for OpenAiModelProvider {
+             .await?;
+ 
+         if !response.status().is_success() {
+-            return Err(super::api_error("OpenAI", response).await);
++            return Err(super::api_error_with_headers("OpenAI", response).await);
+         }
+ 
+         let chat_response: ChatResponse = response.json().await?;
+@@ -636,7 +636,7 @@ impl ModelProvider for OpenAiModelProvider {
+             .await?;
+ 
+         if !response.status().is_success() {
+-            return Err(super::api_error("OpenAI", response).await);
++            return Err(super::api_error_with_headers("OpenAI", response).await);
+         }
+ 
+         let native_response: NativeChatResponse = response.json().await?;
+@@ -724,7 +724,7 @@ impl ModelProvider for OpenAiModelProvider {
+             .await?;
+ 
+         if !response.status().is_success() {
+-            return Err(super::api_error("OpenAI", response).await);
++            return Err(super::api_error_with_headers("OpenAI", response).await);
+         }
+ 
+         let native_response: NativeChatResponse = response.json().await?;
+@@ -1387,7 +1387,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
+             .send()
+             .await?;
+         if !response.status().is_success() {
+-            return Err(super::api_error("OpenAI", response).await);
++            return Err(super::api_error_with_headers("OpenAI", response).await);
+         }
+         let body: ResponsesApiBody = response.json().await?;
+         extract_responses_api_text(&body)
+@@ -1461,7 +1461,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
+             .send()
+             .await?;
+         if !response.status().is_success() {
+-            return Err(super::api_error("OpenAI", response).await);
++            return Err(super::api_error_with_headers("OpenAI", response).await);
+         }
+         let body: ResponsesApiBody = response.json().await?;
+         Ok(ProviderChatResponse {
+diff --git a/crates/zeroclaw-providers/src/openrouter.rs b/crates/zeroclaw-providers/src/openrouter.rs
+index af0dd4c..265e8c5 100644
+--- a/crates/zeroclaw-providers/src/openrouter.rs
++++ b/crates/zeroclaw-providers/src/openrouter.rs
+@@ -683,7 +683,7 @@ impl ModelProvider for OpenRouterModelProvider {
+             .await?;
+ 
+         if !response.status().is_success() {
+-            return Err(super::api_error("OpenRouter", response).await);
++            return Err(super::api_error_with_headers("OpenRouter", response).await);
+         }
+ 
+         let resp_body = Self::read_response_body("OpenRouter", response).await?;
+@@ -756,7 +756,7 @@ impl ModelProvider for OpenRouterModelProvider {
+             .await?;
+ 
+         if !response.status().is_success() {
+-            return Err(super::api_error("OpenRouter", response).await);
++            return Err(super::api_error_with_headers("OpenRouter", response).await);
+         }
+ 
+         let resp_body = Self::read_response_body("OpenRouter", response).await?;
+@@ -827,7 +827,7 @@ impl ModelProvider for OpenRouterModelProvider {
+             .await?;
+ 
+         if !response.status().is_success() {
+-            return Err(super::api_error("OpenRouter", response).await);
++            return Err(super::api_error_with_headers("OpenRouter", response).await);
+         }
+ 
+         let resp_body = Self::read_response_body("OpenRouter", response).await?;
+@@ -1064,7 +1064,7 @@ impl ModelProvider for OpenRouterModelProvider {
+             .await?;
+ 
+         if !response.status().is_success() {
+-            return Err(super::api_error("OpenRouter", response).await);
++            return Err(super::api_error_with_headers("OpenRouter", response).await);
+         }
+ 
+         let resp_body = Self::read_response_body("OpenRouter", response).await?;
+diff --git a/crates/zeroclaw-providers/src/rate_limit.rs b/crates/zeroclaw-providers/src/rate_limit.rs
+new file mode 100644
+index 0000000..8d84ff2
+--- /dev/null
++++ b/crates/zeroclaw-providers/src/rate_limit.rs
+@@ -0,0 +1,303 @@
++//! Rate-limit hints parsed from provider response headers.
++//!
++//! Only the allowlisted rate-limit headers below are read; no other header
++//! name or value is ever logged.
++
++use chrono::{DateTime, TimeDelta, Utc};
++use reqwest::header::HeaderMap;
++use std::time::Duration;
++
++pub use zeroclaw_api::model_provider::RateLimitInfo;
++
++const RETRY_AFTER: &str = "retry-after";
++const ANTHROPIC_UNIFIED_RESET: &str = "anthropic-ratelimit-unified-reset";
++const ANTHROPIC_UNIFIED_CLAIM: &str = "anthropic-ratelimit-unified-representative-claim";
++const ANTHROPIC_LIMIT_RESETS: [&str; 4] = [
++    "anthropic-ratelimit-requests-reset",
++    "anthropic-ratelimit-tokens-reset",
++    "anthropic-ratelimit-input-tokens-reset",
++    "anthropic-ratelimit-output-tokens-reset",
++];
++const OPENAI_LIMIT_RESETS: [&str; 2] = ["x-ratelimit-reset-requests", "x-ratelimit-reset-tokens"];
++
++/// Parse rate-limit hints from response headers. `None` when nothing found.
++#[must_use]
++pub fn rate_limit_info_from_headers(headers: &HeaderMap) -> Option<RateLimitInfo> {
++    parse_rate_limit_headers(headers, Utc::now())
++}
++
++/// Rate-limit hints for a failed response; only a 429 carries them.
++pub(crate) fn rate_limit_for_status(
++    status: reqwest::StatusCode,
++    headers: &HeaderMap,
++) -> Option<RateLimitInfo> {
++    if status != reqwest::StatusCode::TOO_MANY_REQUESTS {
++        return None;
++    }
++    let info = rate_limit_info_from_headers(headers);
++    ::zeroclaw_log::record!(
++        DEBUG,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
++            ::serde_json::json!({
++                "status": status.as_u16(),
++                "found": info.is_some(),
++                "retry_after_secs": info.as_ref().and_then(|info| info.retry_after_secs),
++                "reset_at": info
++                    .as_ref()
++                    .and_then(|info| info.reset_at)
++                    .map(|at| at.to_rfc3339()),
++                "window": info.as_ref().and_then(|info| info.window.clone()),
++            })
++        ),
++        "providers: parsed rate-limit headers"
++    );
++    info
++}
++
++/// Parse rate-limit hints relative to `now` (testable core of
++/// [`rate_limit_info_from_headers`]).
++///
++/// `reset_at` is Anthropic's unified reset when present, otherwise the
++/// earliest of the per-limit resets.
++#[must_use]
++pub fn parse_rate_limit_headers(headers: &HeaderMap, now: DateTime<Utc>) -> Option<RateLimitInfo> {
++    let retry_after_secs = header_str(headers, RETRY_AFTER).and_then(|v| parse_retry_after(v, now));
++    let window = header_str(headers, ANTHROPIC_UNIFIED_CLAIM)
++        .map(str::trim)
++        .filter(|claim| !claim.is_empty())
++        .map(str::to_owned);
++    let reset_at = header_str(headers, ANTHROPIC_UNIFIED_RESET)
++        .and_then(parse_unix_secs)
++        .or_else(|| earliest_per_limit_reset(headers, now));
++    let info = RateLimitInfo {
++        retry_after_secs,
++        reset_at,
++        window,
++    };
++    (!info.is_empty()).then_some(info)
++}
++
++fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
++    headers.get(name)?.to_str().ok().map(str::trim)
++}
++
++/// `retry-after`: delay seconds (fractions rounded up) or an HTTP date.
++fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<u64> {
++    if let Ok(secs) = value.parse::<f64>() {
++        if !secs.is_finite() || secs < 0.0 {
++            return None;
++        }
++        return Duration::try_from_secs_f64(secs.ceil())
++            .ok()
++            .map(|d| d.as_secs());
++    }
++    let at = DateTime::parse_from_rfc2822(value)
++        .ok()?
++        .with_timezone(&Utc);
++    Some(u64::try_from((at - now).num_seconds()).unwrap_or(0))
++}
++
++fn parse_unix_secs(value: &str) -> Option<DateTime<Utc>> {
++    let secs = value.parse::<i64>().ok().or_else(|| {
++        let secs = value.parse::<f64>().ok()?;
++        (secs.is_finite() && secs >= 0.0 && secs < i64::MAX as f64).then_some(secs as i64)
++    })?;
++    DateTime::<Utc>::from_timestamp(secs, 0)
++}
++
++fn earliest_per_limit_reset(headers: &HeaderMap, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
++    let anthropic = ANTHROPIC_LIMIT_RESETS.iter().filter_map(|name| {
++        let value = header_str(headers, name)?;
++        Some(
++            DateTime::parse_from_rfc3339(value)
++                .ok()?
++                .with_timezone(&Utc),
++        )
++    });
++    let openai = OPENAI_LIMIT_RESETS.iter().filter_map(|name| {
++        let delay = parse_go_duration(header_str(headers, name)?)?;
++        now.checked_add_signed(TimeDelta::from_std(delay).ok()?)
++    });
++    anthropic.chain(openai).min()
++}
++
++/// Go-style duration as sent by OpenAI: `6m0s`, `1.5s`, `20ms`, `1h2m`.
++/// A bare number is seconds.
++fn parse_go_duration(value: &str) -> Option<Duration> {
++    if value.is_empty() {
++        return None;
++    }
++    if let Ok(secs) = value.parse::<f64>() {
++        return Duration::try_from_secs_f64(secs).ok();
++    }
++    let mut total_secs = 0.0_f64;
++    let mut rest = value;
++    while !rest.is_empty() {
++        let number_len = rest
++            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
++            .unwrap_or(rest.len());
++        let number: f64 = rest[..number_len].parse().ok()?;
++        rest = &rest[number_len..];
++        let unit_len = rest
++            .find(|c: char| c.is_ascii_digit() || c == '.')
++            .unwrap_or(rest.len());
++        let scale = match &rest[..unit_len] {
++            "h" => 3600.0,
++            "m" => 60.0,
++            "s" => 1.0,
++            "ms" => 1e-3,
++            "us" | "µs" => 1e-6,
++            "ns" => 1e-9,
++            _ => return None,
++        };
++        rest = &rest[unit_len..];
++        total_secs += number * scale;
++    }
++    Duration::try_from_secs_f64(total_secs).ok()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use reqwest::header::{HeaderName, HeaderValue};
++
++    fn now() -> DateTime<Utc> {
++        DateTime::parse_from_rfc3339("2026-11-29T02:00:00Z")
++            .unwrap()
++            .with_timezone(&Utc)
++    }
++
++    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
++        let mut map = HeaderMap::new();
++        for (name, value) in pairs {
++            map.insert(
++                HeaderName::from_static(*name),
++                HeaderValue::from_static(*value),
++            );
++        }
++        map
++    }
++
++    fn at(rfc3339: &str) -> DateTime<Utc> {
++        DateTime::parse_from_rfc3339(rfc3339)
++            .unwrap()
++            .with_timezone(&Utc)
++    }
++
++    #[test]
++    fn rate_limit_unified_reset_and_claim() {
++        let map = headers(&[
++            ("anthropic-ratelimit-unified-reset", "1795924800"),
++            (
++                "anthropic-ratelimit-unified-representative-claim",
++                "five_hour",
++            ),
++            ("anthropic-ratelimit-tokens-reset", "2026-11-29T02:00:05Z"),
++            ("retry-after", "120"),
++        ]);
++        let info = parse_rate_limit_headers(&map, now()).unwrap();
++        assert_eq!(
++            info.reset_at,
++            DateTime::<Utc>::from_timestamp(1_795_924_800, 0)
++        );
++        assert_eq!(info.window.as_deref(), Some("five_hour"));
++        assert_eq!(info.retry_after_secs, Some(120));
++    }
++
++    #[test]
++    fn rate_limit_retry_after_seconds() {
++        let info = parse_rate_limit_headers(&headers(&[("retry-after", "30")]), now()).unwrap();
++        assert_eq!(info.retry_after_secs, Some(30));
++        assert_eq!(info.reset_at, None);
++        assert_eq!(info.window, None);
++        assert_eq!(info.resume_at(now()), Some(at("2026-11-29T02:00:30Z")));
++    }
++
++    #[test]
++    fn rate_limit_retry_after_http_date() {
++        let map = headers(&[("retry-after", "Sun, 29 Nov 2026 02:01:30 GMT")]);
++        let info = parse_rate_limit_headers(&map, now()).unwrap();
++        assert_eq!(info.retry_after_secs, Some(90));
++    }
++
++    #[test]
++    fn rate_limit_retry_after_past_date_is_zero() {
++        let map = headers(&[("retry-after", "Sun, 29 Nov 2026 01:00:00 GMT")]);
++        let info = parse_rate_limit_headers(&map, now()).unwrap();
++        assert_eq!(info.retry_after_secs, Some(0));
++    }
++
++    #[test]
++    fn rate_limit_per_limit_earliest_reset() {
++        let map = headers(&[
++            ("anthropic-ratelimit-requests-reset", "2026-11-29T02:00:40Z"),
++            ("anthropic-ratelimit-tokens-reset", "2026-11-29T02:00:10Z"),
++            (
++                "anthropic-ratelimit-input-tokens-reset",
++                "2026-11-29T02:00:20Z",
++            ),
++            ("anthropic-ratelimit-output-tokens-reset", "not-a-date"),
++        ]);
++        let info = parse_rate_limit_headers(&map, now()).unwrap();
++        assert_eq!(info.reset_at, Some(at("2026-11-29T02:00:10Z")));
++        assert_eq!(info.window, None);
++        assert_eq!(info.resume_at(now()), Some(at("2026-11-29T02:00:10Z")));
++    }
++
++    #[test]
++    fn rate_limit_x_ratelimit_durations() {
++        let map = headers(&[
++            ("x-ratelimit-reset-requests", "6m0s"),
++            ("x-ratelimit-reset-tokens", "1.5s"),
++        ]);
++        let info = parse_rate_limit_headers(&map, now()).unwrap();
++        assert_eq!(
++            info.reset_at,
++            Some(now() + TimeDelta::try_milliseconds(1500).unwrap())
++        );
++
++        let map = headers(&[("x-ratelimit-reset-tokens", "20ms")]);
++        let info = parse_rate_limit_headers(&map, now()).unwrap();
++        assert_eq!(
++            info.reset_at,
++            Some(now() + TimeDelta::try_milliseconds(20).unwrap())
++        );
++    }
++
++    #[test]
++    fn rate_limit_go_duration_forms() {
++        assert_eq!(parse_go_duration("6m0s"), Some(Duration::from_secs(360)));
++        assert_eq!(parse_go_duration("1h2m3s"), Some(Duration::from_secs(3723)));
++        assert_eq!(parse_go_duration("20ms"), Some(Duration::from_millis(20)));
++        assert_eq!(parse_go_duration("2"), Some(Duration::from_secs(2)));
++        assert_eq!(parse_go_duration("5x"), None);
++        assert_eq!(parse_go_duration(""), None);
++    }
++
++    #[test]
++    fn rate_limit_none_without_headers() {
++        let map = headers(&[
++            ("content-type", "application/json"),
++            ("x-request-id", "abc"),
++        ]);
++        assert_eq!(parse_rate_limit_headers(&map, now()), None);
++        assert_eq!(
++            parse_rate_limit_headers(&headers(&[("retry-after", "soon")]), now()),
++            None
++        );
++    }
++
++    #[test]
++    fn rate_limit_only_attached_to_429() {
++        let map = headers(&[("retry-after", "5")]);
++        assert_eq!(
++            rate_limit_for_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR, &map),
++            None
++        );
++        assert_eq!(
++            rate_limit_for_status(reqwest::StatusCode::TOO_MANY_REQUESTS, &map)
++                .and_then(|info| info.retry_after_secs),
++            Some(5)
++        );
++    }
++}
+diff --git a/crates/zeroclaw-providers/src/reliable.rs b/crates/zeroclaw-providers/src/reliable.rs
+index 5413dea..a8bae37 100644
+--- a/crates/zeroclaw-providers/src/reliable.rs
++++ b/crates/zeroclaw-providers/src/reliable.rs
+@@ -1023,6 +1023,7 @@ fn compact_error_detail(err: &anyhow::Error) -> String {
+ pub struct ProviderHttpError {
+     status: u16,
+     message: String,
++    rate_limit: Option<crate::rate_limit::RateLimitInfo>,
+ }
+ 
+ impl ProviderHttpError {
+@@ -1030,13 +1031,61 @@ impl ProviderHttpError {
+         Self {
+             status: status.as_u16(),
+             message: message.into(),
++            rate_limit: None,
+         }
+     }
+ 
++    /// Attach rate-limit hints parsed from the failed response's headers.
++    #[must_use]
++    pub(crate) fn with_rate_limit(
++        mut self,
++        rate_limit: Option<crate::rate_limit::RateLimitInfo>,
++    ) -> Self {
++        self.rate_limit = rate_limit;
++        self
++    }
++
+     #[must_use]
+     pub fn status(&self) -> u16 {
+         self.status
+     }
++
++    /// Rate-limit hints the provider sent with a 429, if any.
++    #[must_use]
++    pub fn rate_limit(&self) -> Option<&crate::rate_limit::RateLimitInfo> {
++        self.rate_limit.as_ref()
++    }
++}
++
++/// Status and rate-limit hints from the first typed HTTP failure in `err`'s
++/// source chain ([`ProviderHttpError`] or [`StreamError::HttpStatus`]).
++/// The chain reaches through [`ReliableProviderTerminalFailure`]'s terminal
++/// cause via its `source()`.
++///
++/// [`StreamError::HttpStatus`]: zeroclaw_api::model_provider::StreamError::HttpStatus
++#[must_use]
++pub fn typed_http_failure(
++    err: &anyhow::Error,
++) -> Option<(u16, Option<&crate::rate_limit::RateLimitInfo>)> {
++    err.chain().find_map(|cause| {
++        if let Some(http) = cause.downcast_ref::<ProviderHttpError>() {
++            return Some((http.status, http.rate_limit.as_ref()));
++        }
++        match cause.downcast_ref::<zeroclaw_api::model_provider::StreamError>() {
++            Some(zeroclaw_api::model_provider::StreamError::HttpStatus {
++                status,
++                rate_limit,
++                ..
++            }) => Some((*status, rate_limit.as_ref())),
++            _ => None,
++        }
++    })
++}
++
++/// Typed `retry-after` (ms) from the first typed HTTP failure in the chain.
++fn typed_retry_after_ms(err: &anyhow::Error) -> Option<u64> {
++    let (_, rate_limit) = typed_http_failure(err)?;
++    rate_limit?.retry_after_secs?.checked_mul(1_000)
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -2167,7 +2216,10 @@ impl ReliableModelProvider {
+ 
+     /// Compute backoff duration, respecting Retry-After if present.
+     fn compute_backoff(&self, base: u64, err: &anyhow::Error) -> u64 {
+-        if let Some(retry_after) = parse_retry_after_ms(err) {
++        // A typed header hint within the cap wins over text scraping; one
++        // beyond the cap keeps the existing text/base behaviour.
++        let typed = typed_retry_after_ms(err).filter(|ms| *ms <= 30_000);
++        if let Some(retry_after) = typed.or_else(|| parse_retry_after_ms(err)) {
+             // Use Retry-After but cap at 30s to avoid indefinite waits
+             retry_after.min(30_000).max(base)
+         } else if is_overloaded(err) {
+@@ -2368,7 +2420,9 @@ impl ReliableModelProvider {
+     }
+ 
+     fn set_rate_limit_cooldown(&self, cooldown_key: &str, err: &anyhow::Error) -> Duration {
+-        let cooldown = parse_retry_after_ms(err)
++        let cooldown = typed_retry_after_ms(err)
++            .filter(|ms| *ms <= 60_000)
++            .or_else(|| parse_retry_after_ms(err))
+             .map(|ms| Duration::from_millis(ms.min(60_000)))
+             .unwrap_or(Self::RATE_LIMIT_COOLDOWN);
+ 
+@@ -8851,6 +8905,52 @@ mod tests {
+         assert_eq!(model_provider.compute_backoff(500, &err), 3_000);
+     }
+ 
++    fn rate_limit_typed_429(retry_after_secs: u64) -> anyhow::Error {
++        anyhow::Error::new(
++            ProviderHttpError::new(
++                reqwest::StatusCode::TOO_MANY_REQUESTS,
++                "Anthropic API error (429 Too Many Requests): Retry-After: 7",
++            )
++            .with_rate_limit(Some(crate::rate_limit::RateLimitInfo {
++                retry_after_secs: Some(retry_after_secs),
++                reset_at: None,
++                window: Some("five_hour".into()),
++            })),
++        )
++    }
++
++    #[test]
++    fn rate_limit_compute_backoff_prefers_typed_retry_after() {
++        let model_provider = ReliableModelProvider::new("test", vec![], 0, 500);
++        assert_eq!(
++            model_provider.compute_backoff(500, &rate_limit_typed_429(4)),
++            4_000
++        );
++        // Beyond the cap the typed hint is ignored; text parsing applies.
++        assert_eq!(
++            model_provider.compute_backoff(500, &rate_limit_typed_429(3_600)),
++            7_000
++        );
++    }
++
++    #[test]
++    fn rate_limit_info_survives_terminal_failure_cause() {
++        let terminal = anyhow::Error::new(
++            ReliableProviderTerminalFailure::new(
++                ReliableProviderTerminalFailureKind::RateLimited,
++                None,
++                "provider error: kind=rate_limited".into(),
++            )
++            .with_terminal_cause(rate_limit_typed_429(9)),
++        )
++        .context("turn failed");
++        let (status, rate_limit) = typed_http_failure(&terminal).expect("typed failure");
++        assert_eq!(status, 429);
++        let rate_limit = rate_limit.expect("rate limit info");
++        assert_eq!(rate_limit.retry_after_secs, Some(9));
++        assert_eq!(rate_limit.window.as_deref(), Some("five_hour"));
++    }
++
+     #[test]
+     fn compute_backoff_caps_at_30s() {
+         let model_provider = ReliableModelProvider::new("test", vec![], 0, 500);
+diff --git a/crates/zeroclaw-runtime/src/agent/loop_.rs b/crates/zeroclaw-runtime/src/agent/loop_.rs
+index da54f39..12515b0 100644
+--- a/crates/zeroclaw-runtime/src/agent/loop_.rs
++++ b/crates/zeroclaw-runtime/src/agent/loop_.rs
+@@ -7316,6 +7316,7 @@ mod tests {
+                 return Err(zeroclaw_api::model_provider::StreamError::HttpStatus {
+                     status: 400,
+                     message: "request could not be processed".to_string(),
++                    rate_limit: None,
+                 }
+                 .into());
+             }
+diff --git a/crates/zeroclaw-runtime/src/agent/turn/mod.rs b/crates/zeroclaw-runtime/src/agent/turn/mod.rs
+index 2eb45bf..8e394d8 100644
+--- a/crates/zeroclaw-runtime/src/agent/turn/mod.rs
++++ b/crates/zeroclaw-runtime/src/agent/turn/mod.rs
+@@ -11402,6 +11402,7 @@ mod tool_lifecycle_abandonment_tests {
+                 return Err(zeroclaw_api::model_provider::StreamError::HttpStatus {
+                     status: 400,
+                     message: self.error_message.into(),
++                    rate_limit: None,
+                 }
+                 .into());
+             }
+diff --git a/crates/zeroclaw-runtime/src/agent/turn/provider_call.rs b/crates/zeroclaw-runtime/src/agent/turn/provider_call.rs
+index df0bf37..ba06bc8 100644
+--- a/crates/zeroclaw-runtime/src/agent/turn/provider_call.rs
++++ b/crates/zeroclaw-runtime/src/agent/turn/provider_call.rs
+@@ -1298,6 +1298,7 @@ mod streaming_fallback_tests {
+                 return Err(StreamError::HttpStatus {
+                     status: 400,
+                     message: "rejected request".into(),
++                    rate_limit: None,
+                 }
+                 .into());
+             }
+@@ -2853,6 +2854,7 @@ mod streaming_fallback_tests {
+                 return Err(StreamError::HttpStatus {
+                     status: 400,
+                     message: "image request rejected".to_string(),
++                    rate_limit: None,
+                 }
+                 .into());
+             }
+@@ -2877,6 +2879,7 @@ mod streaming_fallback_tests {
+                 StreamError::HttpStatus {
+                     status: 400,
+                     message: "image request rejected".to_string(),
++                    rate_limit: None,
+                 },
+             )]))
+         }
+@@ -2988,6 +2991,7 @@ mod streaming_fallback_tests {
+             let error = Err(zeroclaw_api::model_provider::StreamError::HttpStatus {
+                 status: 400,
+                 message: "request could not be processed".to_string(),
++                rate_limit: None,
+             });
+             if self.thinking_before_error {
+                 Box::pin(futures_util::stream::iter(vec![
+@@ -3066,6 +3070,7 @@ mod streaming_fallback_tests {
+                 zeroclaw_api::model_provider::StreamError::HttpStatus {
+                     status: 400,
+                     message: "request could not be processed".to_string(),
++                    rate_limit: None,
+                 },
+             )]))
+         }
+@@ -3295,6 +3300,7 @@ mod streaming_fallback_tests {
+                 Err(zeroclaw_api::model_provider::StreamError::HttpStatus {
+                     status: 400,
+                     message: "prompt is too long".into(),
++                    rate_limit: None,
+                 }
+                 .into())
+             }
+@@ -3314,6 +3320,7 @@ mod streaming_fallback_tests {
+                     zeroclaw_api::model_provider::StreamError::HttpStatus {
+                         status: 400,
+                         message: "prompt is too long".into(),
++                        rate_limit: None,
+                     },
+                 )]))
+             }
+-- 
+2.56.1
+

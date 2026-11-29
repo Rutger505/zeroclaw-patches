@@ -1,4 +1,4 @@
-From 08b0ab9933fab73f6d6deabf2895bf2e9b3be52f Mon Sep 17 00:00:00 2001
+From 55161b65cd03e25a28808fb1ac81ea9f49e36606 Mon Sep 17 00:00:00 2001
 From: Rocky <rocky@zeroclaw>
 Date: Sun, 29 Nov 2026 15:37:01 +0000
 Subject: [PATCH] feat(agent): resume turns killed by a daemon restart;
@@ -25,16 +25,16 @@ channel interrupts on new messages.
  crates/zeroclaw-gateway/src/api.rs            |  85 ++
  crates/zeroclaw-gateway/src/dashboard_core.rs |  19 +
  crates/zeroclaw-gateway/src/lib.rs            |   5 +
- crates/zeroclaw-gateway/src/ws.rs             | 878 ++++++++++++++++--
- crates/zeroclaw-gateway/src/ws_turn_watch.rs  | 128 ++-
+ crates/zeroclaw-gateway/src/ws.rs             | 884 +++++++++++++++--
+ crates/zeroclaw-gateway/src/ws_turn_watch.rs  | 135 ++-
  crates/zeroclaw-infra/src/lib.rs              |   8 +-
- crates/zeroclaw-infra/src/turn_journal.rs     | 865 +++++++++++++++++
+ crates/zeroclaw-infra/src/turn_journal.rs     | 901 ++++++++++++++++++
  crates/zeroclaw-runtime/src/agent/agent.rs    |   7 +-
  crates/zeroclaw-runtime/src/agent/mod.rs      |   1 +
  crates/zeroclaw-runtime/src/agent/turn/mod.rs |  19 +
- .../src/agent/turn_journal.rs                 | 630 +++++++++++++
+ .../src/agent/turn_journal.rs                 | 725 ++++++++++++++
  crates/zeroclaw-runtime/src/daemon/mod.rs     |   5 +
- 14 files changed, 2949 insertions(+), 84 deletions(-)
+ 14 files changed, 3092 insertions(+), 85 deletions(-)
  create mode 100644 crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
  create mode 100644 crates/zeroclaw-infra/src/turn_journal.rs
  create mode 100644 crates/zeroclaw-runtime/src/agent/turn_journal.rs
@@ -645,7 +645,7 @@ index c57ed56..4de2fbb 100644
      // One accept loop for plain and TLS connections. Every connection
      // watches this gateway's stop and serves through `admission`, so after
 diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
-index ca7d5a8..bc75b93 100644
+index ca7d5a8..5f3e087 100644
 --- a/crates/zeroclaw-gateway/src/ws.rs
 +++ b/crates/zeroclaw-gateway/src/ws.rs
 @@ -363,12 +363,15 @@ enum Sent {
@@ -1633,7 +1633,21 @@ index ca7d5a8..bc75b93 100644
      });
  
      // Drive both futures concurrently: the agent turn produces events
-@@ -2540,13 +3248,16 @@ async fn process_chat_message(
+@@ -2530,8 +3238,12 @@ async fn process_chat_message(
+                                             send_to_viewer!(Message::Text(err.to_string().into()));
+                                             continue;
+                                         }
++                                        let accepted = content.clone();
+                                         match steering_tx.try_send(gateway_steering_input(content)) {
+-                                            Ok(()) => {}
++                                            // Durable until the turn takes it.
++                                            Ok(()) => {
++                                                zeroclaw_infra::turn_journal::journal_steer(&turn_id, &accepted);
++                                            }
+                                             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                                 let err = serde_json::json!({
+                                                     "type": "error",
+@@ -2540,13 +3252,16 @@ async fn process_chat_message(
                                                  });
                                                  send_to_viewer!(Message::Text(err.to_string().into()));
                                              }
@@ -1656,7 +1670,7 @@ index ca7d5a8..bc75b93 100644
                                              }
                                          }
                                      }
-@@ -2699,6 +3410,11 @@ async fn process_chat_message(
+@@ -2699,6 +3414,11 @@ async fn process_chat_message(
      };
  
      let (result, client_gone) = tokio::join!(turn_fut, forward_fut);
@@ -1668,7 +1682,7 @@ index ca7d5a8..bc75b93 100644
  
      // ── Remove cancel token (turn finished) ──────────────────────
      remove_cancel_token_if_current(
-@@ -2948,6 +3664,10 @@ async fn process_chat_message(
+@@ -2948,6 +3668,10 @@ async fn process_chat_message(
              let safeguard_notice = outcome.safeguard_fallback.as_ref();
              let mut done = build_done_frame_json(&meta, &usage_by_provider_vec);
              usage_fold.insert_subagent_totals(&mut done);
@@ -1679,7 +1693,7 @@ index ca7d5a8..bc75b93 100644
              for frame in success_terminal_ws_frames(safeguard_notice, done) {
                  turn_watch.record(&frame);
                  let _ = sender.send(Message::Text(frame.to_string().into())).await;
-@@ -5070,8 +5790,8 @@ data: {\"type\":\"message_stop\"}\n\n",
+@@ -5070,8 +5794,8 @@ data: {\"type\":\"message_stop\"}\n\n",
          assert_eq!(head["running"], true, "{head}");
          assert!(head["turn_id"].as_str().is_some_and(|id| !id.is_empty()));
  
@@ -1691,7 +1705,7 @@ index ca7d5a8..bc75b93 100644
          assert_eq!(refused.last().unwrap()["code"], "ATTACHED_READ_ONLY");
  
 diff --git a/crates/zeroclaw-gateway/src/ws_turn_watch.rs b/crates/zeroclaw-gateway/src/ws_turn_watch.rs
-index 328c748..edab6a1 100644
+index 328c748..ff1361e 100644
 --- a/crates/zeroclaw-gateway/src/ws_turn_watch.rs
 +++ b/crates/zeroclaw-gateway/src/ws_turn_watch.rs
 @@ -5,13 +5,37 @@
@@ -1771,7 +1785,7 @@ index 328c748..edab6a1 100644
      /// Frames the turn sent before the attach, streamed deltas merged.
      pub replay: Vec<serde_json::Value>,
      /// Frames after the attach; closed once the turn has ended.
-@@ -108,11 +145,47 @@ pub fn attach(session_key: &str) -> Option<Attached> {
+@@ -108,11 +145,54 @@ pub fn attach(session_key: &str) -> Option<Attached> {
      inner.watchers.push(tx);
      Some(Attached {
          turn_id: watch.turn_id.clone(),
@@ -1789,9 +1803,16 @@ index 328c748..edab6a1 100644
 +    let live = registry
 +        .get(session_key)
 +        .filter(|watch| !watch.inner.lock().ended);
-+    if let Some(inbox) = live.and_then(|watch| watch.inbox.as_ref()) {
++    if let Some(watch) = live
++        && let Some(inbox) = watch.inbox.as_ref()
++    {
++        let text = input.text().to_string();
 +        return match inbox.steering.try_send(input) {
-+            Ok(()) => SteerOutcome::Steered,
++            Ok(()) => {
++                // Durable until the turn takes it.
++                zeroclaw_infra::turn_journal::journal_steer(&watch.turn_id, &text);
++                SteerOutcome::Steered
++            }
 +            Err(mpsc::error::TrySendError::Full(_)) => SteerOutcome::Full,
 +            Err(mpsc::error::TrySendError::Closed(_)) => SteerOutcome::NoTurn,
 +        };
@@ -1819,7 +1840,7 @@ index 328c748..edab6a1 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -148,6 +221,57 @@ mod tests {
+@@ -148,6 +228,57 @@ mod tests {
          assert!(attach("gw_watch_a").is_none(), "ended turn is gone");
      }
  
@@ -1905,10 +1926,10 @@ index 1d7faec..09386ad 100644
              WARN,
 diff --git a/crates/zeroclaw-infra/src/turn_journal.rs b/crates/zeroclaw-infra/src/turn_journal.rs
 new file mode 100644
-index 0000000..d8dc534
+index 0000000..682b7cd
 --- /dev/null
 +++ b/crates/zeroclaw-infra/src/turn_journal.rs
-@@ -0,0 +1,865 @@
+@@ -0,0 +1,901 @@
 +//! Durable journal of running agent turns, so a turn the daemon was killed in
 +//! the middle of can be resumed by the next process instead of being lost.
 +//!
@@ -1992,8 +2013,13 @@ index 0000000..d8dc534
 +    AssistantCalls,
 +    /// The round as appended after the calls finished: `{"messages": [...]}`.
 +    ToolResult,
-+    /// A steering message: `{"content": ...}`.
++    /// A steering message accepted for the turn (or for the killed turn
++    /// waiting to resume), not yet in it: `{"content": ...}`.
 +    Steer,
++    /// Steering messages entering the turn here, as the model sees them:
++    /// `{"contents": [...]}`. Takes as many accepted [`Self::Steer`] rows,
++    /// oldest first (accepted steering is consumed in order).
++    SteerTaken,
 +}
 +
 +impl RowKind {
@@ -2003,6 +2029,7 @@ index 0000000..d8dc534
 +            Self::AssistantCalls => "assistant_calls",
 +            Self::ToolResult => "tool_result",
 +            Self::Steer => "steer",
++            Self::SteerTaken => "steer_taken",
 +        }
 +    }
 +
@@ -2012,6 +2039,7 @@ index 0000000..d8dc534
 +            "assistant_calls" => Some(Self::AssistantCalls),
 +            "tool_result" => Some(Self::ToolResult),
 +            "steer" => Some(Self::Steer),
++            "steer_taken" => Some(Self::SteerTaken),
 +            _ => None,
 +        }
 +    }
@@ -2590,6 +2618,35 @@ index 0000000..d8dc534
 +    registry.remove(session_key)
 +}
 +
++/// A steering message the running turn `turn_id` accepted: journaled until
++/// the turn takes it, so a death before that still delivers it on resume.
++/// False when the turn has no journal.
++pub fn journal_steer(turn_id: &str, content: &str) -> bool {
++    let Some(store) = store() else {
++        return false;
++    };
++    match store.append(
++        turn_id,
++        RowKind::Steer,
++        &serde_json::json!({ "content": content }),
++    ) {
++        Ok(stored) => stored,
++        Err(error) => {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({
++                        "turn_id": turn_id,
++                        "error": error.to_string(),
++                    })),
++                "turn journal: journaling an accepted steer failed"
++            );
++            false
++        }
++    }
++}
++
 +/// A steering message for a session whose killed turn has not resumed yet:
 +/// journal it so the resumed run gets it. False when nothing is pending.
 +pub fn journal_steer_if_pending(session_key: &str, content: &str) -> bool {
@@ -2878,10 +2935,10 @@ index 8e394d8..4c3ca93 100644
              return Err(ToolLoopCancelled.into());
 diff --git a/crates/zeroclaw-runtime/src/agent/turn_journal.rs b/crates/zeroclaw-runtime/src/agent/turn_journal.rs
 new file mode 100644
-index 0000000..65a5511
+index 0000000..15a599d
 --- /dev/null
 +++ b/crates/zeroclaw-runtime/src/agent/turn_journal.rs
-@@ -0,0 +1,630 @@
+@@ -0,0 +1,725 @@
 +//! Turn journal on the agent side: writes each step of a running turn to the
 +//! durable journal (`zeroclaw_infra::turn_journal`) and rebuilds a killed
 +//! turn's steps when it resumes.
@@ -3066,6 +3123,24 @@ index 0000000..65a5511
 +            .payload
 +            .clone();
 +        let seed = build_seed(&rows);
++        // Mark where the seed hands its open round and waiting steers to the
++        // resumed run, so a later resume places them here too.
++        if let Err(error) = journal.append(
++            &pending.turn_id,
++            RowKind::SteerTaken,
++            &serde_json::json!({ "contents": seed.delivered_pending }),
++        ) {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({
++                        "turn_id": pending.turn_id,
++                        "error": error.to_string(),
++                    })),
++                "turn journal: marking the resume point failed"
++            );
++        }
 +        ::zeroclaw_log::record!(
 +            INFO,
 +            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Start).with_attrs(
@@ -3157,9 +3232,16 @@ index 0000000..65a5511
 +        }
 +    }
 +
-+    fn record_steer(&self, content: &str) {
-+        self.0.steers.lock().push(content.to_string());
-+        self.record(RowKind::Steer, &serde_json::json!({ "content": content }));
++    /// Steering messages entering the turn, as the model sees them.
++    fn record_taken(&self, contents: Vec<String>) {
++        if contents.is_empty() {
++            return;
++        }
++        self.record(
++            RowKind::SteerTaken,
++            &serde_json::json!({ "contents": contents }),
++        );
++        self.0.steers.lock().extend(contents);
 +    }
 +
 +    fn take_seed(&self) -> Vec<ChatMessage> {
@@ -3209,9 +3291,12 @@ index 0000000..65a5511
 +    let Some(journal) = current_outside_loop() else {
 +        return;
 +    };
-+    for message in messages {
-+        journal.record_steer(&message.content);
-+    }
++    journal.record_taken(
++        messages
++            .iter()
++            .map(|message| message.content.clone())
++            .collect(),
++    );
 +}
 +
 +/// One tool-loop run's handle on the turn journal. Only the outermost loop
@@ -3262,7 +3347,9 @@ index 0000000..65a5511
 +        tool_calls: &[ParsedToolCall],
 +        use_native_tools: bool,
 +    ) {
-+        let Some(journal) = &self.top else {
++        // Shutting down: what runs now is being killed; the resume reads the
++        // last round before the stop.
++        let Some(journal) = self.top.as_ref().filter(|_| !store::process_stopping()) else {
 +            return;
 +        };
 +        let messages = interrupted_round(
@@ -3280,7 +3367,9 @@ index 0000000..65a5511
 +    /// The round as appended to history once its calls finished, plus the
 +    /// sticky-context pins as they stand now.
 +    pub(crate) fn record_round(&self, messages: &[ChatMessage]) {
-+        let Some(journal) = &self.top else {
++        // A round finishing during shutdown holds results of tools the stop
++        // killed: leave it in flight, the resume reads it as interrupted.
++        let Some(journal) = self.top.as_ref().filter(|_| !store::process_stopping()) else {
 +            return;
 +        };
 +        let pins = crate::agent::sticky_context::current().and_then(|pins| pins.to_json());
@@ -3293,7 +3382,7 @@ index 0000000..65a5511
 +    /// A steering message the loop drained into the turn.
 +    pub(crate) fn record_steer(&self, content: &str) {
 +        if let Some(journal) = &self.top {
-+            journal.record_steer(content);
++            journal.record_taken(vec![content.to_string()]);
 +        }
 +    }
 +}
@@ -3342,7 +3431,10 @@ index 0000000..65a5511
 +    pub messages: Vec<ChatMessage>,
 +    /// Rounds replayed as interrupted (their calls were in flight).
 +    pub interrupted_rounds: usize,
++    /// Every steering message the seed places, in order.
 +    pub steers: Vec<String>,
++    /// Accepted steers the killed run never took, placed at the end.
++    pub delivered_pending: Vec<String>,
 +}
 +
 +fn payload_messages(row: &JournalRow) -> Vec<ChatMessage> {
@@ -3350,35 +3442,53 @@ index 0000000..65a5511
 +}
 +
 +/// Rebuild the killed run's steps after row 0: finished rounds as they were
-+/// appended, a round whose calls were in flight as interrupted, steers in
-+/// their place (one that arrived after the death follows the open round).
-+/// Calls journaled again without a result in between were abandoned by the
-+/// loop and are dropped.
++/// appended, a round whose calls were in flight as interrupted, steers where
++/// the run took them. Steers accepted but never taken (sent during a long
++/// tool call, or while the daemon was down) follow at the end. Calls
++/// journaled again without a result in between were abandoned by the loop
++/// and are dropped.
 +pub fn build_seed(rows: &[JournalRow]) -> Seed {
 +    let mut seed = Seed::default();
 +    let mut open_round: Option<Vec<ChatMessage>> = None;
-+    for row in rows.iter().filter(|row| row.kind != RowKind::User) {
++    let mut accepted: std::collections::VecDeque<String> = std::collections::VecDeque::new();
++    let close_round = |seed: &mut Seed, open_round: &mut Option<Vec<ChatMessage>>| {
++        if let Some(round) = open_round.take() {
++            seed.interrupted_rounds += 1;
++            seed.messages.extend(round);
++        }
++    };
++    for row in rows {
 +        match row.kind {
++            RowKind::User => {}
 +            RowKind::AssistantCalls => open_round = Some(payload_messages(row)),
 +            RowKind::ToolResult => {
 +                open_round = None;
 +                seed.messages.extend(payload_messages(row));
 +            }
 +            RowKind::Steer => {
-+                if let Some(round) = open_round.take() {
-+                    seed.interrupted_rounds += 1;
-+                    seed.messages.extend(round);
-+                }
 +                let content = row.payload["content"].as_str().unwrap_or_default();
-+                seed.steers.push(content.to_string());
-+                seed.messages.push(ChatMessage::user(content));
++                accepted.push_back(content.to_string());
 +            }
-+            RowKind::User => {}
++            RowKind::SteerTaken => {
++                close_round(&mut seed, &mut open_round);
++                let contents = row.payload["contents"]
++                    .as_array()
++                    .cloned()
++                    .unwrap_or_default();
++                for content in contents {
++                    accepted.pop_front();
++                    let content = content.as_str().unwrap_or_default().to_string();
++                    seed.messages.push(ChatMessage::user(&content));
++                    seed.steers.push(content);
++                }
++            }
 +        }
 +    }
-+    if let Some(round) = open_round {
-+        seed.interrupted_rounds += 1;
-+        seed.messages.extend(round);
++    close_round(&mut seed, &mut open_round);
++    for content in accepted {
++        seed.messages.push(ChatMessage::user(&content));
++        seed.steers.push(content.clone());
++        seed.delivered_pending.push(content);
 +    }
 +    seed
 +}
@@ -3447,8 +3557,15 @@ index 0000000..65a5511
 +            ),
 +            row(2, RowKind::ToolResult, json!({"messages": finished})),
 +            row(3, RowKind::Steer, json!({"content": "also this"})),
-+            row(4, RowKind::AssistantCalls, json!({"messages": open})),
-+            row(5, RowKind::Steer, json!({"content": "sent while dead"})),
++            row(
++                4,
++                RowKind::SteerTaken,
++                json!({"contents": ["[12:00] also this"]}),
++            ),
++            row(5, RowKind::AssistantCalls, json!({"messages": open})),
++            // Accepted during the call that never finished.
++            row(6, RowKind::Steer, json!({"content": "sent mid-call"})),
++            row(7, RowKind::Steer, json!({"content": "sent while dead"})),
 +        ];
 +        let seed = build_seed(&rows);
 +        let roles: Vec<(&str, &str)> = seed
@@ -3461,14 +3578,49 @@ index 0000000..65a5511
 +            vec![
 +                ("assistant", "a1"),
 +                ("tool", "r1"),
-+                ("user", "also this"),
++                ("user", "[12:00] also this"),
 +                ("assistant", "a2"),
 +                ("tool", INTERRUPTED_TOOL_RESULT),
++                ("user", "sent mid-call"),
 +                ("user", "sent while dead"),
 +            ]
 +        );
 +        assert_eq!(seed.interrupted_rounds, 1);
-+        assert_eq!(seed.steers, vec!["also this", "sent while dead"]);
++        assert_eq!(
++            seed.steers,
++            vec!["[12:00] also this", "sent mid-call", "sent while dead"]
++        );
++        assert_eq!(
++            seed.delivered_pending,
++            vec!["sent mid-call", "sent while dead"]
++        );
++
++        // A second death after resuming: the resume point (written by the
++        // first resume) keeps the interrupted round and late steers in place.
++        let mut again = rows.clone();
++        again.push(row(
++            8,
++            RowKind::SteerTaken,
++            json!({"contents": ["sent mid-call", "sent while dead"]}),
++        ));
++        again.push(row(
++            9,
++            RowKind::ToolResult,
++            json!({"messages": [{"role": "assistant", "content": "a3"}]}),
++        ));
++        let seed = build_seed(&again);
++        let tail: Vec<&str> = seed.messages.iter().map(|m| m.content.as_str()).collect();
++        assert_eq!(
++            &tail[3..],
++            &[
++                "a2",
++                INTERRUPTED_TOOL_RESULT,
++                "sent mid-call",
++                "sent while dead",
++                "a3"
++            ]
++        );
++        assert!(seed.delivered_pending.is_empty());
 +    }
 +
 +    #[test]

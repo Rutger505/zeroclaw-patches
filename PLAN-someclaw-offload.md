@@ -42,3 +42,4 @@ Item 2 design (draft, not agreed)
 Progress log (autonomous run from 2026-11-29 'go': steps 1 someclaw cleanup ✓ → 2 patch 0013 → release+bump → test kill/steer WS+channel → remove workarounds someclaw + sync defer → 5 watchdog, cron-to-origin, cross-channel session)
 
 - 2026-11-29 17:05: p4 CI green + released. Next: homelab bump PR → p4, merge, verify live; then kill/steer tests.
+- 2026-11-29 17:15: homelab PR #127 (bump p4) green, merging. After kill: check `zeroclaw --version` = p4, then tests (kill mid-turn WS + channel, steer during kill, steer after final drain).

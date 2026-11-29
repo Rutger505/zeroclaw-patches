@@ -27,7 +27,7 @@ Items
 Stays in someclaw: titles, pairing, search, drafts, archive, unread, previews, per-chat model (0001), ask_user routing (0003), attach (0004), holding sockets.
 
 Status
-- [x] 0 upgrade (v0.9.0)  - [x] 1 built (0010, p2)  - [ ] 1 live  - [ ] 2 - [ ] 3 (3a via 0.9.0; 0011 truncate, 0012 429 headers in p3)  - [x] 4 checked
+- [x] 0 upgrade (v0.9.0)  - [x] 1 built (0010)  - [ ] 1 live (homelab-infrastructure#125 bumps p3; after merge: verify, then someclaw: drop server/skills.ts + unpin, truncate via 0011 route, 429 reset via 0012 frame)  - [ ] 2 - [ ] 3 (3a via 0.9.0; 0011 truncate, 0012 429 headers in p3)  - [x] 4 checked
 
 Item 2 design (draft, not agreed)
 - Journal: sqlite table `turn_journal` (turn_id, session_key, origin ws|channel + reply target, seq, kind user|assistant_calls|tool_result|steer, json, attempt). Written durably per step (shutdown aborts futures, nothing runs on cancel); deleted in the same tx as the final history write. History unchanged: only final answer.

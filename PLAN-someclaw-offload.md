@@ -28,3 +28,13 @@ Stays in someclaw: titles, pairing, search, drafts, archive, unread, previews, p
 
 Status
 - [x] 0 upgrade (v0.9.0)  - [x] 1 built (0010, p2)  - [ ] 1 live  - [ ] 2 - [ ] 3 (3a via 0.9.0; 0011 truncate, 0012 429 headers in p3)  - [x] 4 checked
+
+Item 2 design (draft, not agreed)
+- Journal: sqlite table `turn_journal` (turn_id, session_key, origin ws|channel + reply target, seq, kind user|assistant_calls|tool_result|steer, json, attempt). Written durably per step (shutdown aborts futures, nothing runs on cancel); deleted in the same tx as the final history write. History unchanged: only final answer.
+- Hooks: sink on ToolLoop (turn/mod.rs: before tool exec = calls in flight, after append_tool_round = results, steer appends; WS also agent.rs round_added). Channels pass new_messages_out None: sink gets the slice itself.
+- Boot: read journals BEFORE settle-running-turns (#11523) and channel orphan closure. Resume if attempt < 2 and age < 15 min, else today's interrupted marker. One resumer after gateway + channels are up.
+- Killed mid-execution tool: never re-run. Synthetic result per open call id: "interrupted by daemon restart, result unknown; check state before retrying" (update-now / systemctl restart kill the daemon themselves).
+- Resume runners: WS turn body pulled out of the socket handler, runs headless, visible via attach (0004) + ws_turn_watch. Channels: synthetic PendingTurn into the orchestrator lane (/stop, queueing keep working).
+- Steers: per-session inbox owned by ZeroClaw. During turn → drained into loop (exists). While killed → journal → delivered on resume. After final drain (STEERING_CLOSED / NoActiveTurn today) → queued as next turn server-side.
+- Channels (WhatsApp): message during a running turn = steer into it (unless interrupt_on_new_message), not a queued next turn.
+- Pitfalls: config may change across restart (drop calls to removed tools); pending approval/ask_user re-asked; WS user msg not persisted at turn start (journal row 0); partial streamed text lost.

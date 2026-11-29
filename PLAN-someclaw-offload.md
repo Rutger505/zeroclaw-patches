@@ -44,3 +44,4 @@ Progress log (autonomous run from 2026-11-29 'go': steps 1 someclaw cleanup ✓ 
 - 2026-11-29 17:05: p4 CI green + released. Next: homelab bump PR → p4, merge, verify live; then kill/steer tests.
 - 2026-11-29 17:15: homelab PR #127 (bump p4) green, merging. After kill: check `zeroclaw --version` = p4, then tests (kill mid-turn WS + channel, steer during kill, steer after final drain).
 - 2026-11-29 16:40: p4 LIVE (zeroclaw --version v0.9.0-p4), turn_journal filling. Next: kill test = `sudo systemctl restart zeroclaw` from inside a turn; expect resume (attempt 1) + someclaw NOT resending (sees running via attach). Then someclaw/sync cleanup.
+- 2026-11-29 18:35: kill test #1: `sudo systemd-run --on-active=20 systemctl restart zeroclaw` from session gw_dab9a060 turn d49549f6 (also applies config.toml schema-4 rewrite warning). After: check journalctl resume lines, turn_journal attempt=1, someclaw did NOT resend (no <cut-off-turn> in next msg).

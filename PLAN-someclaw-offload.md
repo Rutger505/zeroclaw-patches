@@ -27,9 +27,9 @@ Items
 Stays in someclaw: titles, pairing, search, drafts, archive, unread, previews, per-chat model (0001), ask_user routing (0003), attach (0004), holding sockets.
 
 Status
-- [x] 0 upgrade (v0.9.0)  - [x] 1 built (0010)  - [x] 1 live (p3) + someclaw cleanup deployed 6dbccc6 (skills.ts/unpin gone, truncate via 0011, dead turns gone, 429 via 0012)  - [x] 2 live p4, WS kill-tested 2x (resume attempt 1+2 OK, someclaw dc19e63 reattaches, no resend); channel resume untested live (0013, v0.9.0-p4 released, x86_64 sha256 66bcf888b5deddf2eeedb7699e63babe433745d9752a283bfa07ca7041d60d52) - [x] 3 (someclaw side deployed 2026-11-29; 0012 untested vs real 429)  - [x] 4 checked
+- [x] 0 upgrade (v0.9.0)  - [x] 1 built (0010)  - [x] 1 live (p3) + someclaw cleanup deployed 6dbccc6 (skills.ts/unpin gone, truncate via 0011, dead turns gone, 429 via 0012)  - [x] 2 live p4, WS kill-tested 2x (resume attempt 1+2 OK, someclaw dc19e63 reattaches, no resend); WhatsApp kill-tested 2026-11-30 OK (0013, v0.9.0-p4 released, x86_64 sha256 66bcf888b5deddf2eeedb7699e63babe433745d9752a283bfa07ca7041d60d52) - [x] 3 (someclaw side deployed 2026-11-29; 0012 untested vs real 429)  - [x] 4 checked
 
-Item 2 design (draft, not agreed)
+Item 2 design (built as 0013)
 - Journal: sqlite table `turn_journal` (turn_id, session_key, origin ws|channel + reply target, seq, kind user|assistant_calls|tool_result|steer, json, attempt). Written durably per step (shutdown aborts futures, nothing runs on cancel); deleted in the same tx as the final history write. History unchanged: only final answer.
 - Hooks: sink on ToolLoop (turn/mod.rs: before tool exec = calls in flight, after append_tool_round = results, steer appends; WS also agent.rs round_added). Channels pass new_messages_out None: sink gets the slice itself.
 - Boot: read journals BEFORE settle-running-turns (#11523) and channel orphan closure. Resume if attempt < 2 and age < 15 min, else today's interrupted marker. One resumer after gateway + channels are up.
@@ -50,3 +50,4 @@ Progress log (autonomous run from 2026-11-29 'go': steps 1 someclaw cleanup ✓ 
 - 2026-11-29 18:55: kill test 2 OK (attached resumed attempt 2, no resend). zeroclaw-config PR #163 drops sync restart deferral: HOLD until WhatsApp kill test. Next: WhatsApp kill test with Rutger, merge #163; item 5 needs design talk (cross-channel session).
 - 2026-11-30 05:29: WhatsApp kill test: turn 09fcfb18 (tel tot 5, sleep 30) running; restart via systemd-run +30s. After: check journal resume of 09fcfb18 attempt=1, reply arrives on WhatsApp, then merge zeroclaw-config #163.
 - 2026-11-30 05:33: WhatsApp kill test PASSED (turn 09fcfb18 resumed attempt 1, finished, reply on WA, journal cleared). zeroclaw-config #163 (drop restart defer) merged. Finding: channel turns persist full tool rounds in history (upstream, pre-0013; e.g. 'Zet mn pc aan' 2026-11-29) → violates no-tool-results rule; candidate patch. Remaining: item 5 (Rutger to choose).
+- 2026-11-30 05:40: correction: channel tool rounds in history = NOT upstream bug/patch: config `[runtime_profiles.unbounded] keep_tool_context_turns = 8` (since 2026-11-02 port); gateway WS ignores it. Fix: zeroclaw-config PR #164 sets 0, waiting for Rutger's merge ok (config.toml → 1 restart). Remaining: item 5 (Rutger to choose).

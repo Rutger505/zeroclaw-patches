@@ -1,0 +1,2320 @@
+From e355b45b1d3a7d8b7b671fab533144cc033da049 Mon Sep 17 00:00:00 2001
+From: Rocky <rocky@zeroclaw>
+Date: Mon, 30 Nov 2026 09:41:09 +0000
+Subject: [PATCH 16/16] feat(gateway): write into a channel conversation from
+ /ws/chat
+
+A /ws/chat socket can open a channel conversation of its agent (the
+WhatsApp chat) by its session key: same session, same history, and its
+turns, WhatsApp-originated ones included, stream to the socket live.
+Before, such a key was forced into a new gw_ session.
+
+Design: one writer. Channels append and cache history, the gateway
+rewrites whole transcripts, so a socket on a channel key never runs an
+agent. Its message is injected into the channel orchestrator's inbound
+queue as a message of that conversation (orchestrator/cross_channel.rs):
+same lane, per-session lock, steering (a running channel turn takes it
+like a WhatsApp message), journal/resume and channel append. Its id
+starts with `zcweb-` (kept in the resume target, so a turn resumed after
+a restart still answers the web). Such a turn's channel side effects go
+to a WebReplyChannel: nothing reaches WhatsApp (no reply, typing,
+reactions, drafts, notices); the reply arrives in the socket's `done`
+frame, other sends as `channel_notice` frames. ask_user of a web turn
+asks the web socket (new task-local TOOL_LOOP_ASK_CHANNEL, read by
+ask_user when the call names no channel); WhatsApp turns ask as before.
+History rows are the normal channel rows; no origin marker.
+
+Every channel turn (any origin) reports to hooks the gateway installs
+while it serves: tool-loop events (the turn now gets an event_tx, so
+providers stream), its outcome from turn_resume::end_turn, its reply.
+The gateway records them as ws_turn_watch frames, so `attach` and the
+sockets on the session see them. Small seams in orchestrator/mod.rs:
+reply_channel at the three channel lookups (turn, busy notice, /stop
+reply), turn_view + event_tx + ask scope in the turn body, turn_reply at
+the done site, publish_inbound next to the killed-turn resume.
+
+Which session_id opens what (`ws_channel::resolve`):
+- `gw_`-prefixed, or `gw_<id>` exists: gateway session, as before
+- session metadata names a channel owned by the socket's agent, with
+  room + sender recorded: the channel conversation
+- channel owned by another (or no enabled) agent: error
+  CHANNEL_SESSION_FORBIDDEN, socket closed (1008)
+- metadata without room/sender: CHANNEL_SESSION_UNROUTABLE, closed
+- unknown id starting with a configured channel's key prefix
+  (e.g. `whatsapp_default_`): CHANNEL_SESSION_UNKNOWN, closed
+- anything else: new gateway session, as before
+The routing must rebuild exactly the key (conversation_history_key),
+else injection refuses (CHANNEL_SESSION_UNROUTABLE).
+
+Client protocol on a channel conversation
+(`/ws/chat?session_id=<full channel key>&agent=<alias>`; the key is the
+`session_id` GET /api/sessions lists for it):
+- server first: {"type":"session_start","session_id":"<key>",
+  "resumed":bool,"message_count":n,"channel":"whatsapp.default",
+  "name"?}; with model_provider set also {"type":"info",
+  "code":"MODEL_PROVIDER_IGNORED"} (channel sessions run on the
+  channel's model)
+- client frames:
+  - {"type":"message","content":"..."} -> {"type":"accepted",
+    "message_id":"zcweb-...","turn_running":bool} (turn_running: a
+    channel turn ran, so it most likely steers it), or an error frame
+    with code EMPTY_CONTENT | CHANNELS_NOT_RUNNING | CHANNEL_BUSY |
+    CHANNEL_SESSION_UNROUTABLE
+  - {"type":"attach"} -> the running turn replayed again, or
+    {"type":"attached","running":false}
+  - {"type":"abort"} -> cancels the running channel turn (its own
+    cancellation token, the one /stop cancels; queued messages stay);
+    error NO_RUNNING_TURN when none runs
+  - {"type":"ask_user_response","request_id","answer"},
+    {"type":"approval_response","request_id","decision"}
+  - {"type":"connect",...} -> {"type":"connected"}
+  - other types: error UNSUPPORTED_ON_CHANNEL_SESSION
+- turns: the socket follows every turn of the session by itself, no
+  attach needed (running at open, or started later):
+  {"type":"attached","running":true,"turn_id","replayed":n,
+  "resumed"?,"attempt"?}, the frames so far, then live. First recorded
+  frame: {"type":"channel_turn","turn_id","origin":"web"|"channel",
+  "channel","attempt"}. Then chunk / thinking / tool_call / tool_result /
+  subagent_event / ask_user / approval_request / channel_notice
+  {"content"}, ending with one of {"type":"done","full_response"}
+  (WhatsApp turns: the text sent to WhatsApp; precheck no-reply:
+  full_response "" + "no_reply":true), {"type":"aborted"},
+  {"type":"error","code":"turn_timeout"|"failed"|"context_overflow",
+  "message":<history marker>}. No token/cost fields in `done`.
+- outside a turn: {"type":"channel_notice","content"} (e.g. a reply to a
+  web message that ran no turn)
+- a closed socket never cancels the channel turn
+
+REST: GET /api/sessions/running also lists channel conversations with a
+running turn: {"session_id":"<key>","session_key":"<key>","channel_id",
+"turn_id","origin":"web"|"channel","created_at","last_activity",
+"message_count"}. POST /api/sessions/<key>/abort cancels a running
+channel turn ({"status":"aborted"}). POST /api/sessions/<key>/steer
+injects like a socket message ({"outcome":"steered"|"queued"}; 503
+{"error":CHANNELS_NOT_RUNNING|CHANNEL_BUSY|CHANNEL_SESSION_UNROUTABLE}).
+Session list/messages REST unchanged (exact key resolves); a socket on a
+channel key writes no gw_ row and stamps no metadata.
+
+The ask scope is boxed (cross_channel::scope_ask): one more inline
+task-local layer on the channel turn future trips rustc's Send inference
+("implementation of Send is not general enough") at the lane spawn.
+
+Logging: info on injection (session key, message id, origin), channel
+turn start/end for sockets (key, turn id, origin, outcome), socket open
+and follow, abort; debug for key resolution and diverted/dropped web
+sends; warn on refusals and failed injection. Never message content.
+
+Tests (cross_channel_*): zeroclaw-channels (key rebuild + rejection,
+injection reaches the inbound queue flagged web, web reply not sent to
+the channel, turn view orders events before the outcome, web message
+during a running channel turn steers it and its queued copy is skipped),
+zeroclaw-gateway (key acceptance/refusal/gateway fallthrough, channel
+turn frames recorded for attach, running list includes the channel key,
+abort cancels the channel turn, web ask_user reaches the session
+sockets, terminal frames), zeroclaw-tools (ask_user asks the turn's web
+client).
+---
+ crates/zeroclaw-api/src/lib.rs                |    4 +
+ .../src/orchestrator/cross_channel.rs         |  767 ++++++++++++
+ .../zeroclaw-channels/src/orchestrator/mod.rs |   49 +-
+ .../src/orchestrator/turn_resume.rs           |    5 +
+ crates/zeroclaw-gateway/src/api.rs            |   37 +
+ crates/zeroclaw-gateway/src/lib.rs            |    4 +
+ crates/zeroclaw-gateway/src/ws.rs             |   26 +-
+ crates/zeroclaw-gateway/src/ws_channel.rs     | 1027 +++++++++++++++++
+ crates/zeroclaw-tools/src/ask_user.rs         |   66 +-
+ 9 files changed, 1978 insertions(+), 7 deletions(-)
+ create mode 100644 crates/zeroclaw-channels/src/orchestrator/cross_channel.rs
+ create mode 100644 crates/zeroclaw-gateway/src/ws_channel.rs
+
+diff --git a/crates/zeroclaw-api/src/lib.rs b/crates/zeroclaw-api/src/lib.rs
+index 5fd5972..42ab225 100644
+--- a/crates/zeroclaw-api/src/lib.rs
++++ b/crates/zeroclaw-api/src/lib.rs
+@@ -51,6 +51,10 @@ tokio::task_local! {
+     pub static TOOL_LOOP_ACTIVE_CONVERSATION:
+         Option<crate::conversation_binding::ActiveConversation>;
+ 
++    /// Where `ask_user` asks when the call names no channel: set for a
++    /// channel turn a web client started, so it asks that client.
++    pub static TOOL_LOOP_ASK_CHANNEL: Option<std::sync::Arc<dyn crate::channel::Channel>>;
++
+     /// Native extended thinking parameters, set by the outer orchestration
+     /// functions and read by `run_tool_call_loop` when building `ChatRequest`.
+     pub static NATIVE_THINKING_OVERRIDE: Option<crate::model_provider::NativeThinkingParams>;
+diff --git a/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs b/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs
+new file mode 100644
+index 0000000..a2565b2
+--- /dev/null
++++ b/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs
+@@ -0,0 +1,767 @@
++//! Cross-channel sessions: a gateway `/ws/chat` client (the web UI) writes
++//! into a channel conversation (WhatsApp) and watches its turns live.
++//!
++//! One writer: a web message never runs a turn of its own. It is injected
++//! into the inbound path as a message of that conversation (same lane,
++//! locks, steering, journal/resume and history as a channel message), with a
++//! message id marking it web-originated. Such a turn replies to the web: its
++//! channel side effects go to a [`WebReplyChannel`] instead of the platform.
++//! Every channel turn (any origin) reports its events to the gateway's
++//! [`ChannelTurnHooks`], which records them for sockets on the session.
++
++use std::collections::{HashMap, HashSet};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::{Arc, LazyLock, Mutex, PoisonError};
++
++use async_trait::async_trait;
++use tokio::sync::{mpsc, oneshot};
++use tokio_util::sync::CancellationToken;
++use zeroclaw_api::agent::TurnEvent;
++use zeroclaw_api::channel::{
++    AttributedApprovalResponse, Channel, ChannelApprovalRequest, ChannelApprovalResponse,
++    ChannelConversationScope, ChannelMessage, SendMessage,
++};
++
++/// Ids of web-originated inbound messages start with this. Kept in the turn
++/// journal's resume target, so a resumed web turn still replies to the web.
++pub const WEB_MESSAGE_ID_PREFIX: &str = "zcweb-";
++
++/// Event queue of one channel turn's view (drained into its sink).
++const VIEW_EVENT_CAPACITY: usize = 256;
++
++pub fn is_web_message(msg: &ChannelMessage) -> bool {
++    msg.id.starts_with(WEB_MESSAGE_ID_PREFIX)
++}
++
++/// A channel turn starting, as the gateway sees it.
++pub struct ChannelTurnStart {
++    /// Persisted session key (= conversation history key).
++    pub session_key: String,
++    /// The turn journal's id when it has one.
++    pub turn_id: String,
++    /// Started by a web message (replies to the web, not the channel).
++    pub web: bool,
++    /// 0 for a fresh turn, n for the n-th resume of a killed one.
++    pub attempt: i64,
++    /// `<type>.<alias>` of the conversation's channel.
++    pub channel_id: String,
++    /// The turn's cancellation token (the one `/stop` cancels).
++    pub cancel: CancellationToken,
++}
++
++/// One running channel turn on the gateway side.
++pub trait ChannelTurnSink: Send + Sync {
++    /// An event of the turn's tool loop, in order.
++    fn event(&self, event: TurnEvent);
++    /// A channel message the web turn produced while running (tool progress,
++    /// notices); its final reply arrives in [`Self::ended`] instead.
++    fn notice(&self, text: &str);
++    /// The turn ended: `outcome` is done | no_reply | cancelled | timeout |
++    /// failed | context_overflow; `reply` the delivered answer (done), `marker` the
++    /// history marker of a failure.
++    fn ended(&self, outcome: &str, reply: Option<&str>, marker: Option<&str>);
++    /// Where `ask_user` and approvals of a web turn go.
++    fn ask_channel(&self) -> Option<Arc<dyn Channel>>;
++}
++
++/// Installed by the gateway while it serves.
++pub trait ChannelTurnHooks: Send + Sync {
++    fn turn_started(&self, start: ChannelTurnStart) -> Arc<dyn ChannelTurnSink>;
++    /// A channel message for a web message outside any running turn (e.g.
++    /// the `/stop` reply).
++    fn web_notice(&self, session_key: &str, text: &str);
++}
++
++type InboundSender = mpsc::WeakSender<ChannelMessage>;
++
++static HOOKS: LazyLock<Mutex<Option<(u64, Arc<dyn ChannelTurnHooks>)>>> =
++    LazyLock::new(Default::default);
++static INBOUND: LazyLock<Mutex<Option<InboundSender>>> = LazyLock::new(Default::default);
++static VIEWS: LazyLock<Mutex<HashMap<String, Arc<ViewState>>>> = LazyLock::new(Default::default);
++/// Web messages whose turn already delivered its reply (in its `done`).
++static DELIVERED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
++static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
++
++fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
++    m.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++/// Install the gateway's hooks; dropping the guard uninstalls them.
++pub fn install_hooks(hooks: Arc<dyn ChannelTurnHooks>) -> HooksGuard {
++    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
++    *lock(&HOOKS) = Some((token, hooks));
++    ::zeroclaw_log::record!(
++        DEBUG,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Start),
++        "cross-channel turn hooks installed"
++    );
++    HooksGuard(token)
++}
++
++pub struct HooksGuard(u64);
++
++impl Drop for HooksGuard {
++    fn drop(&mut self) {
++        let mut hooks = lock(&HOOKS);
++        if hooks.as_ref().is_some_and(|(token, _)| *token == self.0) {
++            *hooks = None;
++        }
++    }
++}
++
++fn hooks() -> Option<Arc<dyn ChannelTurnHooks>> {
++    lock(&HOOKS).as_ref().map(|(_, hooks)| Arc::clone(hooks))
++}
++
++/// The channels' inbound queue, for injection (weak: never keeps it open).
++pub(super) fn publish_inbound(tx: &mpsc::Sender<ChannelMessage>) {
++    *lock(&INBOUND) = Some(tx.downgrade());
++}
++
++/// Why a web message could not be injected.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum InjectError {
++    /// The session's routing (channel, room, sender) does not rebuild its key.
++    Unroutable,
++    /// The channels are not running in this process.
++    ChannelsNotRunning,
++    /// The inbound queue is full.
++    Busy,
++}
++
++impl std::fmt::Display for InjectError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str(match self {
++            Self::Unroutable => "the session's channel routing does not match its key",
++            Self::ChannelsNotRunning => "the channels are not running",
++            Self::Busy => "the channel inbound queue is full",
++        })
++    }
++}
++
++/// Routing of a persisted channel session (from its metadata row).
++pub struct SessionRoute<'a> {
++    pub session_key: &'a str,
++    /// `<type>.<alias>`
++    pub channel_id: &'a str,
++    pub room_id: &'a str,
++    pub sender_id: &'a str,
++}
++
++/// The inbound message a web client's `content` becomes, or `Unroutable`
++/// when the session's routing does not rebuild exactly its key.
++pub fn web_message(route: &SessionRoute<'_>, content: &str) -> Result<ChannelMessage, InjectError> {
++    let (channel, alias) = route
++        .channel_id
++        .split_once('.')
++        .ok_or(InjectError::Unroutable)?;
++    let mut msg = ChannelMessage {
++        id: format!("{WEB_MESSAGE_ID_PREFIX}{}", uuid::Uuid::new_v4()),
++        sender: route.sender_id.to_string(),
++        reply_target: route.room_id.to_string(),
++        content: content.to_string(),
++        channel: channel.to_string(),
++        channel_alias: Some(alias.to_string()),
++        timestamp: std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .map_or(0, |d| d.as_secs()),
++        ..ChannelMessage::default()
++    };
++    for scope in [
++        ChannelConversationScope::Sender,
++        ChannelConversationScope::ReplyTarget,
++    ] {
++        msg.conversation_scope = scope;
++        if super::conversation_history_key(&msg) == route.session_key {
++            return Ok(msg);
++        }
++    }
++    Err(InjectError::Unroutable)
++}
++
++/// Inject a web client's message into its channel conversation. Returns the
++/// message id. A running turn of that conversation takes it as steering
++/// (like a channel message), else it runs as the conversation's next turn.
++pub fn inject(route: &SessionRoute<'_>, content: &str) -> Result<String, InjectError> {
++    let msg = web_message(route, content)?;
++    let tx = lock(&INBOUND)
++        .as_ref()
++        .and_then(mpsc::WeakSender::upgrade)
++        .ok_or(InjectError::ChannelsNotRunning)?;
++    inject_into(&tx, msg, route.session_key)
++}
++
++fn inject_into(
++    tx: &mpsc::Sender<ChannelMessage>,
++    msg: ChannelMessage,
++    session_key: &str,
++) -> Result<String, InjectError> {
++    let id = msg.id.clone();
++    match tx.try_send(msg) {
++        Ok(()) => {
++            ::zeroclaw_log::record!(
++                INFO,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Dispatch)
++                    .with_attrs(::serde_json::json!({
++                        "session_key": session_key,
++                        "message_id": id,
++                        "origin": "web",
++                    })),
++                "web message injected into its channel conversation"
++            );
++            Ok(id)
++        }
++        Err(error) => {
++            let error = match error {
++                mpsc::error::TrySendError::Full(_) => InjectError::Busy,
++                mpsc::error::TrySendError::Closed(_) => InjectError::ChannelsNotRunning,
++            };
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({
++                        "session_key": session_key,
++                        "message_id": id,
++                        "error": error.to_string(),
++                    })),
++                "web message not injected"
++            );
++            Err(error)
++        }
++    }
++}
++
++// ── turn views ────────────────────────────────────────────────────────
++
++struct ViewState {
++    token: u64,
++    message_id: String,
++    web: bool,
++    sink: Arc<dyn ChannelTurnSink>,
++    reply: Mutex<Option<String>>,
++    end_tx: Mutex<Option<oneshot::Sender<(String, Option<String>, Option<String>)>>>,
++    ended: AtomicBool,
++}
++
++/// A channel turn as the gateway sees it; dropping it ends the view (as
++/// `no_reply` when the turn never reported an outcome).
++pub(super) struct TurnView {
++    session_key: String,
++    state: Arc<ViewState>,
++    events: mpsc::Sender<TurnEvent>,
++}
++
++/// Open the view of a channel turn starting on `session_key`. `None` without
++/// a gateway in this process, for the CLI and for passive context.
++pub(super) fn turn_view(
++    session_key: &str,
++    msg: &ChannelMessage,
++    journal: Option<&zeroclaw_runtime::agent::turn_journal::TurnJournal>,
++    cancel: &CancellationToken,
++) -> Option<TurnView> {
++    if msg.channel == "cli" || msg.passive_context {
++        return None;
++    }
++    Some(open_view(
++        hooks()?.as_ref(),
++        session_key,
++        msg,
++        journal,
++        cancel,
++    ))
++}
++
++fn open_view(
++    hooks: &dyn ChannelTurnHooks,
++    session_key: &str,
++    msg: &ChannelMessage,
++    journal: Option<&zeroclaw_runtime::agent::turn_journal::TurnJournal>,
++    cancel: &CancellationToken,
++) -> TurnView {
++    let web = is_web_message(msg);
++    let turn_id = journal.map_or_else(
++        || uuid::Uuid::new_v4().to_string(),
++        |journal| journal.turn_id().to_string(),
++    );
++    let channel_id = match msg.channel_alias.as_deref().filter(|a| !a.is_empty()) {
++        Some(alias) => format!("{}.{alias}", msg.channel),
++        None => msg.channel.clone(),
++    };
++    let sink = hooks.turn_started(ChannelTurnStart {
++        session_key: session_key.to_string(),
++        turn_id: turn_id.clone(),
++        web,
++        attempt: journal.map_or(0, |journal| journal.attempt()),
++        channel_id,
++        cancel: cancel.clone(),
++    });
++    let (events, mut events_rx) = mpsc::channel::<TurnEvent>(VIEW_EVENT_CAPACITY);
++    let (end_tx, end_rx) = oneshot::channel();
++    let state = Arc::new(ViewState {
++        token: NEXT_TOKEN.fetch_add(1, Ordering::Relaxed),
++        message_id: msg.id.clone(),
++        web,
++        sink: Arc::clone(&sink),
++        reply: Mutex::new(None),
++        end_tx: Mutex::new(Some(end_tx)),
++        ended: AtomicBool::new(false),
++    });
++    lock(&VIEWS).insert(session_key.to_string(), Arc::clone(&state));
++    // Events keep their order; the outcome comes after every event the turn
++    // sent before it ended.
++    zeroclaw_spawn::spawn!(async move {
++        let mut end_rx = end_rx;
++        let (outcome, reply, marker) = loop {
++            tokio::select! {
++                biased;
++                event = events_rx.recv() => match event {
++                    Some(event) => sink.event(event),
++                    None => match (&mut end_rx).await {
++                        Ok(end) => break end,
++                        Err(_) => return,
++                    },
++                },
++                end = &mut end_rx => match end {
++                    Ok(end) => break end,
++                    Err(_) => return,
++                },
++            }
++        };
++        while let Ok(event) = events_rx.try_recv() {
++            sink.event(event);
++        }
++        sink.ended(&outcome, reply.as_deref(), marker.as_deref());
++    });
++    ::zeroclaw_log::record!(
++        INFO,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Start).with_attrs(
++            ::serde_json::json!({
++                "session_key": session_key,
++                "turn_id": turn_id,
++                "origin": if web { "web" } else { "channel" },
++            })
++        ),
++        "channel turn visible to gateway sockets"
++    );
++    TurnView {
++        session_key: session_key.to_string(),
++        state,
++        events,
++    }
++}
++
++impl TurnView {
++    /// The tool loop's event stream for this turn.
++    pub(super) fn events(&self) -> mpsc::Sender<TurnEvent> {
++        self.events.clone()
++    }
++
++    /// `ask_user` target of a web turn (`None`: the channel's as before).
++    pub(super) fn ask_channel(&self) -> Option<Arc<dyn Channel>> {
++        self.state
++            .web
++            .then(|| self.state.sink.ask_channel())
++            .flatten()
++    }
++}
++
++impl Drop for TurnView {
++    fn drop(&mut self) {
++        // Ended without reaching `end_turn`: the precheck chose not to reply.
++        end_view(&self.state, "no_reply", None);
++        let mut views = lock(&VIEWS);
++        if views
++            .get(&self.session_key)
++            .is_some_and(|view| view.token == self.state.token)
++        {
++            views.remove(&self.session_key);
++        }
++    }
++}
++
++fn end_view(state: &ViewState, outcome: &str, marker: Option<&str>) {
++    if state.ended.swap(true, Ordering::SeqCst) {
++        return;
++    }
++    let reply = lock(&state.reply).take();
++    if outcome == "done" && state.web {
++        // The web got the answer in `done`; the reply send that follows is
++        // not repeated as a notice.
++        lock(&DELIVERED).insert(state.message_id.clone());
++    }
++    if let Some(end_tx) = lock(&state.end_tx).take() {
++        let _ = end_tx.send((outcome.to_string(), reply, marker.map(str::to_string)));
++    }
++}
++
++fn view(session_key: &str) -> Option<Arc<ViewState>> {
++    lock(&VIEWS).get(session_key).cloned()
++}
++
++/// The answer a turn on `session_key` is about to deliver.
++pub(super) fn turn_reply(session_key: &str, reply: &str) {
++    if let Some(view) = view(session_key) {
++        *lock(&view.reply) = Some(reply.to_string());
++    }
++}
++
++/// The turn on `session_key` ended (called from `turn_resume::end_turn`).
++pub(super) fn turn_ended(session_key: &str, outcome: &str, marker: Option<&str>) {
++    if let Some(view) = view(session_key) {
++        ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Complete)
++                .with_attrs(::serde_json::json!({
++                    "session_key": session_key,
++                    "outcome": outcome,
++                    "origin": if view.web { "web" } else { "channel" },
++                })),
++            "channel turn ended; gateway sockets notified"
++        );
++        end_view(&view, outcome, marker);
++    }
++}
++
++/// Run a turn's tool loop with `ask_user` asking `ask` (a web turn's
++/// client) when set. Boxed: one more scope layer on the inline turn future
++/// trips rustc's `Send` inference for the conversation lanes.
++pub(super) fn scope_ask<'a, F>(
++    ask: Option<Arc<dyn Channel>>,
++    tool_loop: F,
++) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send + 'a>>
++where
++    F: std::future::Future + Send + 'a,
++{
++    Box::pin(zeroclaw_api::TOOL_LOOP_ASK_CHANNEL.scope(ask, tool_loop))
++}
++
++// ── web replies ───────────────────────────────────────────────────────
++
++/// The channel a message's turn talks to: unchanged for channel messages; a
++/// [`WebReplyChannel`] for web messages, so nothing reaches the platform.
++pub(super) fn reply_channel(
++    msg: &ChannelMessage,
++    channel: Option<Arc<dyn Channel>>,
++) -> Option<Arc<dyn Channel>> {
++    if !is_web_message(msg) {
++        return channel;
++    }
++    let inner = channel?;
++    ::zeroclaw_log::record!(
++        DEBUG,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++            .with_attrs(::serde_json::json!({"message_id": msg.id})),
++        "web message: channel side effects diverted to the web"
++    );
++    Some(Arc::new(WebReplyChannel {
++        inner,
++        session_key: super::conversation_history_key(msg),
++        message_id: msg.id.clone(),
++    }))
++}
++
++/// A channel for a web-originated message: the conversation's real channel
++/// for what it knows (name, rooms, DMs), the web for anything it would send.
++/// Typing, reactions and drafts are no-ops (trait defaults).
++pub(super) struct WebReplyChannel {
++    inner: Arc<dyn Channel>,
++    session_key: String,
++    message_id: String,
++}
++
++impl WebReplyChannel {
++    fn ask(&self) -> Option<Arc<dyn Channel>> {
++        view(&self.session_key)
++            .filter(|view| view.message_id == self.message_id)
++            .and_then(|view| view.sink.ask_channel())
++    }
++}
++
++impl Drop for WebReplyChannel {
++    fn drop(&mut self) {
++        lock(&DELIVERED).remove(&self.message_id);
++    }
++}
++
++impl zeroclaw_api::attribution::Attributable for WebReplyChannel {
++    fn role(&self) -> zeroclaw_api::attribution::Role {
++        self.inner.role()
++    }
++    fn alias(&self) -> &str {
++        self.inner.alias()
++    }
++}
++
++#[async_trait]
++impl Channel for WebReplyChannel {
++    fn name(&self) -> &str {
++        self.inner.name()
++    }
++
++    async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
++        if lock(&DELIVERED).contains(&self.message_id) {
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
++                    .with_attrs(::serde_json::json!({
++                        "session_key": self.session_key,
++                        "message_id": self.message_id,
++                    })),
++                "web turn reply already delivered in its done frame; channel send dropped"
++            );
++            return Ok(());
++        }
++        match view(&self.session_key).filter(|view| !view.ended.load(Ordering::SeqCst)) {
++            Some(view) => view.sink.notice(&message.content),
++            None => {
++                if let Some(hooks) = hooks() {
++                    hooks.web_notice(&self.session_key, &message.content);
++                }
++            }
++        }
++        Ok(())
++    }
++
++    async fn listen(&self, _tx: mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
++        Ok(())
++    }
++
++    fn self_handle(&self) -> Option<String> {
++        self.inner.self_handle()
++    }
++
++    fn is_direct_message(&self, msg: &ChannelMessage) -> bool {
++        self.inner.is_direct_message(msg)
++    }
++
++    fn room_context(&self, room_id: &str) -> Option<zeroclaw_api::channel::ChannelRoomContext> {
++        self.inner.room_context(room_id)
++    }
++
++    async fn request_approval(
++        &self,
++        recipient: &str,
++        request: &ChannelApprovalRequest,
++    ) -> anyhow::Result<Option<ChannelApprovalResponse>> {
++        match self.ask() {
++            Some(ask) => ask.request_approval(recipient, request).await,
++            None => Ok(None),
++        }
++    }
++
++    async fn request_approval_attributed(
++        &self,
++        recipient: &str,
++        request: &ChannelApprovalRequest,
++    ) -> anyhow::Result<Option<AttributedApprovalResponse>> {
++        match self.ask() {
++            Some(ask) => ask.request_approval_attributed(recipient, request).await,
++            None => Ok(None),
++        }
++    }
++
++    async fn request_choice(
++        &self,
++        question: &str,
++        choices: &[String],
++        timeout: std::time::Duration,
++    ) -> anyhow::Result<Option<String>> {
++        match self.ask() {
++            Some(ask) => ask.request_choice(question, choices, timeout).await,
++            None => Ok(None),
++        }
++    }
++
++    async fn request_text(
++        &self,
++        question: &str,
++        timeout: std::time::Duration,
++    ) -> anyhow::Result<Option<String>> {
++        match self.ask() {
++            Some(ask) => ask.request_text(question, timeout).await,
++            None => Ok(None),
++        }
++    }
++
++    fn supports_free_form_ask(&self) -> bool {
++        false
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const KEY: &str = "whatsapp_default_153532212707558_lid__31646548485";
++
++    fn route() -> SessionRoute<'static> {
++        SessionRoute {
++            session_key: KEY,
++            channel_id: "whatsapp.default",
++            room_id: "153532212707558@lid",
++            sender_id: "+31646548485",
++        }
++    }
++
++    #[test]
++    fn cross_channel_web_message_rebuilds_the_session_key() {
++        let msg = web_message(&route(), "hi").unwrap();
++        assert!(is_web_message(&msg));
++        assert_eq!(msg.channel, "whatsapp");
++        assert_eq!(msg.channel_alias.as_deref(), Some("default"));
++        assert_eq!(super::super::conversation_history_key(&msg), KEY);
++    }
++
++    #[test]
++    fn cross_channel_web_message_rejects_routing_that_misses_the_key() {
++        let mut wrong = route();
++        wrong.sender_id = "+31600000000";
++        assert_eq!(
++            web_message(&wrong, "hi").unwrap_err(),
++            InjectError::Unroutable
++        );
++        let mut no_alias = route();
++        no_alias.channel_id = "whatsapp";
++        assert!(web_message(&no_alias, "hi").is_err());
++    }
++
++    #[tokio::test]
++    async fn cross_channel_injection_reaches_the_inbound_queue_flagged_web() {
++        let (tx, mut rx) = mpsc::channel(4);
++        let msg = web_message(&route(), "from the web").unwrap();
++        let id = inject_into(&tx, msg, KEY).unwrap();
++        let got = rx.recv().await.unwrap();
++        assert_eq!(got.id, id);
++        assert!(is_web_message(&got));
++        assert_eq!(got.content, "from the web");
++        drop(rx);
++        let again = web_message(&route(), "x").unwrap();
++        assert_eq!(
++            inject_into(&tx, again, KEY).unwrap_err(),
++            InjectError::ChannelsNotRunning
++        );
++    }
++
++    #[derive(Default)]
++    struct Recording {
++        sent: Mutex<Vec<String>>,
++    }
++
++    impl zeroclaw_api::attribution::Attributable for Recording {
++        fn role(&self) -> zeroclaw_api::attribution::Role {
++            zeroclaw_api::attribution::Role::Channel(
++                zeroclaw_api::attribution::ChannelKind::Webhook,
++            )
++        }
++        fn alias(&self) -> &str {
++            "rec"
++        }
++    }
++
++    #[async_trait]
++    impl Channel for Recording {
++        fn name(&self) -> &str {
++            "whatsapp"
++        }
++        async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
++            lock(&self.sent).push(message.content.clone());
++            Ok(())
++        }
++        async fn listen(&self, _tx: mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
++            Ok(())
++        }
++    }
++
++    #[derive(Default)]
++    struct SinkLog(Mutex<Vec<String>>);
++
++    impl ChannelTurnSink for SinkLog {
++        fn event(&self, event: TurnEvent) {
++            if let TurnEvent::Chunk { delta } = event {
++                lock(&self.0).push(format!("chunk:{delta}"));
++            }
++        }
++        fn notice(&self, text: &str) {
++            lock(&self.0).push(format!("notice:{text}"));
++        }
++        fn ended(&self, outcome: &str, reply: Option<&str>, _marker: Option<&str>) {
++            lock(&self.0).push(format!("ended:{outcome}:{}", reply.unwrap_or("")));
++        }
++        fn ask_channel(&self) -> Option<Arc<dyn Channel>> {
++            None
++        }
++    }
++
++    struct TestHooks(Arc<SinkLog>, Mutex<Vec<(String, bool)>>);
++
++    impl ChannelTurnHooks for TestHooks {
++        fn turn_started(&self, start: ChannelTurnStart) -> Arc<dyn ChannelTurnSink> {
++            lock(&self.1).push((start.session_key, start.web));
++            self.0.clone()
++        }
++        fn web_notice(&self, _session_key: &str, _text: &str) {}
++    }
++
++    #[tokio::test]
++    async fn cross_channel_turn_view_streams_events_then_the_outcome() {
++        let log = Arc::new(SinkLog::default());
++        let hooks = TestHooks(log.clone(), Mutex::default());
++        let key = "cross_channel_view_key";
++        let mut msg = web_message(&route(), "hi").unwrap();
++        msg.id = format!("{WEB_MESSAGE_ID_PREFIX}view-test");
++        let view = open_view(&hooks, key, &msg, None, &CancellationToken::new());
++        assert_eq!(lock(&hooks.1).as_slice(), [(key.to_string(), true)]);
++        let events = view.events();
++        events
++            .send(TurnEvent::Chunk { delta: "a".into() })
++            .await
++            .unwrap();
++        events
++            .send(TurnEvent::Chunk { delta: "b".into() })
++            .await
++            .unwrap();
++        turn_reply(key, "ab!");
++        turn_ended(key, "done", None);
++        // The web got its answer in `done`: the reply send is not repeated.
++        assert!(lock(&DELIVERED).contains(&msg.id));
++        drop(events);
++        drop(view);
++        for _ in 0..100 {
++            if lock(&log.0).len() == 3 {
++                break;
++            }
++            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
++        }
++        assert_eq!(
++            lock(&log.0).as_slice(),
++            ["chunk:a", "chunk:b", "ended:done:ab!"]
++        );
++        lock(&DELIVERED).remove(&msg.id);
++    }
++
++    #[tokio::test]
++    async fn cross_channel_web_turn_reply_is_not_sent_to_the_channel() {
++        let inner = Arc::new(Recording::default());
++        let as_channel: Arc<dyn Channel> = inner.clone();
++        let mut msg = web_message(&route(), "hi").unwrap();
++        let wrapped = reply_channel(&msg, Some(Arc::clone(&as_channel))).unwrap();
++        assert!(!Arc::ptr_eq(&wrapped, &as_channel));
++        assert_eq!(wrapped.name(), "whatsapp");
++        // Typing and reactions are no-ops; the reply after `done` is dropped.
++        wrapped.start_typing("x").await.unwrap();
++        lock(&DELIVERED).insert(msg.id.clone());
++        wrapped
++            .send(&SendMessage::new("the answer", &msg.reply_target))
++            .await
++            .unwrap();
++        assert!(lock(&inner.sent).is_empty());
++        drop(wrapped);
++        assert!(!lock(&DELIVERED).contains(&msg.id));
++
++        // A WhatsApp message keeps its channel untouched.
++        msg.id = "wamid-1".into();
++        let same = reply_channel(&msg, Some(Arc::clone(&as_channel))).unwrap();
++        assert!(Arc::ptr_eq(&same, &as_channel));
++    }
++}
+diff --git a/crates/zeroclaw-channels/src/orchestrator/mod.rs b/crates/zeroclaw-channels/src/orchestrator/mod.rs
+index d88e145..a2a5346 100644
+--- a/crates/zeroclaw-channels/src/orchestrator/mod.rs
++++ b/crates/zeroclaw-channels/src/orchestrator/mod.rs
+@@ -4,6 +4,7 @@
+ pub mod acp_embedded;
+ #[cfg(feature = "channel-acp-server")]
+ pub mod acp_server;
++pub mod cross_channel;
+ pub mod media_pipeline;
+ #[cfg(feature = "channel-mqtt")]
+ pub mod mqtt;
+@@ -1480,7 +1481,10 @@ fn send_conversation_busy(
+     let Ok(notice_permit) = Arc::clone(busy_notice_budget).try_acquire_owned() else {
+         return;
+     };
+-    if let Some(channel) = find_channel_for_message(&ctx.channels_by_name, msg).cloned() {
++    if let Some(channel) = cross_channel::reply_channel(
++        msg,
++        find_channel_for_message(&ctx.channels_by_name, msg).cloned(),
++    ) {
+         let reply =
+             zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-conversation-busy");
+         let reply_target = msg.reply_target.clone();
+@@ -9329,6 +9333,8 @@ async fn process_channel_message_body(
+     let mut msg = msg;
+ 
+     let target_channel = find_channel_for_message(&ctx.channels_by_name, &msg).cloned();
++    // A web-originated message answers the web, never the platform.
++    let target_channel = cross_channel::reply_channel(&msg, target_channel);
+ 
+     if let Some(channel) = target_channel.as_ref() {
+         if channel.drop_self_messages(&msg) {
+@@ -9761,6 +9767,15 @@ async fn process_channel_message_body(
+     // Messages for this conversation that arrive while it runs steer it.
+     let (_steering_registration, mut channel_steering_rx) =
+         turn_resume::register_steering(ctx.as_ref(), &msg, &conversation_history_key(&msg));
++    // Gateway sockets on this session watch the turn live (and get a web
++    // turn's reply); `None` without a gateway.
++    let channel_view = cross_channel::turn_view(
++        &history_key,
++        &msg,
++        channel_turn_journal.as_ref(),
++        &cancellation_token,
++    );
++    let channel_view_ask = channel_view.as_ref().and_then(|view| view.ask_channel());
+ 
+     // Build history from per-sender conversation cache.
+     let mut prior_turns = provider_ready_cached_turns(known_prefix.clone());
+@@ -10546,7 +10561,7 @@ async fn process_channel_message_body(
+                     .receipt_generator
+                     .as_ref()
+                     .map(|_| tool_receipts_collector.as_ref()),
+-                event_tx: None,
++                event_tx: channel_view.as_ref().map(|view| view.events()),
+                 steering: Some(&mut channel_steering_rx),
+                 new_messages_out: None,
+                 image_cache: None,
+@@ -10614,6 +10629,7 @@ async fn process_channel_message_body(
+                 tool_loop,
+             );
+             let tool_loop = scope_thread_id(thread_scope_id, tool_loop);
++            let tool_loop = cross_channel::scope_ask(channel_view_ask.clone(), tool_loop);
+             let tool_loop = zeroclaw_providers::reliable::scope_provider_attempt_allowlist(
+                 attempt_allowlist.clone(),
+                 tool_loop,
+@@ -10982,6 +10998,7 @@ async fn process_channel_message_body(
+             // The turn is done: its journal goes before the final history
+             // writes, so a death in between never runs it twice. Steering it
+             // took joins the transcript as user turns.
++            cross_channel::turn_reply(&history_key, &delivered_response);
+             let steer_rows =
+                 turn_resume::end_turn(channel_turn_journal.as_ref(), &history_key, "done", None);
+             if !history_resync_failed {
+@@ -12657,7 +12674,7 @@ async fn run_message_dispatch_loop_until_cancelled(
+                 zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-stop-no-task")
+             };
+             let channel = find_channel_for_message(&ctx.channels_by_name, &msg).cloned();
+-            if let Some(channel) = channel {
++            if let Some(channel) = cross_channel::reply_channel(&msg, channel) {
+                 // `/stop` bypasses every admission budget so cancellation
+                 // stays reachable, but its acknowledgement must not: a
+                 // sender flooding `/stop` against a slow channel would
+@@ -17991,6 +18008,8 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
+             )
+         })
+         .collect();
++    // The gateway injects web messages for channel conversations here.
++    cross_channel::publish_inbound(&tx);
+     // Turns a killed daemon left behind re-enter the inbound path first.
+     for message in turn_resume::killed_turn_messages() {
+         if let Err(error) = tx.try_send(message) {
+@@ -58671,6 +58690,30 @@ Done."#;
+             );
+         }
+     }
++
++    #[tokio::test]
++    async fn cross_channel_web_message_during_a_running_channel_turn_steers_it() {
++        let ctx = router_test_ctx();
++        let route = cross_channel::SessionRoute {
++            session_key: "whatsapp_default_1_lid__31600000000",
++            channel_id: "whatsapp.default",
++            room_id: "1@lid",
++            sender_id: "+31600000000",
++        };
++        let first = cross_channel::web_message(&route, "start").unwrap();
++        let lane = conversation_history_key(&first);
++        assert_eq!(lane, route.session_key);
++        // A channel turn of the conversation runs and takes steering.
++        let (_registration, mut steering) =
++            turn_resume::register_steering(ctx.as_ref(), &first, &lane);
++        let web = cross_channel::web_message(&route, "also this").unwrap();
++        turn_resume::offer_steer(ctx.as_ref(), &web, &lane, &web.id);
++        let input = steering.try_recv().expect("offered to the running turn");
++        assert!(input.text().contains("also this"));
++        let _ = input.admit();
++        // Taken: its queued copy does not run as a turn of its own.
++        assert!(turn_resume::take_steered(&lane, &web.id));
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs b/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
+index 1be04fa..39814ee 100644
+--- a/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
++++ b/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
+@@ -217,6 +217,11 @@ pub(super) fn end_turn(
+         );
+         steers
+     });
++    super::cross_channel::turn_ended(
++        history_key,
++        outcome,
++        closing.as_ref().map(|row| row.content.as_str()),
++    );
+     closing_rows(steers, closing)
+ }
+ 
+diff --git a/crates/zeroclaw-gateway/src/api.rs b/crates/zeroclaw-gateway/src/api.rs
+index b7e6828..601c77e 100644
+--- a/crates/zeroclaw-gateway/src/api.rs
++++ b/crates/zeroclaw-gateway/src/api.rs
+@@ -2150,6 +2150,12 @@ pub async fn handle_api_session_steer(
+         Some(backend) => resolve_gateway_session_key(&id, |key| backend.session_exists(key)),
+         None => gateway_session_key(&id),
+     };
++    // A channel conversation: the channel orchestrator takes it.
++    if !session_key.starts_with(GW_SESSION_PREFIX)
++        && let Some(response) = crate::ws_channel::api_steer(&state, &session_key, &body.content)
++    {
++        return response;
++    }
+     let Some(session_id) = session_key.strip_prefix(GW_SESSION_PREFIX).map(str::to_string) else {
+         return (
+             StatusCode::NOT_FOUND,
+@@ -2419,10 +2425,38 @@ pub async fn handle_api_sessions_running(
+             }))
+         })
+         .collect();
++    let sessions = with_running_channel_turns(sessions, backend.as_ref());
+ 
+     Json(serde_json::json!({ "sessions": sessions })).into_response()
+ }
+ 
++/// Channel conversations with a running turn join the list, keyed by their
++/// full session key (also their `session_id` in `GET /api/sessions`).
++fn with_running_channel_turns(
++    mut sessions: Vec<serde_json::Value>,
++    backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
++) -> Vec<serde_json::Value> {
++    for (key, turn) in crate::ws_channel::running() {
++        if sessions.iter().any(|s| s["session_id"] == key.as_str()) {
++            continue;
++        }
++        let mut entry = serde_json::json!({
++            "session_id": key,
++            "session_key": key,
++            "channel_id": turn.channel_id,
++            "turn_id": turn.turn_id,
++            "origin": turn.origin,
++        });
++        if let Some(meta) = backend.get_session_metadata(&key) {
++            entry["created_at"] = meta.created_at.to_rfc3339().into();
++            entry["last_activity"] = meta.last_activity.to_rfc3339().into();
++            entry["message_count"] = meta.message_count.into();
++        }
++        sessions.push(entry);
++    }
++    sessions
++}
++
+ /// GET /api/sessions/{id}/state — get session state
+ pub async fn handle_api_session_state(
+     State(state): State<AppState>,
+@@ -2494,6 +2528,9 @@ pub async fn handle_api_session_abort(
+         (cancel_key, token)
+     };
+ 
++    if cancel_key.is_none() && crate::ws_channel::abort(&id) {
++        return Json(serde_json::json!({ "status": "aborted" })).into_response();
++    }
+     if let (Some(cancel_key), Some(token)) = (cancel_key, token) {
+         token.cancel();
+         ::zeroclaw_log::record!(
+diff --git a/crates/zeroclaw-gateway/src/lib.rs b/crates/zeroclaw-gateway/src/lib.rs
+index 046ef62..2425f57 100644
+--- a/crates/zeroclaw-gateway/src/lib.rs
++++ b/crates/zeroclaw-gateway/src/lib.rs
+@@ -62,6 +62,7 @@ pub mod voice_duplex;
+ mod webhook_ingress;
+ pub mod ws;
+ pub mod ws_approval;
++mod ws_channel;
+ pub mod ws_sop_runs;
+ pub mod ws_turn_watch;
+ 
+@@ -2971,6 +2972,9 @@ pub async fn run_gateway_with_plugin_webhooks(
+     );
+     ws::resume_killed_ws_turns(&resume_state);
+     drop(resume_state);
++    // Channel turns stream to /ws/chat sockets on their session while this
++    // gateway serves (see `ws_channel`).
++    let _cross_channel_hooks = ws_channel::install();
+ 
+     // One accept loop for plain and TLS connections. Every connection
+     // watches this gateway's stop and serves through `admission`, so after
+diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
+index 20f434d..a703d19 100644
+--- a/crates/zeroclaw-gateway/src/ws.rs
++++ b/crates/zeroclaw-gateway/src/ws.rs
+@@ -35,7 +35,7 @@ use zeroclaw_runtime::sop::approval::{
+ /// Default wall-clock budget for the operator to answer an
+ /// `approval_request` frame before the channel auto-denies. Mirrors the
+ /// channel-side default on `TelegramConfig::approval_timeout_secs`.
+-const WS_APPROVAL_TIMEOUT_SECS: u64 = 120;
++pub(crate) const WS_APPROVAL_TIMEOUT_SECS: u64 = 120;
+ 
+ /// Single ingress identity for gateway WebSocket turns.
+ ///
+@@ -622,6 +622,26 @@ async fn handle_socket(
+ 
+     // Resolve session ID: use provided or generate a new UUID
+     let session_id = session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
++    // A channel conversation's key opens that conversation (the channel
++    // orchestrator stays its only writer); anything else is a gateway session.
++    match crate::ws_channel::resolve(&state, &agent_alias, &session_id) {
++        crate::ws_channel::Target::Gateway => {}
++        crate::ws_channel::Target::Refused(err) => {
++            let _ = sender.send(Message::Text(err.to_string().into())).await;
++            close_with(&mut sender, &mut receiver, 1008, "channel session refused").await;
++            return;
++        }
++        crate::ws_channel::Target::Channel(target) => {
++            let socket = crate::ws_channel::ChannelSocket {
++                state: &state,
++                target,
++                model_provider_ignored: session_model_provider.is_some(),
++                session_watch,
++                gateway_stopping,
++            };
++            return socket.serve(&mut sender, &mut receiver).await;
++        }
++    }
+     // Transcript identity keeps the raw display id (`gw_{session_id}`) so
+     // existing persisted histories and metadata rows stay resumable across
+     // reconnects.
+@@ -1687,7 +1707,7 @@ fn refresh_history_if_advanced(
+ 
+ /// The `history_trimmed` frame for a trim notice, or `None` for any other event.
+ /// `tool_call` / `tool_result` frame for a tool event, `None` otherwise.
+-fn tool_ws_frame(event: zeroclaw_api::agent::TurnEvent) -> Option<serde_json::Value> {
++pub(crate) fn tool_ws_frame(event: zeroclaw_api::agent::TurnEvent) -> Option<serde_json::Value> {
+     match event {
+         zeroclaw_api::agent::TurnEvent::ToolCall { id, name, args } => {
+             Some(serde_json::json!({ "type": "tool_call", "id": id, "name": name, "args": args }))
+@@ -1704,7 +1724,7 @@ fn tool_ws_frame(event: zeroclaw_api::agent::TurnEvent) -> Option<serde_json::Va
+ /// `subagent_event` frame: one step of a `spawn_subagent` run, tied to the
+ /// parent's `tool_call` `id`. `event` is a `subagent_start`, a
+ /// `tool_call`/`tool_result` shaped like the parent's, or a `subagent_end`.
+-fn subagent_ws_frame(
++pub(crate) fn subagent_ws_frame(
+     parent_call_id: String,
+     step: zeroclaw_api::agent::SubagentStep,
+ ) -> Option<serde_json::Value> {
+diff --git a/crates/zeroclaw-gateway/src/ws_channel.rs b/crates/zeroclaw-gateway/src/ws_channel.rs
+new file mode 100644
+index 0000000..fffbb2e
+--- /dev/null
++++ b/crates/zeroclaw-gateway/src/ws_channel.rs
+@@ -0,0 +1,1027 @@
++//! `/ws/chat` on a channel conversation (e.g. the WhatsApp chat).
++//!
++//! The channel orchestrator stays the conversation's only writer: a socket
++//! opened with `session_id=<channel session key>` never runs an agent. Its
++//! messages are injected into the orchestrator as web-originated messages of
++//! that conversation (`zeroclaw_channels::orchestrator::cross_channel`), and
++//! every channel turn of the session (any origin) is streamed to it like an
++//! attached `/ws/chat` turn. See `resolve` for which keys open this way.
++
++use crate::ws::{close_for_reconnect, close_with, gateway_stop_signal, tick_websocket_ping};
++use crate::ws_approval::{
++    PendingApprovals, WsApprovalChannel, new_pending_approvals, resolve_answer, resolve_approval,
++};
++use crate::ws_turn_watch::{Attached, TurnInbox, TurnRecorder};
++use crate::{AppState, GW_SESSION_PREFIX};
++use axum::extract::ws::Message;
++use futures_util::{SinkExt, StreamExt};
++use parking_lot::Mutex;
++use serde_json::{Value, json};
++use std::collections::HashMap;
++use std::sync::atomic::AtomicBool;
++use std::sync::{Arc, LazyLock, Weak};
++use std::time::Duration;
++use tokio::sync::{broadcast, mpsc};
++use tokio_util::sync::CancellationToken;
++use zeroclaw_api::agent::TurnEvent;
++use zeroclaw_api::channel::{Channel, ChannelApprovalResponse};
++use zeroclaw_channels::orchestrator::cross_channel::{
++    self, ChannelTurnHooks, ChannelTurnSink, ChannelTurnStart, InjectError, SessionRoute,
++};
++use zeroclaw_config::schema::Config;
++use zeroclaw_infra::session_backend::SessionBackend;
++
++/// A channel session a socket may open.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) struct ChannelTarget {
++    pub key: String,
++    pub channel_id: String,
++    pub room_id: String,
++    pub sender_id: String,
++}
++
++impl ChannelTarget {
++    fn route(&self) -> SessionRoute<'_> {
++        SessionRoute {
++            session_key: &self.key,
++            channel_id: &self.channel_id,
++            room_id: &self.room_id,
++            sender_id: &self.sender_id,
++        }
++    }
++}
++
++#[derive(Debug)]
++pub(crate) enum Target {
++    /// A gateway session (`gw_` key), as before.
++    Gateway,
++    Channel(ChannelTarget),
++    /// An error frame; the socket closes.
++    Refused(Value),
++}
++
++/// What `session_id` on `/ws/chat` for `agent` opens.
++pub(crate) fn resolve(state: &AppState, agent: &str, session_id: &str) -> Target {
++    let Some(backend) = state.session_backend.as_deref() else {
++        return Target::Gateway;
++    };
++    let config = state.config.read();
++    let target = resolve_with(&config, backend, agent, session_id);
++    match &target {
++        Target::Gateway => {}
++        Target::Channel(target) => ::zeroclaw_log::record!(
++            DEBUG,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                .with_attrs(json!({"session_key": target.key, "channel": target.channel_id})),
++            "ws session id names a channel conversation"
++        ),
++        Target::Refused(frame) => ::zeroclaw_log::record!(
++            WARN,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
++                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                .with_attrs(json!({
++                    "session_key": session_id,
++                    "agent": agent,
++                    "code": frame["code"],
++                })),
++            "ws channel session refused"
++        ),
++    }
++    target
++}
++
++/// - an id with the `gw_` prefix, or whose `gw_<id>` session exists: gateway
++/// - a session whose metadata names a channel: that conversation when the
++///   channel belongs to `agent` and its routing is complete, else refused
++/// - an unknown id shaped like a configured channel's key: refused
++/// - anything else: a (new) gateway session
++fn resolve_with(
++    config: &Config,
++    backend: &dyn SessionBackend,
++    agent: &str,
++    session_id: &str,
++) -> Target {
++    if session_id.starts_with(GW_SESSION_PREFIX)
++        || backend.session_exists(&format!("{GW_SESSION_PREFIX}{session_id}"))
++    {
++        return Target::Gateway;
++    }
++    let meta = backend
++        .get_session_metadata(session_id)
++        .filter(|meta| meta.channel_id.is_some());
++    let Some(meta) = meta else {
++        let channel_shaped = config.agents.values().any(|agent_cfg| {
++            agent_cfg.channels.iter().any(|channel| {
++                let prefix =
++                    zeroclaw_api::session_keys::sanitize_session_key(&format!("{channel}_"));
++                session_id.starts_with(&prefix)
++            })
++        });
++        if channel_shaped {
++            return Target::Refused(refusal(
++                "CHANNEL_SESSION_UNKNOWN",
++                "no channel conversation with this key",
++            ));
++        }
++        return Target::Gateway;
++    };
++    let channel_id = meta.channel_id.unwrap_or_default();
++    if config.agent_for_channel(&channel_id) != Some(agent) {
++        return Target::Refused(refusal(
++            "CHANNEL_SESSION_FORBIDDEN",
++            "this channel conversation belongs to another agent (or to no enabled agent)",
++        ));
++    }
++    match (meta.room_id, meta.sender_id) {
++        (Some(room_id), Some(sender_id)) => Target::Channel(ChannelTarget {
++            key: meta.key,
++            channel_id,
++            room_id,
++            sender_id,
++        }),
++        _ => Target::Refused(refusal(
++            "CHANNEL_SESSION_UNROUTABLE",
++            "the channel conversation has no recorded room/sender to write to",
++        )),
++    }
++}
++
++fn refusal(code: &str, message: &str) -> Value {
++    json!({ "type": "error", "code": code, "message": message })
++}
++
++/// A channel session's route from its metadata, for the REST API (any
++/// agent that owns the channel).
++fn api_target(state: &AppState, session_key: &str) -> Option<ChannelTarget> {
++    let backend = state.session_backend.as_deref()?;
++    let meta = backend.get_session_metadata(session_key)?;
++    let channel_id = meta.channel_id?;
++    state.config.read().agent_for_channel(&channel_id)?;
++    Some(ChannelTarget {
++        key: meta.key,
++        channel_id,
++        room_id: meta.room_id?,
++        sender_id: meta.sender_id?,
++    })
++}
++
++fn inject_error_code(error: &InjectError) -> &'static str {
++    match error {
++        InjectError::Unroutable => "CHANNEL_SESSION_UNROUTABLE",
++        InjectError::ChannelsNotRunning => "CHANNELS_NOT_RUNNING",
++        InjectError::Busy => "CHANNEL_BUSY",
++    }
++}
++
++// ── running channel turns ─────────────────────────────────────────────
++
++#[derive(Clone)]
++pub(crate) struct RunningTurn {
++    pub turn_id: String,
++    pub origin: &'static str,
++    pub channel_id: String,
++    cancel: CancellationToken,
++}
++
++static RUNNING: LazyLock<Mutex<HashMap<String, RunningTurn>>> = LazyLock::new(Default::default);
++/// Session keys whose channel turn just started.
++static STARTS: LazyLock<broadcast::Sender<String>> = LazyLock::new(|| broadcast::channel(64).0);
++/// Session-scoped frames outside a turn (`channel_notice`).
++static NOTICES: LazyLock<Mutex<HashMap<String, broadcast::Sender<Value>>>> =
++    LazyLock::new(Default::default);
++
++/// Channel sessions with a running turn (for `GET /api/sessions/running`).
++pub(crate) fn running() -> Vec<(String, RunningTurn)> {
++    let mut running: Vec<_> = RUNNING
++        .lock()
++        .iter()
++        .map(|(key, turn)| (key.clone(), turn.clone()))
++        .collect();
++    running.sort_by(|a, b| a.0.cmp(&b.0));
++    running
++}
++
++/// Cancel the channel turn running on `session_key` through its own
++/// cancellation token (the one `/stop` cancels). False when none runs.
++pub(crate) fn abort(session_key: &str) -> bool {
++    let Some(turn) = RUNNING.lock().get(session_key).cloned() else {
++        return false;
++    };
++    turn.cancel.cancel();
++    ::zeroclaw_log::record!(
++        INFO,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
++            json!({"session_key": session_key, "turn_id": turn.turn_id, "origin": turn.origin})
++        ),
++        "channel turn abort requested from the gateway"
++    );
++    true
++}
++
++/// `POST /api/sessions/{key}/steer` on a channel session: inject the
++/// message (a running turn takes it as steering). `None`: not a channel
++/// session.
++pub(crate) fn api_steer(
++    state: &AppState,
++    session_key: &str,
++    content: &str,
++) -> Option<axum::response::Response> {
++    use axum::response::IntoResponse;
++    let target = api_target(state, session_key)?;
++    let running = RUNNING.lock().contains_key(session_key);
++    Some(match cross_channel::inject(&target.route(), content) {
++        Ok(_) => axum::Json(json!({"outcome": if running { "steered" } else { "queued" }}))
++            .into_response(),
++        Err(error) => (
++            axum::http::StatusCode::SERVICE_UNAVAILABLE,
++            axum::Json(json!({"error": inject_error_code(&error), "message": error.to_string()})),
++        )
++            .into_response(),
++    })
++}
++
++fn publish_notice(session_key: &str, frame: Value) {
++    let mut notices = NOTICES.lock();
++    if let Some(tx) = notices.get(session_key) {
++        if tx.send(frame).is_err() {
++            notices.remove(session_key);
++        }
++    }
++}
++
++fn subscribe_notices(session_key: &str) -> broadcast::Receiver<Value> {
++    NOTICES
++        .lock()
++        .entry(session_key.to_string())
++        .or_insert_with(|| broadcast::channel(32).0)
++        .subscribe()
++}
++
++/// Install the channel-turn hooks while this gateway serves.
++pub(crate) fn install() -> cross_channel::HooksGuard {
++    cross_channel::install_hooks(Arc::new(GatewayChannelHooks))
++}
++
++struct GatewayChannelHooks;
++
++impl ChannelTurnHooks for GatewayChannelHooks {
++    fn turn_started(&self, start: ChannelTurnStart) -> Arc<dyn ChannelTurnSink> {
++        start_turn(start)
++    }
++
++    fn web_notice(&self, session_key: &str, text: &str) {
++        publish_notice(
++            session_key,
++            json!({"type": "channel_notice", "content": text}),
++        );
++    }
++}
++
++fn start_turn(start: ChannelTurnStart) -> Arc<GatewayTurnSink> {
++    let origin = if start.web { "web" } else { "channel" };
++    let approvals = new_pending_approvals();
++    // Steering reaches channel turns through the orchestrator (injection),
++    // never this inbox: it stays closed and not ready.
++    let (steering, _) = mpsc::channel(1);
++    let recorder = crate::ws_turn_watch::start_with(
++        &start.session_key,
++        &start.turn_id,
++        TurnInbox {
++            steering,
++            approvals: approvals.clone(),
++            attempt: start.attempt,
++            ready: AtomicBool::new(false),
++        },
++    );
++    recorder.record(&json!({
++        "type": "channel_turn",
++        "turn_id": start.turn_id,
++        "origin": origin,
++        "channel": start.channel_id,
++        "attempt": start.attempt,
++    }));
++    RUNNING.lock().insert(
++        start.session_key.clone(),
++        RunningTurn {
++            turn_id: start.turn_id.clone(),
++            origin,
++            channel_id: start.channel_id.clone(),
++            cancel: start.cancel.clone(),
++        },
++    );
++    let sink = Arc::new_cyclic(|weak: &Weak<GatewayTurnSink>| GatewayTurnSink {
++        session_key: start.session_key.clone(),
++        turn_id: start.turn_id.clone(),
++        recorder: Mutex::new(Some(recorder)),
++        text: Mutex::new(String::new()),
++        ask: start.web.then(|| ask_channel(weak.clone(), approvals)),
++    });
++    let _ = STARTS.send(start.session_key.clone());
++    ::zeroclaw_log::record!(
++        INFO,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Start).with_attrs(
++            json!({
++                "session_key": start.session_key,
++                "turn_id": start.turn_id,
++                "origin": origin,
++                "attempt": start.attempt,
++            })
++        ),
++        "channel turn recorded for gateway sockets"
++    );
++    sink
++}
++
++/// `ask_user` / approvals of a web turn: frames on the turn's stream,
++/// answered by any socket on the session.
++fn ask_channel(sink: Weak<GatewayTurnSink>, approvals: PendingApprovals) -> Arc<dyn Channel> {
++    let (tx, mut rx) = mpsc::channel::<TurnEvent>(8);
++    zeroclaw_spawn::spawn!(async move {
++        while let Some(event) = rx.recv().await {
++            let Some(sink) = sink.upgrade() else { return };
++            let frame = match event {
++                TurnEvent::AskUser {
++                    request_id,
++                    question,
++                    choices,
++                    timeout_secs,
++                } => json!({
++                    "type": "ask_user",
++                    "request_id": request_id,
++                    "question": question,
++                    "choices": choices,
++                    "timeout_secs": timeout_secs,
++                }),
++                TurnEvent::ApprovalRequest {
++                    request_id,
++                    tool_name,
++                    arguments_summary,
++                    timeout_secs,
++                } => json!({
++                    "type": "approval_request",
++                    "request_id": request_id,
++                    "tool": tool_name,
++                    "arguments_summary": arguments_summary,
++                    "timeout_secs": timeout_secs,
++                }),
++                _ => continue,
++            };
++            sink.record(&frame);
++        }
++    });
++    Arc::new(WsApprovalChannel::new(
++        tx,
++        approvals,
++        Duration::from_secs(crate::ws::WS_APPROVAL_TIMEOUT_SECS),
++    ))
++}
++
++struct GatewayTurnSink {
++    session_key: String,
++    turn_id: String,
++    recorder: Mutex<Option<TurnRecorder>>,
++    /// Streamed answer so far, for `done` when the turn gave no reply text.
++    text: Mutex<String>,
++    ask: Option<Arc<dyn Channel>>,
++}
++
++impl GatewayTurnSink {
++    fn record(&self, frame: &Value) {
++        if let Some(recorder) = self.recorder.lock().as_ref() {
++            recorder.record(frame);
++        }
++    }
++
++    fn finish(&self) {
++        drop(self.recorder.lock().take());
++        let mut running = RUNNING.lock();
++        if running
++            .get(&self.session_key)
++            .is_some_and(|turn| turn.turn_id == self.turn_id)
++        {
++            running.remove(&self.session_key);
++        }
++    }
++}
++
++impl Drop for GatewayTurnSink {
++    fn drop(&mut self) {
++        self.finish();
++    }
++}
++
++impl ChannelTurnSink for GatewayTurnSink {
++    fn event(&self, event: TurnEvent) {
++        let frame = match event {
++            TurnEvent::Chunk { delta } => {
++                self.text.lock().push_str(&delta);
++                json!({"type": "chunk", "content": delta})
++            }
++            TurnEvent::Thinking { delta } => json!({"type": "thinking", "content": delta}),
++            event @ (TurnEvent::ToolCall { .. } | TurnEvent::ToolResult { .. }) => {
++                let Some(frame) = crate::ws::tool_ws_frame(event) else {
++                    return;
++                };
++                frame
++            }
++            TurnEvent::Subagent {
++                parent_call_id,
++                step,
++            } => {
++                if let zeroclaw_api::agent::SubagentStep::Event(event) = &step
++                    && matches!(**event, TurnEvent::Usage { .. })
++                {
++                    return;
++                }
++                let Some(frame) = crate::ws::subagent_ws_frame(parent_call_id, step) else {
++                    return;
++                };
++                frame
++            }
++            _ => return,
++        };
++        self.record(&frame);
++    }
++
++    fn notice(&self, text: &str) {
++        self.record(&json!({"type": "channel_notice", "content": text}));
++    }
++
++    fn ended(&self, outcome: &str, reply: Option<&str>, marker: Option<&str>) {
++        let streamed = self.text.lock().clone();
++        self.record(&terminal_frame(outcome, reply, marker, &streamed));
++        ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Complete)
++                .with_attrs(json!({
++                    "session_key": self.session_key,
++                    "turn_id": self.turn_id,
++                    "outcome": outcome,
++                })),
++            "channel turn ended for gateway sockets"
++        );
++        self.finish();
++    }
++
++    fn ask_channel(&self) -> Option<Arc<dyn Channel>> {
++        self.ask.clone()
++    }
++}
++
++fn terminal_frame(
++    outcome: &str,
++    reply: Option<&str>,
++    marker: Option<&str>,
++    streamed: &str,
++) -> Value {
++    match outcome {
++        "done" => json!({"type": "done", "full_response": reply.unwrap_or(streamed)}),
++        "cancelled" => json!({"type": "aborted"}),
++        "timeout" => json!({"type": "error", "code": "turn_timeout", "message": marker}),
++        other => json!({"type": "error", "code": other, "message": marker}),
++    }
++}
++
++// ── the socket ────────────────────────────────────────────────────────
++
++pub(crate) struct ChannelSocket<'a> {
++    pub state: &'a AppState,
++    pub target: ChannelTarget,
++    pub model_provider_ignored: bool,
++    pub session_watch: Option<crate::dashboard_session::SessionWatch>,
++    pub gateway_stopping: tokio::sync::watch::Receiver<bool>,
++}
++
++async fn next_live(follow: &mut Option<Attached>) -> Option<Value> {
++    match follow {
++        Some(attached) => attached.live.recv().await,
++        None => std::future::pending().await,
++    }
++}
++
++async fn send_json<S>(sender: &mut S, frame: &Value) -> bool
++where
++    S: futures_util::Sink<Message> + Unpin,
++{
++    sender
++        .send(Message::Text(frame.to_string().into()))
++        .await
++        .is_ok()
++}
++
++impl ChannelSocket<'_> {
++    /// Serve the socket until the client or the gateway goes.
++    pub(crate) async fn serve<S, R>(mut self, sender: &mut S, receiver: &mut R)
++    where
++        S: futures_util::Sink<Message> + Unpin,
++        R: futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
++    {
++        let key = self.target.key.clone();
++        // Subscribed before the first attach: no turn start is missed.
++        let mut starts = STARTS.subscribe();
++        let mut notices = subscribe_notices(&key);
++        let (message_count, name) =
++            self.state
++                .session_backend
++                .as_deref()
++                .map_or((0, None), |backend| {
++                    (
++                        backend.load(&key).len(),
++                        backend.get_session_name(&key).ok().flatten(),
++                    )
++                });
++        let mut start = json!({
++            "type": "session_start",
++            "session_id": key,
++            "resumed": message_count > 0,
++            "message_count": message_count,
++            "channel": self.target.channel_id,
++        });
++        if let Some(name) = name {
++            start["name"] = Value::String(name);
++        }
++        if !send_json(sender, &start).await {
++            return;
++        }
++        if self.model_provider_ignored {
++            let info = json!({
++                "type": "info",
++                "code": "MODEL_PROVIDER_IGNORED",
++                "message": "channel sessions run on the channel's model; model_provider is ignored",
++            });
++            if !send_json(sender, &info).await {
++                return;
++            }
++        }
++        ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Start)
++                .with_attrs(json!({"session_key": key, "channel": self.target.channel_id})),
++            "channel conversation opened over /ws/chat"
++        );
++        let config = self.state.config.read().clone();
++        let mut ping = crate::ws::websocket_ping_interval(&config);
++        drop(config);
++        let mut follow: Option<Attached> = None;
++        if !self.follow(sender, &mut follow, false).await {
++            return;
++        }
++        loop {
++            tokio::select! {
++                biased;
++                _ = gateway_stop_signal(&mut self.gateway_stopping) => {
++                    close_for_reconnect(sender, receiver, "gateway restarting").await;
++                    return;
++                }
++                code = crate::dashboard_session::session_lost(&mut self.session_watch, self.state) => {
++                    close_with(sender, receiver, code, "dashboard session ended").await;
++                    return;
++                }
++                frame = next_live(&mut follow) => match frame {
++                    Some(frame) => {
++                        if !send_json(sender, &frame).await {
++                            return;
++                        }
++                    }
++                    None => {
++                        // Turn over; a successor may already run.
++                        follow = None;
++                        if !self.follow(sender, &mut follow, false).await {
++                            return;
++                        }
++                    }
++                },
++                started = starts.recv() => {
++                    let ours = match started {
++                        Ok(started) => started == key,
++                        Err(broadcast::error::RecvError::Lagged(_)) => true,
++                        Err(broadcast::error::RecvError::Closed) => false,
++                    };
++                    if ours && follow.is_none() && !self.follow(sender, &mut follow, false).await {
++                        return;
++                    }
++                }
++                notice = notices.recv() => {
++                    if let Ok(frame) = notice && !send_json(sender, &frame).await {
++                        return;
++                    }
++                }
++                client = receiver.next() => match client {
++                    Some(Ok(Message::Text(text))) => {
++                        if !self.client_frame(sender, &mut follow, &text).await {
++                            return;
++                        }
++                    }
++                    Some(Ok(Message::Ping(payload))) => {
++                        if sender.send(Message::Pong(payload)).await.is_err() {
++                            return;
++                        }
++                    }
++                    Some(Ok(_)) => {}
++                    Some(Err(_)) | None => {
++                        ::zeroclaw_log::record!(
++                            DEBUG,
++                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                                .with_attrs(json!({"session_key": key})),
++                            "channel conversation socket closed; its turns keep running"
++                        );
++                        return;
++                    }
++                },
++                _ = tick_websocket_ping(&mut ping) => {
++                    if sender.send(Message::Ping(Vec::new().into())).await.is_err() {
++                        return;
++                    }
++                }
++            }
++        }
++    }
++
++    /// Follow the session's running turn: `attached` head, the frames so
++    /// far, then live (via `follow`). With none running, `explicit` answers
++    /// `{"type":"attached","running":false}`. False once the client is gone.
++    async fn follow<S>(&self, sender: &mut S, follow: &mut Option<Attached>, explicit: bool) -> bool
++    where
++        S: futures_util::Sink<Message> + Unpin,
++    {
++        let Some(mut attached) = crate::ws_turn_watch::attach(&self.target.key) else {
++            *follow = None;
++            return !explicit
++                || send_json(sender, &json!({"type": "attached", "running": false})).await;
++        };
++        let mut head = json!({
++            "type": "attached",
++            "running": true,
++            "turn_id": attached.turn_id,
++            "replayed": attached.replay.len(),
++        });
++        if attached.attempt > 0 {
++            head["resumed"] = Value::Bool(true);
++            head["attempt"] = Value::from(attached.attempt);
++        }
++        ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
++                json!({
++                    "session_key": self.target.key,
++                    "turn_id": attached.turn_id,
++                    "replayed": attached.replay.len(),
++                    "explicit": explicit,
++                })
++            ),
++            "channel conversation socket follows the running turn"
++        );
++        for frame in std::iter::once(head).chain(attached.replay.drain(..)) {
++            if !send_json(sender, &frame).await {
++                return false;
++            }
++        }
++        *follow = Some(attached);
++        true
++    }
++
++    async fn client_frame<S>(
++        &self,
++        sender: &mut S,
++        follow: &mut Option<Attached>,
++        text: &str,
++    ) -> bool
++    where
++        S: futures_util::Sink<Message> + Unpin,
++    {
++        let key = &self.target.key;
++        let Ok(parsed) = serde_json::from_str::<Value>(text) else {
++            return send_json(
++                sender,
++                &refusal(
++                    "INVALID_JSON",
++                    "Invalid JSON. Send {\"type\":\"message\",\"content\":\"your text\"}",
++                ),
++            )
++            .await;
++        };
++        match parsed["type"].as_str() {
++            Some("connect") => {
++                send_json(sender, &json!({"type": "connected", "message": "Connection established"})).await
++            }
++            Some("message") => {
++                let content = parsed["content"].as_str().unwrap_or("");
++                if content.trim().is_empty() {
++                    return send_json(sender, &refusal("EMPTY_CONTENT", "Message content cannot be empty")).await;
++                }
++                let turn_running = RUNNING.lock().contains_key(key);
++                let frame = match cross_channel::inject(&self.target.route(), content) {
++                    Ok(message_id) => json!({
++                        "type": "accepted",
++                        "message_id": message_id,
++                        "turn_running": turn_running,
++                    }),
++                    Err(error) => refusal(inject_error_code(&error), &error.to_string()),
++                };
++                send_json(sender, &frame).await
++            }
++            Some("attach") => {
++                *follow = None;
++                self.follow(sender, follow, true).await
++            }
++            Some("abort") => {
++                if abort(key) {
++                    true
++                } else {
++                    send_json(sender, &refusal("NO_RUNNING_TURN", "no channel turn runs on this session")).await
++                }
++            }
++            Some("ask_user_response") => {
++                let request_id = parsed["request_id"].as_str().unwrap_or("");
++                let resolved = match (
++                    crate::ws_turn_watch::approvals(key),
++                    parsed["answer"].as_str(),
++                ) {
++                    (Some(pending), Some(answer)) => {
++                        resolve_answer(&pending, request_id, answer.to_string())
++                    }
++                    _ => false,
++                };
++                resolved
++                    || send_json(
++                        sender,
++                        &refusal(
++                            "ASK_USER_NOT_PENDING",
++                            &format!("no pending ask_user question {request_id} (answered, timed out or unknown)"),
++                        ),
++                    )
++                    .await
++            }
++            Some("approval_response") => {
++                let request_id = parsed["request_id"].as_str().unwrap_or("");
++                let decision = match parsed["decision"].as_str().unwrap_or("") {
++                    "approve" => Some(ChannelApprovalResponse::Approve),
++                    "always" => Some(ChannelApprovalResponse::AlwaysApprove),
++                    "deny" => Some(ChannelApprovalResponse::Deny),
++                    _ => None,
++                };
++                if let (Some(pending), Some(decision)) =
++                    (crate::ws_turn_watch::approvals(key), decision)
++                    && !request_id.is_empty()
++                    && !resolve_approval(&pending, request_id, decision)
++                {
++                    ::zeroclaw_log::record!(
++                        DEBUG,
++                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                            .with_attrs(json!({"session_key": key, "request_id": request_id})),
++                        "channel session approval_response with no matching pending request"
++                    );
++                }
++                true
++            }
++            other => {
++                send_json(
++                    sender,
++                    &refusal(
++                        "UNSUPPORTED_ON_CHANNEL_SESSION",
++                        &format!(
++                            "\"{}\" is not supported on a channel conversation (message, attach, abort, ask_user_response, approval_response)",
++                            other.unwrap_or("unknown")
++                        ),
++                    ),
++                )
++                .await
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use zeroclaw_infra::session_backend::SessionContext;
++    use zeroclaw_providers::ChatMessage;
++
++    const KEY: &str = "whatsapp_default_153532212707558_lid__31646548485";
++
++    fn config() -> Config {
++        let mut config = Config::default();
++        let mut rocky = zeroclaw_config::schema::AliasedAgentConfig::default();
++        rocky.enabled = true;
++        rocky.channels = vec!["whatsapp.default".into()];
++        config.agents.insert("rocky".into(), rocky);
++        let mut other = zeroclaw_config::schema::AliasedAgentConfig::default();
++        other.enabled = true;
++        other.channels = vec!["telegram.main".into()];
++        config.agents.insert("other".into(), other);
++        config
++    }
++
++    fn backend(tmp: &tempfile::TempDir) -> zeroclaw_infra::session_sqlite::SqliteSessionBackend {
++        let backend =
++            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap();
++        backend.append(KEY, &ChatMessage::user("hi")).unwrap();
++        backend
++            .set_session_context(
++                KEY,
++                SessionContext {
++                    channel_id: Some("whatsapp.default"),
++                    room_id: Some("153532212707558@lid"),
++                    sender_id: Some("+31646548485"),
++                },
++            )
++            .unwrap();
++        backend
++            .append("telegram_main_42_bob", &ChatMessage::user("hi"))
++            .unwrap();
++        backend
++            .set_session_context(
++                "telegram_main_42_bob",
++                SessionContext {
++                    channel_id: Some("telegram.main"),
++                    room_id: Some("42"),
++                    sender_id: Some("bob"),
++                },
++            )
++            .unwrap();
++        backend
++    }
++
++    fn code(target: Target) -> String {
++        match target {
++            Target::Refused(frame) => frame["code"].as_str().unwrap().to_string(),
++            other => panic!("expected a refusal, got {other:?}"),
++        }
++    }
++
++    #[test]
++    fn cross_channel_owned_channel_key_opens_the_channel_conversation() {
++        let tmp = tempfile::TempDir::new().unwrap();
++        let backend = backend(&tmp);
++        let Target::Channel(target) = resolve_with(&config(), &backend, "rocky", KEY) else {
++            panic!("expected the channel conversation");
++        };
++        assert_eq!(target.key, KEY);
++        assert_eq!(target.channel_id, "whatsapp.default");
++        assert_eq!(target.room_id, "153532212707558@lid");
++        assert_eq!(target.sender_id, "+31646548485");
++        // The routing rebuilds exactly this key on the channels side.
++        assert!(cross_channel::web_message(&target.route(), "x").is_ok());
++    }
++
++    #[test]
++    fn cross_channel_other_agent_and_unknown_channel_keys_are_refused() {
++        let tmp = tempfile::TempDir::new().unwrap();
++        let backend = backend(&tmp);
++        let config = config();
++        assert_eq!(
++            code(resolve_with(
++                &config,
++                &backend,
++                "rocky",
++                "telegram_main_42_bob"
++            )),
++            "CHANNEL_SESSION_FORBIDDEN"
++        );
++        assert_eq!(
++            code(resolve_with(
++                &config,
++                &backend,
++                "rocky",
++                "whatsapp_default_999_x"
++            )),
++            "CHANNEL_SESSION_UNKNOWN"
++        );
++    }
++
++    #[test]
++    fn cross_channel_other_ids_stay_gateway_sessions() {
++        let tmp = tempfile::TempDir::new().unwrap();
++        let backend = backend(&tmp);
++        let config = config();
++        for id in ["5f0c2d1e-uuid", "gw_whatsapp_default_x", "team_alpha"] {
++            assert!(matches!(
++                resolve_with(&config, &backend, "rocky", id),
++                Target::Gateway
++            ));
++        }
++        // An existing gateway session under the same display id wins.
++        backend
++            .append(&format!("gw_{KEY}"), &ChatMessage::user("x"))
++            .unwrap();
++        assert!(matches!(
++            resolve_with(&config, &backend, "rocky", KEY),
++            Target::Gateway
++        ));
++    }
++
++    fn start(key: &str, web: bool, cancel: &CancellationToken) -> Arc<GatewayTurnSink> {
++        start_turn(ChannelTurnStart {
++            session_key: key.to_string(),
++            turn_id: format!("turn-{key}"),
++            web,
++            attempt: 0,
++            channel_id: "whatsapp.default".into(),
++            cancel: cancel.clone(),
++        })
++    }
++
++    #[tokio::test]
++    async fn cross_channel_channel_turn_frames_are_recorded_for_attach() {
++        let key = "cross_channel_frames_key";
++        let cancel = CancellationToken::new();
++        let sink = start(key, false, &cancel);
++        sink.event(TurnEvent::Chunk {
++            delta: "hel".into(),
++        });
++        sink.event(TurnEvent::Chunk { delta: "lo".into() });
++        sink.event(TurnEvent::ToolCall {
++            id: "c1".into(),
++            name: "shell".into(),
++            args: json!({}),
++        });
++        let mut attached = crate::ws_turn_watch::attach(key).expect("running channel turn");
++        assert_eq!(attached.turn_id, format!("turn-{key}"));
++        let kinds: Vec<_> = attached
++            .replay
++            .iter()
++            .map(|f| f["type"].as_str().unwrap().to_string())
++            .collect();
++        assert_eq!(kinds, ["channel_turn", "chunk", "tool_call"]);
++        assert_eq!(attached.replay[0]["origin"], "channel");
++        assert_eq!(attached.replay[1]["content"], "hello");
++        sink.ended("done", Some("hello there"), None);
++        let done = attached.live.recv().await.unwrap();
++        assert_eq!(done["type"], "done");
++        assert_eq!(done["full_response"], "hello there");
++        assert!(attached.live.recv().await.is_none());
++        assert!(crate::ws_turn_watch::attach(key).is_none());
++    }
++
++    #[tokio::test]
++    async fn cross_channel_running_list_includes_the_channel_key_until_the_turn_ends() {
++        let key = "cross_channel_running_key";
++        let cancel = CancellationToken::new();
++        let sink = start(key, true, &cancel);
++        let listed = running()
++            .into_iter()
++            .find(|(k, _)| k == key)
++            .expect("listed");
++        assert_eq!(listed.1.origin, "web");
++        assert_eq!(listed.1.turn_id, format!("turn-{key}"));
++        assert!(sink.ask_channel().is_some());
++        sink.ended("cancelled", None, None);
++        assert!(!running().iter().any(|(k, _)| k == key));
++    }
++
++    #[tokio::test]
++    async fn cross_channel_abort_cancels_the_channel_turn() {
++        let key = "cross_channel_abort_key";
++        let cancel = CancellationToken::new();
++        let sink = start(key, false, &cancel);
++        assert!(sink.ask_channel().is_none());
++        let mut attached = crate::ws_turn_watch::attach(key).unwrap();
++        assert!(abort(key));
++        assert!(cancel.is_cancelled());
++        // The orchestrator ends the cancelled turn through end_turn.
++        sink.ended("cancelled", None, None);
++        assert_eq!(attached.live.recv().await.unwrap()["type"], "aborted");
++        assert!(!abort(key));
++    }
++
++    #[tokio::test]
++    async fn cross_channel_web_ask_user_reaches_the_session_sockets() {
++        let key = "cross_channel_ask_key";
++        let cancel = CancellationToken::new();
++        let sink = start(key, true, &cancel);
++        let mut attached = crate::ws_turn_watch::attach(key).unwrap();
++        let ask = sink.ask_channel().unwrap();
++        let asking =
++            tokio::spawn(
++                async move { ask.request_text("which one?", Duration::from_secs(5)).await },
++            );
++        let frame = attached.live.recv().await.unwrap();
++        assert_eq!(frame["type"], "ask_user");
++        let pending = crate::ws_turn_watch::approvals(key).unwrap();
++        assert!(resolve_answer(
++            &pending,
++            frame["request_id"].as_str().unwrap(),
++            "the second".into()
++        ));
++        assert_eq!(
++            asking.await.unwrap().unwrap().as_deref(),
++            Some("the second")
++        );
++        sink.ended("done", Some("ok"), None);
++    }
++
++    #[test]
++    fn cross_channel_terminal_frames_match_ws_turns() {
++        assert_eq!(
++            terminal_frame("done", None, None, "streamed")["full_response"],
++            "streamed"
++        );
++        assert_eq!(
++            terminal_frame("cancelled", None, None, "")["type"],
++            "aborted"
++        );
++        let timeout = terminal_frame("timeout", None, Some("[Task timed out]"), "");
++        assert_eq!(timeout["code"], "turn_timeout");
++        assert_eq!(terminal_frame("failed", None, None, "")["code"], "failed");
++    }
++}
+diff --git a/crates/zeroclaw-tools/src/ask_user.rs b/crates/zeroclaw-tools/src/ask_user.rs
+index e742a72..570237a 100644
+--- a/crates/zeroclaw-tools/src/ask_user.rs
++++ b/crates/zeroclaw-tools/src/ask_user.rs
+@@ -136,7 +136,15 @@ impl Tool for AskUserTool {
+ 
+         // Resolve channel from handle — block-scoped to drop the RwLock guard
+         // before any `.await` (parking_lot guards are !Send).
+-        let (channel_name, channel): (String, Arc<dyn Channel>) = {
++        let turn_ask_channel = zeroclaw_api::TOOL_LOOP_ASK_CHANNEL
++            .try_with(Clone::clone)
++            .ok()
++            .flatten()
++            .filter(|_| requested_channel.is_none());
++        let (channel_name, channel): (String, Arc<dyn Channel>) = if let Some(ch) = turn_ask_channel
++        {
++            ("web".to_string(), ch)
++        } else {
+             let channels = self.channels.read();
+             if channels.is_empty() {
+                 return Ok(ToolResult {
+@@ -741,4 +749,60 @@ mod tests {
+             "must not fall through to listen on a structured-only channel"
+         );
+     }
++
++    struct AnsweringChannel;
++
++    impl ::zeroclaw_api::attribution::Attributable for AnsweringChannel {
++        fn role(&self) -> ::zeroclaw_api::attribution::Role {
++            ::zeroclaw_api::attribution::Role::Channel(
++                ::zeroclaw_api::attribution::ChannelKind::Webhook,
++            )
++        }
++        fn alias(&self) -> &str {
++            "web"
++        }
++    }
++
++    #[async_trait]
++    impl Channel for AnsweringChannel {
++        fn name(&self) -> &str {
++            "web"
++        }
++        async fn send(&self, _message: &SendMessage) -> anyhow::Result<()> {
++            Ok(())
++        }
++        async fn listen(
++            &self,
++            _tx: tokio::sync::mpsc::Sender<ChannelMessage>,
++        ) -> anyhow::Result<()> {
++            Ok(())
++        }
++        async fn request_text(
++            &self,
++            _question: &str,
++            _timeout: std::time::Duration,
++        ) -> anyhow::Result<Option<String>> {
++            Ok(Some("from the web".into()))
++        }
++        fn supports_free_form_ask(&self) -> bool {
++            false
++        }
++    }
++
++    #[tokio::test]
++    async fn cross_channel_ask_user_asks_the_turns_web_client() {
++        let silent = Arc::new(SilentChannel::new("whatsapp"));
++        let sent = silent.sent.clone();
++        let tool = make_tool_with_channels(vec![("whatsapp.default", silent as Arc<dyn Channel>)]);
++        let result = zeroclaw_api::TOOL_LOOP_ASK_CHANNEL
++            .scope(
++                Some(Arc::new(AnsweringChannel) as Arc<dyn Channel>),
++                tool.execute(json!({ "question": "which?" })),
++            )
++            .await
++            .unwrap();
++        assert!(result.success);
++        assert_eq!(result.output, "from the web");
++        assert!(sent.read().is_empty(), "nothing reaches the channel");
++    }
+ }
+-- 
+2.56.1
+

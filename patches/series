@@ -12,3 +12,6 @@
 0011-gateway-session-truncate.patch
 0012-providers-rate-limit-reset.patch
 0013-agent-turn-resume.patch
+0014-agent-turn-watchdog.patch
+0015-cron-origin-delivery.patch
+0016-gateway-cross-channel-session.patch

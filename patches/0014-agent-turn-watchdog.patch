@@ -1,0 +1,1128 @@
+From 00b3b28aa74f1b8d7ba58d111685139911febd9c Mon Sep 17 00:00:00 2001
+From: Rocky <rocky@zeroclaw>
+Date: Mon, 30 Nov 2026 07:42:57 +0000
+Subject: [PATCH 14/16] feat(agent): turn watchdog: hard wall clock for ws
+ turns, cancel stuck tools
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A turn can no longer hang forever, and aborting one is prompt even while
+a tool is stuck.
+
+Tools: every call races its turn's cancellation token in the dispatcher
+(tool_execution), not only inside `ToolExecutionContext::run`, so a tool
+or wrapper overriding `execute_with_context` is dropped on cancel too. The
+dropped call takes the existing cancelled path (ToolLoopCancelled, no
+result). Subprocesses spawned by tools (coding CLIs, skill tools, git,
+gws, rg/grep, browser delegate, text browser, screenshot) go through
+`zeroclaw_tools::process_group::output`: own process group +
+kill_on_drop, and a guard SIGKILLs the whole group when the wait is
+dropped before the child exited (cancel or the tool's own timeout), so
+grandchildren die too. The shell tool already did this.
+
+WS turns: /ws/chat turns get the channel turn budget as a hard wall clock
+(`turn_wall_clock_budget_secs`: message_timeout_secs, floored at 30s, ×
+min(max tool iterations, message_timeout_scale_max or 4)). On expiry the
+turn is cancelled through its abort token, exactly like the abort
+endpoint; the terminal frame is `{"type":"error","code":"turn_timeout"}`
+instead of `aborted`, and a transcript without an assistant reply gets
+the channels' timeout marker. No idle timer: builds and CI watches are
+silent for half an hour.
+
+Channel turns: every outcome (done, failed, cancelled, timeout, context
+overflow) now ends through `turn_resume::end_turn`: the journal is
+finished before the cleanup awaits, so a stop during them never resumes
+the turn as a zombie, and steering the turn took joins the transcript as
+user turns ahead of the timeout/failure marker (its queued copies were
+skipped). Steering it did not take still runs as the next turn.
+---
+ .../zeroclaw-channels/src/orchestrator/mod.rs |  91 ++++++--
+ .../src/orchestrator/turn_resume.rs           |  72 ++++++
+ crates/zeroclaw-gateway/src/ws.rs             | 153 ++++++++++++-
+ .../src/agent/tool_execution.rs               | 172 ++++++++++++++-
+ .../src/tools/coding_cli_executor.rs          |  12 +-
+ .../zeroclaw-runtime/src/tools/skill_tool.rs  |   7 +-
+ crates/zeroclaw-tools/src/browser_delegate.rs |   7 +-
+ crates/zeroclaw-tools/src/coding_cli.rs       |  12 +-
+ crates/zeroclaw-tools/src/content_search.rs   |   2 +-
+ crates/zeroclaw-tools/src/git_operations.rs   |   6 +-
+ crates/zeroclaw-tools/src/google_workspace.rs |   7 +-
+ crates/zeroclaw-tools/src/lib.rs              |   1 +
+ crates/zeroclaw-tools/src/process_group.rs    | 206 ++++++++++++++++++
+ crates/zeroclaw-tools/src/screenshot.rs       |   4 +-
+ crates/zeroclaw-tools/src/text_browser.rs     |   4 +-
+ 15 files changed, 699 insertions(+), 57 deletions(-)
+ create mode 100644 crates/zeroclaw-tools/src/process_group.rs
+
+diff --git a/crates/zeroclaw-channels/src/orchestrator/mod.rs b/crates/zeroclaw-channels/src/orchestrator/mod.rs
+index d45a636..d88e145 100644
+--- a/crates/zeroclaw-channels/src/orchestrator/mod.rs
++++ b/crates/zeroclaw-channels/src/orchestrator/mod.rs
+@@ -334,6 +334,22 @@ fn channel_message_timeout_budget_secs_with_cap(
+     message_timeout_secs.saturating_mul(scale)
+ }
+ 
++/// Wall clock of one agent turn, shared by channel and `/ws/chat` turns:
++/// `message_timeout_secs` (floored) × min(max tool iterations, scale cap).
++pub fn turn_wall_clock_budget_secs(
++    config: &zeroclaw_config::schema::Config,
++    agent_alias: &str,
++) -> u64 {
++    channel_message_timeout_budget_secs_with_cap(
++        effective_channel_message_timeout_secs(config.channels.message_timeout_secs),
++        config.effective_max_tool_iterations(agent_alias),
++        config
++            .pacing
++            .message_timeout_scale_max
++            .unwrap_or(CHANNEL_MESSAGE_TIMEOUT_SCALE_CAP),
++    )
++}
++
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ struct ChannelRouteSelection {
+     model_provider: String,
+@@ -10854,6 +10870,17 @@ async fn process_channel_message_body(
+                     })),
+                 "channel_message_cancelled"
+             );
++            let steer_rows = turn_resume::end_turn(
++                channel_turn_journal.as_ref(),
++                &history_key,
++                "cancelled",
++                None,
++            );
++            if !history_resync_failed {
++                for row in steer_rows {
++                    append_sender_turn(ctx.as_ref(), &history_key, row);
++                }
++            }
+             if let (Some(channel), Some(draft_id)) =
+                 (target_channel.as_ref(), draft_message_id.as_deref())
+                 && let Err(err) = channel.cancel_draft(&msg.reply_target, draft_id).await
+@@ -10955,12 +10982,11 @@ async fn process_channel_message_body(
+             // The turn is done: its journal goes before the final history
+             // writes, so a death in between never runs it twice. Steering it
+             // took joins the transcript as user turns.
+-            if let Some(journal) = &channel_turn_journal {
+-                journal.finish();
+-                if !history_resync_failed {
+-                    for steer in journal.steers() {
+-                        append_sender_turn(ctx.as_ref(), &history_key, ChatMessage::user(&steer));
+-                    }
++            let steer_rows =
++                turn_resume::end_turn(channel_turn_journal.as_ref(), &history_key, "done", None);
++            if !history_resync_failed {
++                for row in steer_rows {
++                    append_sender_turn(ctx.as_ref(), &history_key, row);
+                 }
+             }
+             // Persist intermediate tool-call/result messages from this turn
+@@ -11370,6 +11396,17 @@ async fn process_channel_message_body(
+                         })),
+                     "channel_message_cancelled"
+                 );
++                let steer_rows = turn_resume::end_turn(
++                    channel_turn_journal.as_ref(),
++                    &history_key,
++                    "cancelled",
++                    None,
++                );
++                if !history_resync_failed {
++                    for row in steer_rows {
++                        append_sender_turn(ctx.as_ref(), &history_key, row);
++                    }
++                }
+                 if let (Some(channel), Some(draft_id)) =
+                     (target_channel.as_ref(), draft_message_id.as_deref())
+                     && let Err(err) = channel.cancel_draft(&msg.reply_target, draft_id).await
+@@ -11382,6 +11419,14 @@ async fn process_channel_message_body(
+                     );
+                 }
+             } else if is_context_window_overflow_error(&e) {
++                // History is compacted and the user asked to resend: the
++                // turn ends without closing rows.
++                let _ = turn_resume::end_turn(
++                    channel_turn_journal.as_ref(),
++                    &history_key,
++                    "context_overflow",
++                    None,
++                );
+                 let compacted = compact_sender_history(ctx.as_ref(), &history_key);
+                 let error_text = if compacted {
+                     "⚠️ Context window exceeded for this conversation. I compacted recent history and kept the latest context. Please resend your last message."
+@@ -11499,14 +11544,20 @@ async fn process_channel_message_body(
+                 // Appending here regardless would recreate exactly the cache
+                 // entry the resync failure was trying to avoid, from this
+                 // turn's own unverified working buffer.
++                let closing_rows = turn_resume::end_turn(
++                    channel_turn_journal.as_ref(),
++                    &history_key,
++                    "failed",
++                    Some(ChatMessage::assistant(
++                        "[Task failed — not continuing this request]",
++                    )),
++                );
+                 if !rolled_back && !history_resync_failed {
+                     // Close the orphan user turn so subsequent messages don't
+                     // inherit this failed request as unfinished context.
+-                    append_sender_turn(
+-                        ctx.as_ref(),
+-                        &history_key,
+-                        ChatMessage::assistant("[Task failed — not continuing this request]"),
+-                    );
++                    for row in closing_rows {
++                        append_sender_turn(ctx.as_ref(), &history_key, row);
++                    }
+                 }
+                 if let Some(channel) = target_channel.as_ref() {
+                     let user_msg = channel_user_error_message(&e, &safe_error);
+@@ -11554,12 +11605,20 @@ async fn process_channel_message_body(
+             // above and the successful-response path's tool/assistant
+             // append: appending here would recreate an unreconciled cache
+             // entry from this turn's own unverified working buffer.
++            // Ends like any turn: journal finished (no zombie resume), the
++            // steering it took kept ahead of the timeout marker.
++            let closing_rows = turn_resume::end_turn(
++                channel_turn_journal.as_ref(),
++                &history_key,
++                "timeout",
++                Some(ChatMessage::assistant(
++                    "[Task timed out — not continuing this request]",
++                )),
++            );
+             if !history_resync_failed {
+-                append_sender_turn(
+-                    ctx.as_ref(),
+-                    &history_key,
+-                    ChatMessage::assistant("[Task timed out — not continuing this request]"),
+-                );
++                for row in closing_rows {
++                    append_sender_turn(ctx.as_ref(), &history_key, row);
++                }
+             }
+             if let Some(channel) = target_channel.as_ref() {
+                 // Localized error text (master) delivered with suppress_voice
+diff --git a/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs b/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
+index f5ae154..1be04fa 100644
+--- a/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
++++ b/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
+@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
+ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::{LazyLock, Mutex, PoisonError};
+ use zeroclaw_api::channel::{ChannelConversationScope, ChannelMessage};
++use zeroclaw_providers::ChatMessage;
+ use zeroclaw_runtime::agent::turn_journal::{Origin, TurnJournal};
+ use zeroclaw_runtime::agent::{SteeringAdmission, SteeringInput, SteeringPosture};
+ 
+@@ -188,6 +189,45 @@ pub(super) fn channel_turn_journal(
+     )
+ }
+ 
++/// A channel turn ended (`outcome`: done, failed, cancelled, timeout). Its
++/// journal goes first, so neither a restart nor a stop during the cleanup
++/// after it resumes the turn as a zombie. Returns the history rows that close
++/// the turn: the steering it took, as user turns (their queued copies were
++/// skipped, so dropping them would lose those messages), then `closing`.
++/// Steering it did not take stays queued and runs as the next turn.
++pub(super) fn end_turn(
++    journal: Option<&TurnJournal>,
++    history_key: &str,
++    outcome: &str,
++    closing: Option<ChatMessage>,
++) -> Vec<ChatMessage> {
++    let steers = journal.map_or_else(Vec::new, |journal| {
++        journal.finish();
++        let steers = journal.steers();
++        ::zeroclaw_log::record!(
++            DEBUG,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Complete)
++                .with_attrs(::serde_json::json!({
++                    "turn_id": journal.turn_id(),
++                    "session_key": history_key,
++                    "outcome": outcome,
++                    "steers_taken": steers.len(),
++                })),
++            "channel turn ended; journal finished"
++        );
++        steers
++    });
++    closing_rows(steers, closing)
++}
++
++fn closing_rows(steers: Vec<String>, closing: Option<ChatMessage>) -> Vec<ChatMessage> {
++    steers
++        .into_iter()
++        .map(ChatMessage::user)
++        .chain(closing)
++        .collect()
++}
++
+ /// What a resumed channel turn needs to re-enter the inbound path.
+ fn resume_target(msg: &ChannelMessage) -> serde_json::Value {
+     serde_json::json!({
+@@ -291,6 +331,38 @@ pub(super) fn killed_turn_messages() -> Vec<ChannelMessage> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn turn_watchdog_timed_out_turn_keeps_taken_steers_before_its_marker() {
++        let rows = closing_rows(
++            vec!["also do b".into(), "and c".into()],
++            Some(ChatMessage::assistant(
++                "[Task timed out — not continuing this request]",
++            )),
++        );
++        let shape: Vec<_> = rows
++            .iter()
++            .map(|row| (row.role.as_str(), row.content.as_str()))
++            .collect();
++        assert_eq!(
++            shape,
++            [
++                ("user", "also do b"),
++                ("user", "and c"),
++                (
++                    "assistant",
++                    "[Task timed out — not continuing this request]"
++                ),
++            ]
++        );
++    }
++
++    #[test]
++    fn turn_watchdog_turn_without_journal_closes_with_its_marker_only() {
++        let rows = end_turn(None, "k", "timeout", Some(ChatMessage::assistant("x")));
++        assert_eq!(rows.len(), 1);
++        assert_eq!(rows[0].role, "assistant");
++    }
++
+     #[test]
+     fn turn_resume_channel_target_round_trips() {
+         let msg = ChannelMessage {
+diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
+index f6e4bed..a79a2a0 100644
+--- a/crates/zeroclaw-gateway/src/ws.rs
++++ b/crates/zeroclaw-gateway/src/ws.rs
+@@ -3013,6 +3013,24 @@ where
+         &gateway_cancel_key(session_id),
+         Arc::clone(&cancel_token),
+     );
++    // Hard wall clock, the channel turn budget: past it the turn is aborted
++    // like through the abort endpoint. No idle timer: builds and CI watches
++    // stay silent for half an hour.
++    let turn_budget_secs = {
++        let config = state.config.read();
++        zeroclaw_channels::orchestrator::turn_wall_clock_budget_secs(&config, &turn_alias)
++    };
++    ::zeroclaw_log::record!(
++        DEBUG,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
++            ::serde_json::json!({
++                "session_key": session_key,
++                "trace_id": turn_id,
++                "budget_secs": turn_budget_secs,
++            })
++        ),
++        "ws turn wall clock armed"
++    );
+ 
+     // Channel for streaming turn events from the agent.
+     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<TurnEvent>(64);
+@@ -3096,6 +3114,15 @@ where
+     let forward_fut = async {
+         let mut cancel_drained = false;
+         let mut client_gone = false;
++        let wall_clock = enforce_turn_wall_clock(
++            std::time::Duration::from_secs(turn_budget_secs),
++            cancel_token.as_ref(),
++            session_key,
++            &turn_id,
++        );
++        tokio::pin!(wall_clock);
++        let mut wall_clock_done = false;
++        let mut timed_out = false;
+         // Every write to the viewer races the session ending: a viewer that
+         // stops reading stalls the write, and the session's loss must not
+         // wait behind it. Either way the viewer is detached and its session
+@@ -3136,6 +3163,12 @@ where
+                                 // a ToolLoopCancelled error which closes event_rx and
+                                 // breaks this loop on the `event_rx.recv()` arm below.
+                             }
++                            fired = &mut wall_clock, if !wall_clock_done => {
++                                // Fired: the turn is cancelled now and the arm
++                                // above drains it next. Not fired: aborted first.
++                                wall_clock_done = true;
++                                timed_out = fired;
++                            }
+                             // The session behind a signed-in socket ended or lost the
+                             // access it needs: the socket closes now, not when the turn
+                             // finishes, and is treated as a viewer that left. Ahead of
+@@ -3413,10 +3446,10 @@ where
+                             }
+                         }
+         }
+-        client_gone
++        (client_gone, timed_out)
+     };
+ 
+-    let (result, client_gone) = tokio::join!(turn_fut, forward_fut);
++    let (result, (client_gone, timed_out)) = tokio::join!(turn_fut, forward_fut);
+     // The turn is over: its journal goes before anything is persisted, so a
+     // death from here on never runs it a second time.
+     if let Some(journal) = &turn_journal {
+@@ -3452,8 +3485,11 @@ where
+                 Ok(_) => false,
+             };
+             let durable = if needs_marker {
+-                let marker =
+-                    zeroclaw_runtime::i18n::get_required_cli_string("turn-interrupted-by-user");
++                let marker = if timed_out {
++                    TURN_TIMEOUT_MARKER.to_string()
++                } else {
++                    zeroclaw_runtime::i18n::get_required_cli_string("turn-interrupted-by-user")
++                };
+                 let truncated = if accumulated_text.is_empty() {
+                     marker
+                 } else {
+@@ -3483,8 +3519,12 @@ where
+             };
+         }
+ 
+-        // Inform the client the turn was aborted
+-        let aborted = serde_json::json!({ "type": "aborted" });
++        // Inform the client the turn was aborted, or ran out of time.
++        let aborted = if timed_out {
++            turn_timeout_frame(turn_budget_secs)
++        } else {
++            serde_json::json!({ "type": "aborted" })
++        };
+         turn_watch.record(&aborted);
+         let _ = sender.send(Message::Text(aborted.to_string().into())).await;
+ 
+@@ -3518,7 +3558,8 @@ where
+                     "model": cancel_model,
+                     "provider_ref": cancel_provider_ref,
+                     "session_key": session_key,
+-                    "reason": "interrupted by user",
++                    "reason": if timed_out { "turn timeout" } else { "interrupted by user" },
++                    "budget_secs": turn_budget_secs,
+                     "cancelled": true,
+                     "trace_id": turn_id,
+                 })),
+@@ -3805,6 +3846,60 @@ where
+     client_gone
+ }
+ 
++/// History marker of a turn cut off by its wall clock (same as channels).
++const TURN_TIMEOUT_MARKER: &str = "[Task timed out — not continuing this request]";
++
++/// Hard wall clock of a `/ws/chat` turn: once the turn outlives `budget` it is
++/// cancelled through its abort token, exactly like the abort endpoint. True
++/// when it fired; a turn aborted first leaves it false (and it stops waiting).
++async fn enforce_turn_wall_clock(
++    budget: std::time::Duration,
++    cancel_token: &tokio_util::sync::CancellationToken,
++    session_key: &str,
++    turn_id: &str,
++) -> bool {
++    tokio::select! {
++        biased;
++        () = cancel_token.cancelled() => {
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
++                    .with_attrs(::serde_json::json!({
++                        "session_key": session_key,
++                        "trace_id": turn_id,
++                    })),
++                "ws turn cancelled before its wall clock; disarmed"
++            );
++            false
++        }
++        () = tokio::time::sleep(budget) => {
++            ::zeroclaw_log::record!(
++                INFO,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Timeout)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({
++                        "session_key": session_key,
++                        "trace_id": turn_id,
++                        "budget_secs": budget.as_secs(),
++                    })),
++                "ws turn exceeded its wall clock; cancelling it"
++            );
++            cancel_token.cancel();
++            true
++        }
++    }
++}
++
++/// Terminal frame of a turn its wall clock cancelled (instead of `aborted`).
++fn turn_timeout_frame(budget_secs: u64) -> serde_json::Value {
++    serde_json::json!({
++        "type": "error",
++        "message": format!("turn exceeded its {budget_secs}s time limit and was cancelled"),
++        "code": "turn_timeout",
++        "budget_secs": budget_secs,
++    })
++}
++
+ /// Serialize a failed turn for the WebSocket boundary without letting a
+ /// localized user message alter the stable diagnostic used for classification.
+ fn ws_turn_failure_frame(
+@@ -3902,6 +3997,50 @@ where
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[tokio::test]
++    async fn turn_watchdog_ws_wall_clock_expiry_cancels_with_turn_timeout() {
++        let token = tokio_util::sync::CancellationToken::new();
++        let fired = tokio::time::timeout(
++            std::time::Duration::from_secs(5),
++            enforce_turn_wall_clock(std::time::Duration::from_millis(20), &token, "s", "t"),
++        )
++        .await
++        .expect("wall clock fires");
++        assert!(fired);
++        assert!(token.is_cancelled(), "expiry goes through the abort token");
++        let frame = turn_timeout_frame(14_400);
++        assert_eq!(frame["type"], "error");
++        assert_eq!(frame["code"], "turn_timeout");
++        assert_eq!(frame["budget_secs"], 14_400);
++    }
++
++    #[tokio::test]
++    async fn turn_watchdog_ws_abort_first_disarms_the_wall_clock() {
++        let token = tokio_util::sync::CancellationToken::new();
++        token.cancel();
++        let fired =
++            enforce_turn_wall_clock(std::time::Duration::from_secs(3600), &token, "s", "t").await;
++        assert!(!fired, "an abort is not a timeout");
++    }
++
++    #[test]
++    fn turn_watchdog_ws_budget_matches_the_channel_budget() {
++        let mut config = zeroclaw_config::schema::Config::default();
++        config.channels.message_timeout_secs = 300;
++        config.pacing.message_timeout_scale_max = Some(3);
++        let iterations = config.effective_max_tool_iterations("default");
++        assert_eq!(
++            zeroclaw_channels::orchestrator::turn_wall_clock_budget_secs(&config, "default"),
++            300 * (iterations.max(1) as u64).min(3)
++        );
++        config.channels.message_timeout_secs = 1;
++        assert_eq!(
++            zeroclaw_channels::orchestrator::turn_wall_clock_budget_secs(&config, "default"),
++            30 * (iterations.max(1) as u64).min(3),
++            "same 30s floor as channels"
++        );
++    }
+     use axum::{
+         Json, Router,
+         http::{HeaderMap, header},
+diff --git a/crates/zeroclaw-runtime/src/agent/tool_execution.rs b/crates/zeroclaw-runtime/src/agent/tool_execution.rs
+index e8030b4..5dc319d 100644
+--- a/crates/zeroclaw-runtime/src/agent/tool_execution.rs
++++ b/crates/zeroclaw-runtime/src/agent/tool_execution.rs
+@@ -363,6 +363,36 @@ pub(crate) async fn execute_one_tool(
+     .map(|completed| completed.outcome)
+ }
+ 
++/// Drop a tool's future the moment its turn is cancelled.
++///
++/// `ToolExecutionContext::run` already does this for tools that keep the
++/// default `execute_with_context`, but a wrapper or tool overriding it may
++/// await work outside that scope. Racing here, at the one place every call
++/// passes, bounds an abort or turn timeout for all of them; dropping the
++/// future kills subprocesses spawned through `zeroclaw_tools::process_group`
++/// (and the shell tool's own group guard).
++async fn race_turn_cancellation<T>(
++    run: impl std::future::Future<Output = Result<T>>,
++    cancellation_token: Option<&CancellationToken>,
++) -> Result<T> {
++    let Some(token) = cancellation_token else {
++        return run.await;
++    };
++    tokio::select! {
++        biased;
++        () = token.cancelled() => {
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Cancel)
++                    .with_category(::zeroclaw_log::EventCategory::Tool),
++                "turn cancelled while a tool ran; dropping its future"
++            );
++            Err(ToolExecutionCancelled.into())
++        }
++        result = run => result,
++    }
++}
++
+ async fn execute_one_tool_with_provenance(
+     call_name: &str,
+     call_arguments: serde_json::Value,
+@@ -479,17 +509,37 @@ async fn execute_one_tool_with_provenance(
+     )
+     .instrument(tool_span.clone());
+     let executed = held.is_none();
+-    let tool_result = if let Some(held) = held {
+-        Ok(held)
+-    } else if let Some(model_switch_callback) = dispatch.model_switch_callback {
+-        scope_model_switch_state(Arc::clone(model_switch_callback), execute).await
+-    } else {
+-        execute.await
++    let run = async {
++        if let Some(held) = held {
++            Ok(held)
++        } else if let Some(model_switch_callback) = dispatch.model_switch_callback {
++            scope_model_switch_state(Arc::clone(model_switch_callback), execute).await
++        } else {
++            execute.await
++        }
+     };
++    let tool_result = race_turn_cancellation(run, cancellation_token).await;
+     if tool_result
+         .as_ref()
+         .is_err_and(|error| error.is::<ToolExecutionCancelled>())
+     {
++        ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Cancel)
++                .with_category(::zeroclaw_log::EventCategory::Tool)
++                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                .with_duration(start.elapsed().as_millis() as u64)
++                .with_attrs(::serde_json::json!({
++                    "tool": call_name,
++                    "tool_call_id": tool_call_id,
++                    "turn_id": meta.turn_id,
++                    "session_key": super::loop_::TOOL_LOOP_SESSION_KEY
++                        .try_with(Clone::clone)
++                        .ok()
++                        .flatten(),
++                })),
++            "tool call dropped: turn cancelled"
++        );
+         return Err(ToolLoopCancelled.into());
+     }
+ 
+@@ -3258,4 +3308,114 @@ mod tests {
+         .await
+         .expect("cancelled shell child stopped");
+     }
++
++    /// Overrides `execute_with_context` and never looks at the context: only
++    /// the dispatcher's own race can stop it.
++    struct StuckTool {
++        dropped: Arc<std::sync::atomic::AtomicBool>,
++    }
++
++    struct SetOnDrop(Arc<std::sync::atomic::AtomicBool>);
++
++    impl Drop for SetOnDrop {
++        fn drop(&mut self) {
++            self.0.store(true, Ordering::SeqCst);
++        }
++    }
++
++    impl zeroclaw_api::attribution::Attributable for StuckTool {
++        fn role(&self) -> zeroclaw_api::attribution::Role {
++            zeroclaw_api::attribution::Role::System
++        }
++        fn alias(&self) -> &str {
++            "test-stuck-tool"
++        }
++    }
++
++    #[async_trait]
++    impl Tool for StuckTool {
++        fn name(&self) -> &str {
++            "stuck"
++        }
++
++        fn description(&self) -> &str {
++            "Never finishes and ignores its cancellation context"
++        }
++
++        fn parameters_schema(&self) -> serde_json::Value {
++            serde_json::json!({ "type": "object", "properties": {}, "required": [] })
++        }
++
++        async fn execute(
++            &self,
++            _args: serde_json::Value,
++        ) -> anyhow::Result<crate::tools::ToolResult> {
++            unreachable!("execute_with_context is overridden")
++        }
++
++        async fn execute_with_context(
++            &self,
++            _args: serde_json::Value,
++            _context: &ToolExecutionContext,
++        ) -> anyhow::Result<crate::tools::ToolResult> {
++            let _flag = SetOnDrop(Arc::clone(&self.dropped));
++            std::future::pending::<()>().await;
++            unreachable!()
++        }
++    }
++
++    #[tokio::test]
++    async fn turn_watchdog_cancel_drops_a_tool_that_ignores_its_context() {
++        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
++        let registry = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
++            StuckTool {
++                dropped: Arc::clone(&dropped),
++            },
++        )]);
++        let meta = crate::agent::turn::TurnMeta {
++            parent_agent_alias: None,
++            agent_alias: None,
++            turn_id: "turn-watchdog",
++            channel_name: "test",
++        };
++        let token = CancellationToken::new();
++        let canceller = token.clone();
++        zeroclaw_spawn::spawn!(async move {
++            tokio::time::sleep(Duration::from_millis(50)).await;
++            canceller.cancel();
++        });
++        let result = tokio::time::timeout(
++            Duration::from_secs(5),
++            execute_one_tool(
++                "stuck",
++                serde_json::json!({}),
++                Some("call-1"),
++                ToolDispatchContext {
++                    tools_registry: &registry,
++                    activated_tools: None,
++                    excluded_tools: &[],
++                    model_switch_callback: None,
++                },
++                &meta,
++                &NoopObserver,
++                Some(&token),
++                None,
++                None,
++            ),
++        )
++        .await
++        .expect("a cancelled turn must not wait for a stuck tool");
++        let error = match result {
++            Ok(outcome) => panic!(
++                "cancelled call must not report a result: {}",
++                outcome.output
++            ),
++            Err(error) => error,
++        };
++        assert!(is_tool_loop_cancelled(&error), "{error:?}");
++        assert!(
++            dropped.load(Ordering::SeqCst),
++            "the tool future was dropped"
++        );
++    }
+ }
+diff --git a/crates/zeroclaw-runtime/src/tools/coding_cli_executor.rs b/crates/zeroclaw-runtime/src/tools/coding_cli_executor.rs
+index fda5f5b..cbb5eeb 100644
+--- a/crates/zeroclaw-runtime/src/tools/coding_cli_executor.rs
++++ b/crates/zeroclaw-runtime/src/tools/coding_cli_executor.rs
+@@ -88,12 +88,14 @@ impl CodingCliExecutor for RuntimeCodingCliExecutor {
+         for (key, value) in command.env {
+             process.env(key, value);
+         }
+-        process.kill_on_drop(true);
+ 
+-        tokio::time::timeout(Duration::from_secs(timeout_secs), process.output())
+-            .await
+-            .map_err(|_| CodingCliExecutionError::Timeout)?
+-            .map_err(CodingCliExecutionError::Io)
++        tokio::time::timeout(
++            Duration::from_secs(timeout_secs),
++            zeroclaw_tools::process_group::output(&mut process),
++        )
++        .await
++        .map_err(|_| CodingCliExecutionError::Timeout)?
++        .map_err(CodingCliExecutionError::Io)
+     }
+ }
+ 
+diff --git a/crates/zeroclaw-runtime/src/tools/skill_tool.rs b/crates/zeroclaw-runtime/src/tools/skill_tool.rs
+index b34247d..9ea9ac4 100644
+--- a/crates/zeroclaw-runtime/src/tools/skill_tool.rs
++++ b/crates/zeroclaw-runtime/src/tools/skill_tool.rs
+@@ -225,8 +225,11 @@ impl Tool for SkillShellTool {
+             cmd.env(SESSION_ID_ENV_VAR, session_id);
+         }
+ 
+-        let result =
+-            tokio::time::timeout(Duration::from_secs(self.timeout_secs), cmd.output()).await;
++        let result = tokio::time::timeout(
++            Duration::from_secs(self.timeout_secs),
++            zeroclaw_tools::process_group::output(&mut cmd),
++        )
++        .await;
+ 
+         match result {
+             Ok(Ok(output)) => {
+diff --git a/crates/zeroclaw-tools/src/browser_delegate.rs b/crates/zeroclaw-tools/src/browser_delegate.rs
+index 233737f..44db236 100644
+--- a/crates/zeroclaw-tools/src/browser_delegate.rs
++++ b/crates/zeroclaw-tools/src/browser_delegate.rs
+@@ -251,11 +251,10 @@ impl Tool for BrowserDelegateTool {
+         };
+ 
+         let mut cmd = self.build_command(&full_task, url);
+-        // Ensure the subprocess is killed when the future is dropped (e.g. on timeout)
+-        cmd.kill_on_drop(true);
+-
+         let deadline = Duration::from_secs(self.config.task_timeout_secs);
+-        let result = timeout(deadline, cmd.output()).await;
++        // The whole process tree dies when the future is dropped (timeout,
++        // cancelled turn).
++        let result = timeout(deadline, crate::process_group::output(&mut cmd)).await;
+ 
+         match result {
+             Ok(Ok(output)) => {
+diff --git a/crates/zeroclaw-tools/src/coding_cli.rs b/crates/zeroclaw-tools/src/coding_cli.rs
+index 2656782..251c754 100644
+--- a/crates/zeroclaw-tools/src/coding_cli.rs
++++ b/crates/zeroclaw-tools/src/coding_cli.rs
+@@ -138,12 +138,14 @@ impl CodingCliExecutor for DirectCodingCliExecutor {
+             process.env(key, value);
+         }
+         process.current_dir(command.working_dir);
+-        process.kill_on_drop(true);
+ 
+-        tokio::time::timeout(Duration::from_secs(command.timeout_secs), process.output())
+-            .await
+-            .map_err(|_| CodingCliExecutionError::Timeout)?
+-            .map_err(CodingCliExecutionError::Io)
++        tokio::time::timeout(
++            Duration::from_secs(command.timeout_secs),
++            crate::process_group::output(&mut process),
++        )
++        .await
++        .map_err(|_| CodingCliExecutionError::Timeout)?
++        .map_err(CodingCliExecutionError::Io)
+     }
+ }
+ 
+diff --git a/crates/zeroclaw-tools/src/content_search.rs b/crates/zeroclaw-tools/src/content_search.rs
+index 884c2e0..97daf64 100644
+--- a/crates/zeroclaw-tools/src/content_search.rs
++++ b/crates/zeroclaw-tools/src/content_search.rs
+@@ -404,7 +404,7 @@ impl ContentSearchTool {
+ 
+         let output = match tokio::time::timeout(
+             std::time::Duration::from_secs(TIMEOUT_SECS),
+-            tokio::process::Command::from(cmd).output(),
++            crate::process_group::output(&mut tokio::process::Command::from(cmd)),
+         )
+         .await
+         {
+diff --git a/crates/zeroclaw-tools/src/git_operations.rs b/crates/zeroclaw-tools/src/git_operations.rs
+index 3b12c83..f3ccc9f 100644
+--- a/crates/zeroclaw-tools/src/git_operations.rs
++++ b/crates/zeroclaw-tools/src/git_operations.rs
+@@ -946,7 +946,7 @@ impl GitOperationsTool {
+             .stdin(std::process::Stdio::null());
+         self.configure_git_environment(command.as_std_mut(), working_dir, true)?;
+         Self::restore_command_env(command.as_std_mut(), boundary_env);
+-        let output = command.output().await?;
++        let output = crate::process_group::output(&mut command).await?;
+ 
+         if !output.status.success() {
+             let stderr = String::from_utf8_lossy(&output.stderr);
+@@ -984,7 +984,7 @@ impl GitOperationsTool {
+         Self::disable_filter_drivers(command.as_std_mut(), &filter_drivers);
+         command.args(args);
+         self.configure_git_environment(command.as_std_mut(), working_dir, false)?;
+-        let output = command.output().await?;
++        let output = crate::process_group::output(&mut command).await?;
+ 
+         if !output.status.success() {
+             let stderr = String::from_utf8_lossy(&output.stderr);
+@@ -1019,7 +1019,7 @@ impl GitOperationsTool {
+             .current_dir(Self::git_subprocess_current_dir(working_dir))
+             .stdin(std::process::Stdio::null());
+         self.configure_git_environment(command.as_std_mut(), working_dir, false)?;
+-        let output = command.output().await?;
++        let output = crate::process_group::output(&mut command).await?;
+         if !output.status.success() {
+             if output.status.code() == Some(1) {
+                 return Ok(Vec::new());
+diff --git a/crates/zeroclaw-tools/src/google_workspace.rs b/crates/zeroclaw-tools/src/google_workspace.rs
+index 518d70c..32d0aea 100644
+--- a/crates/zeroclaw-tools/src/google_workspace.rs
++++ b/crates/zeroclaw-tools/src/google_workspace.rs
+@@ -431,8 +431,11 @@ impl Tool for GoogleWorkspaceTool {
+             ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"tool": "google_workspace", "service": service, "resource": resource, "sub_resource": sub_resource.unwrap_or(""), "method": method})), "gws audit: executing API call");
+         }
+ 
+-        let result =
+-            tokio::time::timeout(Duration::from_secs(self.timeout_secs), cmd.output()).await;
++        let result = tokio::time::timeout(
++            Duration::from_secs(self.timeout_secs),
++            crate::process_group::output(&mut cmd),
++        )
++        .await;
+ 
+         match result {
+             Ok(Ok(output)) => {
+diff --git a/crates/zeroclaw-tools/src/lib.rs b/crates/zeroclaw-tools/src/lib.rs
+index dd331a3..c8cbb26 100644
+--- a/crates/zeroclaw-tools/src/lib.rs
++++ b/crates/zeroclaw-tools/src/lib.rs
+@@ -93,6 +93,7 @@ pub mod notion_tool;
+ pub mod opencode_cli;
+ pub mod pipeline;
+ pub mod poll;
++pub mod process_group;
+ #[cfg(feature = "tool-project-intel")]
+ pub mod project_intel;
+ pub mod proxy_config;
+diff --git a/crates/zeroclaw-tools/src/process_group.rs b/crates/zeroclaw-tools/src/process_group.rs
+new file mode 100644
+index 0000000..50a1993
+--- /dev/null
++++ b/crates/zeroclaw-tools/src/process_group.rs
+@@ -0,0 +1,206 @@
++//! Run a tool's subprocess so that dropping its future kills everything it
++//! started.
++//!
++//! `kill_on_drop` alone reaches only the direct child: a CLI that forks
++//! (`sh -c 'a & b'`, coding agents, git helpers) leaves its grandchildren
++//! running after the turn that started them was cancelled or timed out. The
++//! child here leads its own process group, and a guard SIGKILLs that group
++//! when the wait is dropped before the child exited.
++
++use std::process::{Output, Stdio};
++
++/// Kills the child's process group on drop unless disarmed first.
++///
++/// Disarmed once the wait returned, so a recycled PGID is never signalled.
++/// On the drop path the leader is not reaped yet (at worst a zombie), so its
++/// PGID is still reserved when the signal goes out.
++#[derive(Debug)]
++pub struct ProcessGroupGuard {
++    #[cfg(unix)]
++    pgid: libc::pid_t,
++}
++
++impl ProcessGroupGuard {
++    /// Guard the group led by `child_pid` (spawned with [`isolate`]).
++    pub fn new(child_pid: Option<u32>) -> Self {
++        #[cfg(unix)]
++        {
++            Self {
++                pgid: child_pid
++                    .and_then(|pid| libc::pid_t::try_from(pid).ok())
++                    .unwrap_or(0),
++            }
++        }
++        #[cfg(not(unix))]
++        {
++            let _ = child_pid;
++            Self {}
++        }
++    }
++
++    /// The child exited normally: nothing left to kill.
++    pub fn disarm(&mut self) {
++        #[cfg(unix)]
++        {
++            self.pgid = 0;
++        }
++    }
++}
++
++impl Drop for ProcessGroupGuard {
++    fn drop(&mut self) {
++        #[cfg(unix)]
++        {
++            if self.pgid <= 0 {
++                return;
++            }
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Kill)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
++                    .with_attrs(::serde_json::json!({ "pgid": self.pgid, "signal": "SIGKILL" })),
++                "tool subprocess dropped before exit; killing its process group"
++            );
++            // SAFETY: a negative PID addresses the process group the child
++            // leads (`process_group(0)`); no pointers are passed.
++            let rc = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
++            if rc == -1 {
++                ::zeroclaw_log::record!(
++                    DEBUG,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Kill)
++                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                        .with_attrs(::serde_json::json!({
++                            "pgid": self.pgid,
++                            "error": std::io::Error::last_os_error().to_string(),
++                        })),
++                    "process group already gone"
++                );
++            }
++        }
++    }
++}
++
++/// Make `cmd` lead its own process group and die with its handle.
++pub fn isolate(cmd: &mut tokio::process::Command) {
++    cmd.kill_on_drop(true);
++    #[cfg(unix)]
++    cmd.process_group(0);
++}
++
++/// `Command::output()` with the whole process tree killed when the returned
++/// future is dropped (turn cancelled, caller timeout). Same stdio as
++/// `output()`: stdin null, stdout and stderr captured.
++pub async fn output(cmd: &mut tokio::process::Command) -> std::io::Result<Output> {
++    isolate(cmd);
++    cmd.stdin(Stdio::null())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::piped());
++    let child = cmd.spawn()?;
++    let mut guard = ProcessGroupGuard::new(child.id());
++    let output = child.wait_with_output().await;
++    guard.disarm();
++    output
++}
++
++#[cfg(all(test, unix))]
++mod tests {
++    use super::*;
++    use std::time::Duration;
++
++    /// Pids of the group's members, read from /proc (zombies excluded).
++    fn group_members(pgid: libc::pid_t) -> Vec<libc::pid_t> {
++        let Ok(entries) = std::fs::read_dir("/proc") else {
++            return Vec::new();
++        };
++        entries
++            .filter_map(|entry| {
++                entry
++                    .ok()?
++                    .file_name()
++                    .to_str()?
++                    .parse::<libc::pid_t>()
++                    .ok()
++            })
++            .filter(|pid| {
++                let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
++                    return false;
++                };
++                // Fields after the parenthesised comm: state, ppid, pgrp.
++                let Some(rest) = stat.rsplit_once(") ").map(|(_, rest)| rest) else {
++                    return false;
++                };
++                let mut fields = rest.split_whitespace();
++                let state = fields.next();
++                let pgrp = fields.nth(1).and_then(|p| p.parse::<libc::pid_t>().ok());
++                state != Some("Z") && pgrp == Some(pgid)
++            })
++            .collect()
++    }
++
++    #[tokio::test]
++    async fn turn_watchdog_dropped_output_kills_the_whole_process_group() {
++        let dir = tempfile::tempdir().unwrap();
++        let pid_file = dir.path().join("leader.pid");
++        let mut cmd = tokio::process::Command::new("sh");
++        cmd.arg("-c").arg(format!(
++            "echo $$ > {}; sleep 300 & sleep 300",
++            pid_file.display()
++        ));
++        let token = tokio_util::sync::CancellationToken::new();
++        let run_token = token.clone();
++        let task = zeroclaw_spawn::spawn!(async move {
++            tokio::select! {
++                _ = run_token.cancelled() => None,
++                out = output(&mut cmd) => Some(out),
++            }
++        });
++
++        let pgid: libc::pid_t = tokio::time::timeout(Duration::from_secs(5), async {
++            loop {
++                if let Ok(text) = std::fs::read_to_string(&pid_file)
++                    && let Ok(pid) = text.trim().parse()
++                    && group_members(pid).len() >= 3
++                {
++                    break pid;
++                }
++                tokio::time::sleep(Duration::from_millis(20)).await;
++            }
++        })
++        .await
++        .expect("sh and both sleeps start in their own group");
++        let members = group_members(pgid);
++
++        token.cancel();
++        assert!(
++            task.await.unwrap().is_none(),
++            "cancel wins over a 300s child"
++        );
++
++        let gone = tokio::time::timeout(Duration::from_secs(5), async {
++            while !group_members(pgid).is_empty() {
++                tokio::time::sleep(Duration::from_millis(20)).await;
++            }
++        })
++        .await;
++        if gone.is_err() {
++            for pid in &members {
++                // SAFETY: cleanup of pids this test started.
++                unsafe { libc::kill(*pid, libc::SIGKILL) };
++            }
++        }
++        assert!(
++            gone.is_ok(),
++            "grandchildren survived the cancel: {members:?}"
++        );
++    }
++
++    #[tokio::test]
++    async fn turn_watchdog_finished_output_matches_command_output() {
++        let mut cmd = tokio::process::Command::new("sh");
++        cmd.arg("-c").arg("echo out; echo err >&2; exit 3");
++        let out = output(&mut cmd).await.unwrap();
++        assert_eq!(out.stdout, b"out\n");
++        assert_eq!(out.stderr, b"err\n");
++        assert_eq!(out.status.code(), Some(3));
++    }
++}
+diff --git a/crates/zeroclaw-tools/src/screenshot.rs b/crates/zeroclaw-tools/src/screenshot.rs
+index f19492c..fbb5f5c 100644
+--- a/crates/zeroclaw-tools/src/screenshot.rs
++++ b/crates/zeroclaw-tools/src/screenshot.rs
+@@ -102,9 +102,7 @@ impl ScreenshotTool {
+         let program = cmd_args.remove(0);
+         let result = tokio::time::timeout(
+             Duration::from_secs(SCREENSHOT_TIMEOUT_SECS),
+-            tokio::process::Command::new(&program)
+-                .args(&cmd_args)
+-                .output(),
++            crate::process_group::output(tokio::process::Command::new(&program).args(&cmd_args)),
+         )
+         .await;
+ 
+diff --git a/crates/zeroclaw-tools/src/text_browser.rs b/crates/zeroclaw-tools/src/text_browser.rs
+index 54aee1a..a73ffc7 100644
+--- a/crates/zeroclaw-tools/src/text_browser.rs
++++ b/crates/zeroclaw-tools/src/text_browser.rs
+@@ -363,9 +363,7 @@ impl Tool for TextBrowserTool {
+ 
+         let result = tokio::time::timeout(
+             timeout,
+-            tokio::process::Command::new(&browser)
+-                .args(&dump_args)
+-                .output(),
++            crate::process_group::output(tokio::process::Command::new(&browser).args(&dump_args)),
+         )
+         .await;
+ 
+-- 
+2.56.1
+

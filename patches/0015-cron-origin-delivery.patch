@@ -1,0 +1,2099 @@
+From c1836923960e768c960b2ff7d02af8a160efc3c6 Mon Sep 17 00:00:00 2001
+From: Rocky <rocky@zeroclaw>
+Date: Mon, 30 Nov 2026 08:20:31 +0000
+Subject: [PATCH 15/16] feat(cron): deliver cron results back to the session
+ the job came from
+
+A cron job remembers the conversation it was created from and, after
+each scheduled run, appends the exchange there: a gateway /ws/chat
+session (our web UI) or a channel conversation (WhatsApp).
+
+Origin (mirrors zeroclaw-labs/zeroclaw#11441 naming for an easy rebase):
+- New nullable `cron_jobs.conversation_binding` column (serialized
+  `ConversationBinding` JSON, add_column_if_missing migration), written
+  in the same INSERT by `add_agent_job_bound`, read by
+  `job_conversation_binding`. Not a `CronJob` field, so never serialized
+  to tools/API/RPC.
+- `cron_add` records `ConversationBinding::of_current_turn` for every
+  job (agent: same insert; shell: `set_job_conversation_binding`), not
+  only `session_target = "main"` as upstream does. No tool argument can
+  select it.
+- `ConversationSurface::Gateway` (route `GATEWAY_WS_ROUTE` = "ws", key
+  `gw_<id>`); /ws/chat turns scope `TOOL_LOOP_ACTIVE_CONVERSATION`
+  beside the session key, like channel turns already do.
+- Config: optional `[cron.<id>].origin_session = "gw_<id>"` (or the
+  bare id); config owns the binding, every sync rewrites or clears it.
+
+Delivery (`cron/origin.rs`, called from `persist_job_result`; scheduled
+runs only, manual runs stay unbound):
+- Gateway origin: handed detached to the gateway's
+  `ConversationBindingOwner::deliver_exchange` (new provided method,
+  default = `append`), so a busy session never blocks the scheduler.
+  The gateway owner (`gateway/cron_origin.rs`, published per agent while
+  the gateway serves) waits for the session permit every turn and
+  transcript writer holds (acquire waits on the semaphore, renewed on the
+  queue lock timeout, max 2h; QueueFull backs off 5s), then under the
+  permit checks the session still exists and belongs to the agent,
+  `SessionBackend::append_exchange` (backported default from #11441),
+  advances the session generation so open sockets rebuild history before
+  their next turn, and broadcasts on the event bus:
+    {"type":"session_appended","session_id":"<id without gw_>",
+     "source":"cron","job_id":"<job id>","messages":2,
+     "timestamp":"<rfc3339>"}
+  /ws/chat forwards it to the sockets of that session (session-scoped,
+  so not on public SSE).
+- Channel origin: appended inline through the existing channel owner
+  (#11438). Sending stays the job's `delivery`; `whatsapp` joins
+  AUTO_DELIVERY_DEFAULT_CHANNELS so a reminder made in WhatsApp is
+  announced back to that chat. History append + announce = one send.
+- Exchange: user `[cron:<id> <name>] <prompt or command>`, then the
+  output as assistant. Failed or quiet (empty/NO_REPLY) runs append
+  nothing.
+- Explicit `delivery.mode = "announce"` wins over a gateway origin (no
+  append); an explicit delivery/`mode = "none"` is never overridden by
+  the auto default.
+- cron_runs.persistence: not_bound | persisted | failed | skipped |
+  queued (handed to the gateway; outcome logged).
+
+Logging: info on binding recorded, delivery queued/appended, waiting for
+a running turn, explicit-delivery skip; warn on every failure with job
+id, target kind and session key; never message content.
+
+Tests: cron_origin_* in zeroclaw-runtime (origin, store, cron_add,
+delivery_defaults) and zeroclaw-gateway (cron_origin).
+---
+ .../zeroclaw-api/src/conversation_binding.rs  |  35 +-
+ crates/zeroclaw-config/src/schema.rs          |   8 +
+ crates/zeroclaw-gateway/src/api.rs            |   1 +
+ crates/zeroclaw-gateway/src/cron_origin.rs    | 427 +++++++++++++
+ crates/zeroclaw-gateway/src/lib.rs            |  12 +
+ crates/zeroclaw-gateway/src/ws.rs             |  46 +-
+ crates/zeroclaw-infra/src/session_backend.rs  |  21 +
+ .../src/agent/turn/delivery_defaults.rs       |  62 ++
+ crates/zeroclaw-runtime/src/cron/mod.rs       |   6 +-
+ crates/zeroclaw-runtime/src/cron/origin.rs    | 595 ++++++++++++++++++
+ crates/zeroclaw-runtime/src/cron/scheduler.rs |   9 +-
+ crates/zeroclaw-runtime/src/cron/store.rs     | 204 +++++-
+ crates/zeroclaw-runtime/src/cron/types.rs     |   6 +-
+ crates/zeroclaw-runtime/src/tools/cron_add.rs | 154 ++++-
+ 14 files changed, 1554 insertions(+), 32 deletions(-)
+ create mode 100644 crates/zeroclaw-gateway/src/cron_origin.rs
+ create mode 100644 crates/zeroclaw-runtime/src/cron/origin.rs
+
+diff --git a/crates/zeroclaw-api/src/conversation_binding.rs b/crates/zeroclaw-api/src/conversation_binding.rs
+index da5812c..41a39ab 100644
+--- a/crates/zeroclaw-api/src/conversation_binding.rs
++++ b/crates/zeroclaw-api/src/conversation_binding.rs
+@@ -21,16 +21,23 @@ use crate::model_provider::ChatMessage;
+ pub enum ConversationSurface {
+     /// A channel conversation, keyed by the orchestrator's history key.
+     Channel,
++    /// A gateway `/ws/chat` session, keyed by its session key (`gw_<id>`).
++    Gateway,
+ }
+ 
+ impl ConversationSurface {
+     pub fn as_str(self) -> &'static str {
+         match self {
+             Self::Channel => "channel",
++            Self::Gateway => "gateway",
+         }
+     }
+ }
+ 
++/// The route of every [`ConversationSurface::Gateway`] binding: the gateway's
++/// `/ws/chat` sessions.
++pub const GATEWAY_WS_ROUTE: &str = "ws";
++
+ /// The conversation a surface is serving for the current turn.
+ ///
+ /// Scoped by the surface around the whole turn, so a tool running inside it
+@@ -112,6 +119,32 @@ pub trait ConversationBindingOwner: Send + Sync {
+     /// Append `messages` contiguously, in order, as one serialized write.
+     fn append(&self, binding: &ConversationBinding, messages: &[ChatMessage])
+     -> anyhow::Result<()>;
++
++    /// Deliver a finished internal exchange (a cron run) to the conversation:
++    /// append it once the conversation has no running turn, then tell the
++    /// surface's connected clients. May wait as long as the running turn
++    /// lasts, so callers run it detached from their own work. The default is
++    /// a plain [`Self::append`]; surfaces whose turns hold a session permit
++    /// (the gateway) override it to wait for and hold that permit.
++    fn deliver_exchange<'a>(
++        &'a self,
++        binding: &'a ConversationBinding,
++        messages: Vec<ChatMessage>,
++        _notice: ExchangeNotice,
++    ) -> futures_util::future::BoxFuture<'a, anyhow::Result<()>> {
++        Box::pin(async move { self.append(binding, &messages) })
++    }
++}
++
++/// What produced an exchange handed to
++/// [`ConversationBindingOwner::deliver_exchange`]; carried to the surface's
++/// clients so they can say where the new messages came from.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct ExchangeNotice {
++    /// Producer kind, e.g. `"cron"`.
++    pub source: &'static str,
++    /// Producer id, e.g. the cron job id.
++    pub job_id: String,
+ }
+ 
+ #[cfg(test)]
+@@ -193,7 +226,7 @@ mod tests {
+     fn unknown_surface_fails_to_deserialize() {
+         assert!(
+             serde_json::from_str::<ConversationBinding>(
+-                r#"{"surface":"gateway","route":"r","key":"k"}"#
++                r#"{"surface":"rpc","route":"r","key":"k"}"#
+             )
+             .is_err()
+         );
+diff --git a/crates/zeroclaw-config/src/schema.rs b/crates/zeroclaw-config/src/schema.rs
+index 75cbaf3..a86dd24 100644
+--- a/crates/zeroclaw-config/src/schema.rs
++++ b/crates/zeroclaw-config/src/schema.rs
+@@ -16022,6 +16022,13 @@ pub struct CronJobDecl {
+     ///   timeout — return a plain error string in either format.
+     #[serde(default)]
+     pub shell_output_format: CronShellOutputFormat,
++    /// Gateway session this job reports to (`gw_<id>`, or the bare `<id>` the
++    /// web UI shows). After each successful run the exchange (the job's
++    /// prompt or command, then its output) is appended to that session once
++    /// it has no running turn, and its open clients are told to refresh.
++    /// Ignored while `delivery.mode = "announce"`: explicit delivery wins.
++    #[serde(default)]
++    pub origin_session: Option<String>,
+ }
+ 
+ impl Default for CronJobDecl {
+@@ -16039,6 +16046,7 @@ impl Default for CronJobDecl {
+             session_target: None,
+             delivery: None,
+             shell_output_format: CronShellOutputFormat::default(),
++            origin_session: None,
+         }
+     }
+ }
+diff --git a/crates/zeroclaw-gateway/src/api.rs b/crates/zeroclaw-gateway/src/api.rs
+index bc8b481..b7e6828 100644
+--- a/crates/zeroclaw-gateway/src/api.rs
++++ b/crates/zeroclaw-gateway/src/api.rs
+@@ -5662,6 +5662,7 @@ pub(crate) mod tests {
+             session_target: None,
+             delivery: None,
+             shell_output_format: zeroclaw_config::schema::CronShellOutputFormat::Wrapped,
++            origin_session: None,
+         };
+         let mut decls = std::collections::HashMap::new();
+         decls.insert("decl-job".to_string(), decl.clone());
+diff --git a/crates/zeroclaw-gateway/src/cron_origin.rs b/crates/zeroclaw-gateway/src/cron_origin.rs
+new file mode 100644
+index 0000000..e9c5242
+--- /dev/null
++++ b/crates/zeroclaw-gateway/src/cron_origin.rs
+@@ -0,0 +1,427 @@
++//! Gateway side of cron origin delivery: a [`ConversationBindingOwner`] for
++//! `/ws/chat` sessions, published per agent while the gateway serves.
++//!
++//! A finished cron run whose job came from a gateway session is handed here
++//! (detached from the scheduler). [`GatewayConversationOwner::deliver_exchange`]
++//! waits for the session permit every transcript writer and every turn holds,
++//! so it neither races nor interleaves with a running turn, appends the
++//! exchange through the [`SessionBackend`], advances the session generation
++//! (open sockets rebuild their history before their next turn) and broadcasts
++//! `{"type":"session_appended","session_id":<display id>,"source":"cron",
++//! "job_id":<id>,"messages":<count>,"timestamp":<rfc3339>}` on the event bus,
++//! which `/ws/chat` forwards to the sockets of that session.
++
++use std::sync::Arc;
++use std::time::Duration;
++
++use zeroclaw_api::conversation_binding::{
++    ConversationBinding, ConversationBindingOwner, ConversationSurface, ExchangeNotice,
++    GATEWAY_WS_ROUTE,
++};
++use zeroclaw_api::model_provider::ChatMessage;
++use zeroclaw_infra::session_backend::SessionBackend;
++
++use crate::session_queue::{SessionActorQueue, SessionGuard, SessionQueueError};
++
++/// Longest a delivery waits for a session to go idle before giving up. Turns
++/// have a hard wall clock, so only back-to-back turns can get near it.
++const MAX_IDLE_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
++/// Pause before retrying when the session's queue is full.
++const QUEUE_FULL_BACKOFF: Duration = Duration::from_secs(5);
++
++pub(crate) struct GatewayConversationOwner {
++    agent_alias: String,
++    backend: Option<Arc<dyn SessionBackend>>,
++    queue: Arc<SessionActorQueue>,
++    event_tx: tokio::sync::broadcast::Sender<serde_json::Value>,
++    max_idle_wait: Duration,
++}
++
++impl GatewayConversationOwner {
++    pub(crate) fn new(
++        agent_alias: &str,
++        backend: Option<Arc<dyn SessionBackend>>,
++        queue: Arc<SessionActorQueue>,
++        event_tx: tokio::sync::broadcast::Sender<serde_json::Value>,
++    ) -> Self {
++        Self {
++            agent_alias: agent_alias.to_string(),
++            backend,
++            queue,
++            event_tx,
++            max_idle_wait: MAX_IDLE_WAIT,
++        }
++    }
++
++    fn served_key<'a>(&self, binding: &'a ConversationBinding) -> anyhow::Result<&'a str> {
++        if binding.surface != ConversationSurface::Gateway || binding.route != GATEWAY_WS_ROUTE {
++            anyhow::bail!("not a gateway session binding");
++        }
++        if binding.key.trim().is_empty() {
++            anyhow::bail!("gateway session binding has an empty key");
++        }
++        Ok(&binding.key)
++    }
++
++    fn backend(&self) -> anyhow::Result<&Arc<dyn SessionBackend>> {
++        self.backend
++            .as_ref()
++            .ok_or_else(|| anyhow::Error::msg("gateway session persistence is disabled"))
++    }
++
++    /// The session permit, once no turn holds it. Each `acquire` waits on
++    /// the permit itself (no polling) up to the queue's lock timeout; on
++    /// timeout the wait is renewed, up to `max_idle_wait` in total.
++    async fn wait_until_idle(
++        &self,
++        session_key: &str,
++        job_id: &str,
++    ) -> anyhow::Result<SessionGuard> {
++        let started = tokio::time::Instant::now();
++        let mut announced = false;
++        loop {
++            match self.queue.acquire(session_key).await {
++                Ok(guard) => {
++                    if announced {
++                        ::zeroclaw_log::record!(
++                            INFO,
++                            ::zeroclaw_log::Event::new(
++                                module_path!(),
++                                ::zeroclaw_log::Action::Note
++                            )
++                            .with_attrs(::serde_json::json!({
++                                "job_id": job_id,
++                                "session_key": session_key,
++                                "waited_ms": started.elapsed().as_millis() as u64,
++                            })),
++                            "cron origin delivery: session idle"
++                        );
++                    }
++                    return Ok(guard);
++                }
++                Err(error) => {
++                    if started.elapsed() >= self.max_idle_wait {
++                        anyhow::bail!(
++                            "session stayed busy for {}s: {error}",
++                            self.max_idle_wait.as_secs()
++                        );
++                    }
++                    if !announced {
++                        announced = true;
++                        ::zeroclaw_log::record!(
++                            INFO,
++                            ::zeroclaw_log::Event::new(
++                                module_path!(),
++                                ::zeroclaw_log::Action::Note
++                            )
++                            .with_attrs(::serde_json::json!({
++                                "job_id": job_id,
++                                "session_key": session_key,
++                            })),
++                            "cron origin delivery waiting for the session's running turn"
++                        );
++                    } else {
++                        ::zeroclaw_log::record!(
++                            DEBUG,
++                            ::zeroclaw_log::Event::new(
++                                module_path!(),
++                                ::zeroclaw_log::Action::Retry
++                            )
++                            .with_attrs(::serde_json::json!({
++                                "job_id": job_id,
++                                "session_key": session_key,
++                                "error": error.to_string(),
++                            })),
++                            "cron origin delivery still waiting for the session"
++                        );
++                    }
++                    if matches!(error, SessionQueueError::QueueFull { .. }) {
++                        tokio::time::sleep(QUEUE_FULL_BACKOFF).await;
++                    }
++                }
++            }
++        }
++    }
++
++    async fn deliver(
++        &self,
++        binding: &ConversationBinding,
++        messages: Vec<ChatMessage>,
++        notice: ExchangeNotice,
++    ) -> anyhow::Result<()> {
++        let session_key = self.served_key(binding)?;
++        let backend = self.backend()?;
++        let _guard = self.wait_until_idle(session_key, &notice.job_id).await?;
++
++        // Under the permit: no turn runs and no other writer moves the
++        // transcript until the append and its generation bump are done.
++        if !backend.session_exists(session_key) {
++            anyhow::bail!("gateway session no longer exists");
++        }
++        match backend.get_session_agent_alias(session_key) {
++            Ok(Some(owner)) if owner != self.agent_alias => {
++                anyhow::bail!("gateway session belongs to another agent");
++            }
++            Ok(_) => {}
++            Err(error) => anyhow::bail!("gateway session owner unreadable: {error}"),
++        }
++        backend
++            .append_exchange(session_key, &messages)
++            .map_err(|error| anyhow::Error::msg(format!("session append failed: {error}")))?;
++        self.queue.advance_generation(session_key);
++
++        let session_id = session_key.strip_prefix("gw_").unwrap_or(session_key);
++        let _ = self.event_tx.send(serde_json::json!({
++            "type": "session_appended",
++            "session_id": session_id,
++            "source": notice.source,
++            "job_id": notice.job_id,
++            "messages": messages.len(),
++            "timestamp": chrono::Utc::now().to_rfc3339(),
++        }));
++        ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                .with_outcome(::zeroclaw_log::EventOutcome::Success)
++                .with_attrs(::serde_json::json!({
++                    "job_id": notice.job_id,
++                    "target_kind": "gateway",
++                    "session_key": session_key,
++                    "messages": messages.len(),
++                })),
++            "cron run appended to its origin gateway session"
++        );
++        Ok(())
++    }
++}
++
++impl ConversationBindingOwner for GatewayConversationOwner {
++    fn load(&self, binding: &ConversationBinding) -> anyhow::Result<Vec<ChatMessage>> {
++        let session_key = self.served_key(binding)?;
++        self.backend()?
++            .try_load(session_key)
++            .map_err(|_| anyhow::Error::msg("gateway session history could not be read"))
++    }
++
++    /// A gateway append needs the session permit, which only an async wait
++    /// can take; callers use [`ConversationBindingOwner::deliver_exchange`].
++    fn append(
++        &self,
++        binding: &ConversationBinding,
++        _messages: &[ChatMessage],
++    ) -> anyhow::Result<()> {
++        self.served_key(binding)?;
++        anyhow::bail!("gateway sessions are appended only through deliver_exchange")
++    }
++
++    fn deliver_exchange<'a>(
++        &'a self,
++        binding: &'a ConversationBinding,
++        messages: Vec<ChatMessage>,
++        notice: ExchangeNotice,
++    ) -> futures_util::future::BoxFuture<'a, anyhow::Result<()>> {
++        Box::pin(self.deliver(binding, messages, notice))
++    }
++}
++
++/// Publish a gateway owner for each of `agent_aliases`; they stay published
++/// while the returned leases live (the gateway's serve lifetime).
++pub(crate) fn publish_gateway_owners(
++    agent_aliases: &[String],
++    backend: Option<Arc<dyn SessionBackend>>,
++    queue: &Arc<SessionActorQueue>,
++    event_tx: &tokio::sync::broadcast::Sender<serde_json::Value>,
++) -> Vec<zeroclaw_infra::conversation_owners::ConversationOwnerLease> {
++    if backend.is_none() {
++        ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
++            "gateway session persistence disabled; cron runs cannot report to gateway sessions"
++        );
++        return Vec::new();
++    }
++    agent_aliases
++        .iter()
++        .map(|alias| {
++            zeroclaw_infra::conversation_owners::publish_conversation_owner(
++                ConversationSurface::Gateway,
++                alias,
++                Arc::new(GatewayConversationOwner::new(
++                    alias,
++                    backend.clone(),
++                    Arc::clone(queue),
++                    event_tx.clone(),
++                )),
++            )
++        })
++        .collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn binding(key: &str) -> ConversationBinding {
++        ConversationBinding {
++            surface: ConversationSurface::Gateway,
++            route: GATEWAY_WS_ROUTE.to_string(),
++            key: key.to_string(),
++        }
++    }
++
++    fn notice() -> ExchangeNotice {
++        ExchangeNotice {
++            source: "cron",
++            job_id: "job-1".to_string(),
++        }
++    }
++
++    fn exchange() -> Vec<ChatMessage> {
++        vec![
++            ChatMessage::user("[cron:job-1 standup] remind me"),
++            ChatMessage::assistant("Standup in 5"),
++        ]
++    }
++
++    struct Fixture {
++        _tmp: tempfile::TempDir,
++        backend: Arc<dyn SessionBackend>,
++        queue: Arc<SessionActorQueue>,
++        events: tokio::sync::broadcast::Receiver<serde_json::Value>,
++        owner: Arc<GatewayConversationOwner>,
++    }
++
++    fn fixture(lock_timeout_secs: u64) -> Fixture {
++        let tmp = tempfile::TempDir::new().unwrap();
++        let backend: Arc<dyn SessionBackend> = Arc::new(
++            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
++        );
++        let queue = Arc::new(SessionActorQueue::new(8, lock_timeout_secs, 600));
++        let (event_tx, events) = tokio::sync::broadcast::channel(16);
++        let owner = Arc::new(GatewayConversationOwner::new(
++            "rocky",
++            Some(Arc::clone(&backend)),
++            Arc::clone(&queue),
++            event_tx,
++        ));
++        Fixture {
++            _tmp: tmp,
++            backend,
++            queue,
++            events,
++            owner,
++        }
++    }
++
++    #[tokio::test]
++    async fn cron_origin_gateway_delivery_waits_for_idle_session_then_appends() {
++        let mut f = fixture(1);
++        f.backend
++            .append("gw_s1", &ChatMessage::user("hello"))
++            .unwrap();
++        let generation_before = f.queue.generation("gw_s1");
++
++        // A running turn holds the session permit.
++        let turn = f.queue.acquire("gw_s1").await.unwrap();
++        let owner = Arc::clone(&f.owner);
++        let delivery = tokio::spawn(async move {
++            owner
++                .deliver_exchange(&binding("gw_s1"), exchange(), notice())
++                .await
++        });
++
++        // Outlast one queue lock timeout: the wait renews, nothing lands.
++        tokio::time::sleep(Duration::from_millis(1500)).await;
++        assert!(!delivery.is_finished());
++        assert_eq!(f.backend.load("gw_s1").len(), 1);
++        assert!(f.events.try_recv().is_err());
++
++        // The turn persists its reply and ends; the exchange lands after it.
++        f.backend
++            .append("gw_s1", &ChatMessage::assistant("hi"))
++            .unwrap();
++        drop(turn);
++        tokio::time::timeout(Duration::from_secs(5), delivery)
++            .await
++            .expect("delivery finishes once the session is idle")
++            .unwrap()
++            .unwrap();
++
++        let history = f.backend.load("gw_s1");
++        let contents: Vec<_> = history.iter().map(|m| m.content.as_str()).collect();
++        assert_eq!(
++            contents,
++            vec![
++                "hello",
++                "hi",
++                "[cron:job-1 standup] remind me",
++                "Standup in 5"
++            ]
++        );
++        assert_eq!(history[2].role, "user");
++        assert_eq!(history[3].role, "assistant");
++        assert!(f.queue.generation("gw_s1") > generation_before);
++
++        let event = f.events.try_recv().unwrap();
++        assert_eq!(event["type"], "session_appended");
++        assert_eq!(event["session_id"], "s1");
++        assert_eq!(event["source"], "cron");
++        assert_eq!(event["job_id"], "job-1");
++        assert_eq!(event["messages"], 2);
++    }
++
++    #[tokio::test]
++    async fn cron_origin_gateway_delivery_takes_the_permit_while_appending() {
++        let f = fixture(30);
++        f.backend
++            .append("gw_s1", &ChatMessage::user("hello"))
++            .unwrap();
++        f.owner
++            .deliver_exchange(&binding("gw_s1"), exchange(), notice())
++            .await
++            .unwrap();
++        // Permit released afterwards: a turn can start right away.
++        let guard = tokio::time::timeout(Duration::from_secs(1), f.queue.acquire("gw_s1"))
++            .await
++            .expect("permit free after delivery")
++            .unwrap();
++        drop(guard);
++        assert_eq!(f.backend.load("gw_s1").len(), 3);
++    }
++
++    #[tokio::test]
++    async fn cron_origin_gateway_delivery_refuses_missing_session_and_foreign_bindings() {
++        let f = fixture(30);
++        assert!(
++            f.owner
++                .deliver_exchange(&binding("gw_gone"), exchange(), notice())
++                .await
++                .is_err()
++        );
++        assert!(!f.backend.session_exists("gw_gone"));
++
++        let channel = ConversationBinding {
++            surface: ConversationSurface::Channel,
++            route: "whatsapp.default".to_string(),
++            key: "gw_s1".to_string(),
++        };
++        assert!(
++            f.owner
++                .deliver_exchange(&channel, exchange(), notice())
++                .await
++                .is_err()
++        );
++    }
++
++    #[tokio::test]
++    async fn cron_origin_gateway_event_reaches_the_sessions_socket_filter() {
++        let event = serde_json::json!({
++            "type": "session_appended",
++            "session_id": "s1",
++            "source": "cron",
++            "job_id": "job-1",
++        });
++        assert!(crate::ws::event_matches_session(&event, "s1"));
++        assert!(!crate::ws::event_matches_session(&event, "s2"));
++    }
++}
+diff --git a/crates/zeroclaw-gateway/src/lib.rs b/crates/zeroclaw-gateway/src/lib.rs
+index 4de2fbb..046ef62 100644
+--- a/crates/zeroclaw-gateway/src/lib.rs
++++ b/crates/zeroclaw-gateway/src/lib.rs
+@@ -36,6 +36,7 @@ pub mod auth_rate_limit;
+ pub mod canvas;
+ mod chat_core;
+ pub mod core_rpc;
++mod cron_origin;
+ pub mod dashboard_core;
+ pub mod dashboard_session;
+ pub mod node_tool;
+@@ -2459,6 +2460,9 @@ pub async fn run_gateway_with_plugin_webhooks(
+         None => principal_gate::GatewayInboundAuth::from_config(&config, Arc::clone(&pairing))?,
+     });
+ 
++    // Agents whose gateway sessions cron runs may report back to.
++    let gateway_agent_aliases: Vec<String> = config.agents.keys().cloned().collect();
++
+     let state = AppState {
+         config: config_state,
+         config_authority: authority.clone(),
+@@ -2957,6 +2961,14 @@ pub async fn run_gateway_with_plugin_webhooks(
+     if let Some(readiness) = readiness {
+         readiness.report_ready(actual_addr);
+     }
++    // Cron runs whose jobs came from a gateway session report back to it
++    // while this gateway serves (see `cron_origin`).
++    let _gateway_conversation_owners = cron_origin::publish_gateway_owners(
++        &gateway_agent_aliases,
++        resume_state.session_backend.clone(),
++        &resume_state.session_queue,
++        &resume_state.event_tx,
++    );
+     ws::resume_killed_ws_turns(&resume_state);
+     drop(resume_state);
+ 
+diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
+index a79a2a0..20f434d 100644
+--- a/crates/zeroclaw-gateway/src/ws.rs
++++ b/crates/zeroclaw-gateway/src/ws.rs
+@@ -2529,7 +2529,7 @@ pub(crate) fn first_chat_message_content(text: &str) -> Option<String> {
+         .filter(|content| !content.is_empty())
+ }
+ 
+-fn event_matches_session(event: &serde_json::Value, session_id: &str) -> bool {
++pub(crate) fn event_matches_session(event: &serde_json::Value, session_id: &str) -> bool {
+     match event.get("session_id").and_then(|value| value.as_str()) {
+         Some(event_session_id) => event_session_id == session_id,
+         None => is_global_chat_event(event),
+@@ -3064,24 +3064,36 @@ where
+         );
+         // Boxed as dyn: the extra pin scope otherwise overflows the
+         // `Send` check of the on_upgrade future (E0275).
+-        let scoped: std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send + '_>> =
+-            Box::pin(zeroclaw_runtime::agent::loop_::scope_session_key(
+-                Some(session_key_owned.clone()),
+-                zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
+-                    turn_usage.clone(),
+-                    zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+-                        cost_tracking_context.clone(),
+-                        agent
+-                            .turn_streamed_with_steering_state(
+-                                &content_owned,
+-                                event_tx,
+-                                Some(cancel_token.as_ref().clone()),
+-                                Some(&mut steering_rx),
+-                            )
+-                            .instrument(span),
++        // The session this turn serves, so a job `cron_add` creates here
++        // reports back to it (see `cron_origin`).
++        let active_conversation = Some(zeroclaw_api::conversation_binding::ActiveConversation {
++            surface: zeroclaw_api::conversation_binding::ConversationSurface::Gateway,
++            route: zeroclaw_api::conversation_binding::GATEWAY_WS_ROUTE.to_string(),
++            key: session_key_owned.clone(),
++            agent_alias: turn_alias.to_string(),
++        });
++        let scoped: std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send + '_>> = Box::pin(
++            zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION.scope(
++                active_conversation,
++                zeroclaw_runtime::agent::loop_::scope_session_key(
++                    Some(session_key_owned.clone()),
++                    zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
++                        turn_usage.clone(),
++                        zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
++                            cost_tracking_context.clone(),
++                            agent
++                                .turn_streamed_with_steering_state(
++                                    &content_owned,
++                                    event_tx,
++                                    Some(cancel_token.as_ref().clone()),
++                                    Some(&mut steering_rx),
++                                )
++                                .instrument(span),
++                        ),
+                     ),
+                 ),
+-            ));
++            ),
++        );
+         zeroclaw_runtime::agent::turn_journal::scope(
+             turn_journal.clone(),
+             zeroclaw_runtime::agent::sticky_context::with_session_pins(turn_pins, scoped),
+diff --git a/crates/zeroclaw-infra/src/session_backend.rs b/crates/zeroclaw-infra/src/session_backend.rs
+index d58224e..7d201d2 100644
+--- a/crates/zeroclaw-infra/src/session_backend.rs
++++ b/crates/zeroclaw-infra/src/session_backend.rs
+@@ -139,6 +139,27 @@ pub trait SessionBackend: Send + Sync {
+     /// Append a single message to a session.
+     fn append(&self, session_key: &str, message: &ChatMessage) -> std::io::Result<()>;
+ 
++    /// Append `messages` as one exchange that is meant to land whole or not
++    /// at all. The default appends one by one and, when one fails, takes the
++    /// ones already written back with `remove_last`; it is best effort, and a
++    /// backend whose own write can fail after changing the store should
++    /// override this with a transaction. On `Err` the caller must not assume
++    /// what the store holds: it reads the transcript back (`try_load`) to
++    /// find out.
++    fn append_exchange(&self, session_key: &str, messages: &[ChatMessage]) -> std::io::Result<()> {
++        let mut written = 0;
++        for message in messages {
++            if let Err(error) = self.append(session_key, message) {
++                while written > 0 && matches!(self.remove_last(session_key), Ok(true)) {
++                    written -= 1;
++                }
++                return Err(error);
++            }
++            written += 1;
++        }
++        Ok(())
++    }
++
+     /// Append under the storage mutation boundary, resolving its current owner
+     /// there. Retain authorization through commit and the synchronous live-cache
+     /// effect. Unsupported stores fail closed; `committed` must not reenter storage.
+diff --git a/crates/zeroclaw-runtime/src/agent/turn/delivery_defaults.rs b/crates/zeroclaw-runtime/src/agent/turn/delivery_defaults.rs
+index b06d231..dc380ea 100644
+--- a/crates/zeroclaw-runtime/src/agent/turn/delivery_defaults.rs
++++ b/crates/zeroclaw-runtime/src/agent/turn/delivery_defaults.rs
+@@ -9,6 +9,7 @@ const AUTO_DELIVERY_DEFAULT_CHANNELS: &[&str] = &[
+     "dingtalk",
+     "lark",
+     "feishu",
++    "whatsapp",
+ ];
+ 
+ /// Tools that take an optional `channel` arg and otherwise pick
+@@ -164,6 +165,67 @@ pub(crate) fn maybe_inject_channel_delivery_defaults(
+ mod tests {
+     use super::{maybe_inject_channel_delivery_defaults, maybe_inject_originating_channel};
+ 
++    #[test]
++    fn cron_origin_whatsapp_reminder_defaults_back_to_whatsapp() {
++        let mut args = serde_json::json!({
++            "job_type": "agent",
++            "prompt": "remind me to call Sam",
++        });
++
++        maybe_inject_channel_delivery_defaults(
++            "cron_add",
++            &mut args,
++            "whatsapp",
++            Some("default"),
++            Some("+31600000000"),
++        );
++
++        assert_eq!(
++            args["delivery"],
++            serde_json::json!({
++                "mode": "announce",
++                "channel": "whatsapp.default",
++                "to": "+31600000000",
++            })
++        );
++    }
++
++    #[test]
++    fn cron_origin_explicit_delivery_is_not_overridden_by_whatsapp_default() {
++        let explicit = serde_json::json!({
++            "mode": "announce",
++            "channel": "telegram.work",
++            "to": "42",
++        });
++        let mut args = serde_json::json!({
++            "job_type": "agent",
++            "prompt": "digest",
++            "delivery": explicit.clone(),
++        });
++        maybe_inject_channel_delivery_defaults(
++            "cron_add",
++            &mut args,
++            "whatsapp",
++            Some("default"),
++            Some("+31600000000"),
++        );
++        assert_eq!(args["delivery"], explicit);
++
++        let mut quiet = serde_json::json!({
++            "job_type": "agent",
++            "prompt": "digest",
++            "delivery": { "mode": "none" },
++        });
++        maybe_inject_channel_delivery_defaults(
++            "cron_add",
++            &mut quiet,
++            "whatsapp",
++            Some("default"),
++            Some("+31600000000"),
++        );
++        assert_eq!(quiet["delivery"], serde_json::json!({ "mode": "none" }));
++    }
++
+     #[test]
+     fn null_delivery_is_replaced_with_channel_defaults() {
+         let mut args = serde_json::json!({
+diff --git a/crates/zeroclaw-runtime/src/cron/mod.rs b/crates/zeroclaw-runtime/src/cron/mod.rs
+index 11e3269..5c319b0 100644
+--- a/crates/zeroclaw-runtime/src/cron/mod.rs
++++ b/crates/zeroclaw-runtime/src/cron/mod.rs
+@@ -3,6 +3,7 @@ use anyhow::{Result, bail};
+ use zeroclaw_api::runtime_traits::RuntimeAdapter;
+ use zeroclaw_config::schema::{Config, CronShellOutputFormat};
+ 
++mod origin;
+ mod schedule;
+ mod store;
+ mod types;
+@@ -25,7 +26,10 @@ pub use store::{
+     reschedule_after_run_with_status, resolve_job_id_or_name, skip_missed_run,
+     sync_declarative_jobs, update_job, update_job_for_agent,
+ };
+-pub(crate) use store::{finish_agent_claim, update_job_authorized};
++pub(crate) use store::{
++    add_agent_job_bound, finish_agent_claim, job_conversation_binding,
++    set_job_conversation_binding, update_job_authorized,
++};
+ #[cfg(test)]
+ pub(crate) use store::{
+     force_release_failure_for_tests, notify_patch_writer_wait_for_test,
+diff --git a/crates/zeroclaw-runtime/src/cron/origin.rs b/crates/zeroclaw-runtime/src/cron/origin.rs
+new file mode 100644
+index 0000000..d53a899
+--- /dev/null
++++ b/crates/zeroclaw-runtime/src/cron/origin.rs
+@@ -0,0 +1,595 @@
++//! Delivery of a finished cron run back to the conversation its job came
++//! from (`cron_jobs.conversation_binding`).
++//!
++//! A job created by `cron_add` inside a gateway `/ws/chat` session or a
++//! channel conversation remembers that conversation; a declarative job can
++//! name a gateway session with `[cron.<id>].origin_session`. After a
++//! scheduled run the exchange (the job's prompt or command, marked as cron,
++//! then its output) is appended there through the surface's
++//! [`ConversationBindingOwner`]:
++//!
++//! - **Channel**: appended inline through the channel owner (the
++//!   conversation's history, so a follow-up question sees it). Sending to the
++//!   chat is the job's `delivery` (auto-defaulted to the origin channel by
++//!   `cron_add`), never this path, so nothing is sent twice.
++//! - **Gateway**: handed to the gateway owner detached from the scheduler; it
++//!   waits for the session's running turn to finish, appends under the
++//!   session permit and tells connected clients (`session_appended`). An
++//!   explicit `delivery.mode = "announce"` wins: the session is left alone.
++
++use super::job_conversation_binding;
++use super::scheduler::announce_delivery_decision;
++use super::{CronJob, JobType};
++use zeroclaw_api::conversation_binding::{
++    ConversationBinding, ConversationBindingOwner, ConversationSurface, ExchangeNotice,
++};
++use zeroclaw_api::model_provider::ChatMessage;
++use zeroclaw_config::schema::Config;
++
++/// How long a detached gateway delivery waits for the gateway to publish its
++/// owner (the scheduler can start before the gateway does).
++const OWNER_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
++
++/// What a finished run does about its origin conversation.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) enum OriginDecision {
++    /// The job has no origin conversation.
++    NotBound,
++    /// Gateway origin, but the job announces to a channel: explicit
++    /// delivery wins and the session is left alone.
++    ExplicitDeliveryWins,
++    /// Nothing to record: the run failed or deliberately said nothing.
++    Quiet,
++    /// Append the exchange to this conversation.
++    Deliver(ConversationBinding),
++}
++
++pub(crate) fn decide_origin_delivery(
++    binding: Option<ConversationBinding>,
++    job: &CronJob,
++    success: bool,
++    output: &str,
++) -> OriginDecision {
++    let Some(binding) = binding else {
++        return OriginDecision::NotBound;
++    };
++    if binding.surface == ConversationSurface::Gateway
++        && job.delivery.mode.eq_ignore_ascii_case("announce")
++    {
++        return OriginDecision::ExplicitDeliveryWins;
++    }
++    if !success || output.trim().is_empty() || !announce_delivery_decision(output).should_deliver()
++    {
++        return OriginDecision::Quiet;
++    }
++    OriginDecision::Deliver(binding)
++}
++
++/// The exchange a run leaves in its origin conversation: the job's input as a
++/// user message marked `[cron:<id> <name>]`, then the run's output.
++pub(crate) fn exchange_messages(job: &CronJob, output: &str) -> Vec<ChatMessage> {
++    let label = match job.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
++        Some(name) => format!("[cron:{} {name}]", job.id),
++        None => format!("[cron:{}]", job.id),
++    };
++    let input = match job.job_type {
++        JobType::Agent => job.prompt.as_deref().unwrap_or_default(),
++        JobType::Shell => job.command.as_str(),
++    };
++    vec![
++        ChatMessage::user(format!("{label} {input}")),
++        ChatMessage::assistant(output),
++    ]
++}
++
++/// Deliver a scheduled run's exchange to the job's origin conversation and
++/// return the run's persistence axis: `not_bound`, `persisted`, `failed`,
++/// `skipped`, or `queued` (handed to the gateway, which logs the outcome).
++pub(crate) fn deliver_to_origin(
++    config: &Config,
++    job: &CronJob,
++    executing_agent: &str,
++    success: bool,
++    output: &str,
++) -> &'static str {
++    let binding = match job_conversation_binding(config, &job.id) {
++        Ok(binding) => binding,
++        Err(error) => {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({
++                        "job_id": job.id,
++                        "error": format!("{error:#}"),
++                    })),
++                "cron origin delivery: binding unreadable"
++            );
++            return "failed";
++        }
++    };
++    let binding = match decide_origin_delivery(binding, job, success, output) {
++        OriginDecision::NotBound => return "not_bound",
++        OriginDecision::ExplicitDeliveryWins => {
++            ::zeroclaw_log::record!(
++                INFO,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                    .with_attrs(::serde_json::json!({
++                        "job_id": job.id,
++                        "target_kind": "gateway",
++                        "channel": job.delivery.channel,
++                    })),
++                "cron origin delivery skipped: explicit announce delivery wins"
++            );
++            return "skipped";
++        }
++        OriginDecision::Quiet => {
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                    .with_attrs(::serde_json::json!({"job_id": job.id, "success": success})),
++                "cron origin delivery skipped: failed or quiet run"
++            );
++            return "skipped";
++        }
++        OriginDecision::Deliver(binding) => binding,
++    };
++
++    // A binding is honoured only for the agent the job is stored under.
++    let stored_agent = job.agent_alias.trim();
++    if !stored_agent.is_empty() && stored_agent != executing_agent {
++        ::zeroclaw_log::record!(
++            WARN,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
++                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                .with_attrs(::serde_json::json!({
++                    "job_id": job.id,
++                    "agent_alias": stored_agent,
++                    "executing_agent": executing_agent,
++                })),
++            "cron origin delivery refused: run executed under another agent"
++        );
++        return "failed";
++    }
++
++    let messages = exchange_messages(job, output);
++    match binding.surface {
++        ConversationSurface::Channel => {
++            let Some(owner) = zeroclaw_infra::conversation_owners::conversation_owner(
++                ConversationSurface::Channel,
++                executing_agent,
++            ) else {
++                ::zeroclaw_log::record!(
++                    WARN,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                        .with_attrs(::serde_json::json!({
++                            "job_id": job.id,
++                            "target_kind": "channel",
++                            "route": binding.route,
++                        })),
++                    "cron origin delivery failed: agent's channels are not serving"
++                );
++                return "failed";
++            };
++            match owner.append(&binding, &messages) {
++                Ok(()) => {
++                    ::zeroclaw_log::record!(
++                        INFO,
++                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                            .with_outcome(::zeroclaw_log::EventOutcome::Success)
++                            .with_attrs(::serde_json::json!({
++                                "job_id": job.id,
++                                "target_kind": "channel",
++                                "route": binding.route,
++                                "session_key": binding.key,
++                            })),
++                        "cron run appended to its origin conversation"
++                    );
++                    "persisted"
++                }
++                Err(error) => {
++                    ::zeroclaw_log::record!(
++                        WARN,
++                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                            .with_attrs(::serde_json::json!({
++                                "job_id": job.id,
++                                "target_kind": "channel",
++                                "route": binding.route,
++                                "session_key": binding.key,
++                                "error": format!("{error:#}"),
++                            })),
++                        "cron origin delivery failed: channel append"
++                    );
++                    "failed"
++                }
++            }
++        }
++        ConversationSurface::Gateway => {
++            ::zeroclaw_log::record!(
++                INFO,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                    .with_attrs(::serde_json::json!({
++                        "job_id": job.id,
++                        "target_kind": "gateway",
++                        "session_key": binding.key,
++                    })),
++                "cron origin delivery queued for gateway session"
++            );
++            let agent = executing_agent.to_string();
++            let notice = ExchangeNotice {
++                source: "cron",
++                job_id: job.id.clone(),
++            };
++            tokio::spawn(deliver_to_gateway(agent, binding, messages, notice));
++            "queued"
++        }
++    }
++}
++
++async fn wait_for_owner(
++    surface: ConversationSurface,
++    agent: &str,
++) -> Option<std::sync::Arc<dyn ConversationBindingOwner>> {
++    let deadline = tokio::time::Instant::now() + OWNER_WAIT;
++    let mut logged = false;
++    loop {
++        if let Some(owner) = zeroclaw_infra::conversation_owners::conversation_owner(surface, agent)
++        {
++            return Some(owner);
++        }
++        if tokio::time::Instant::now() >= deadline {
++            return None;
++        }
++        if !logged {
++            logged = true;
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                    .with_attrs(::serde_json::json!({
++                        "surface": surface.as_str(),
++                        "agent_alias": agent,
++                    })),
++                "cron origin delivery waiting for the surface to publish its owner"
++            );
++        }
++        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
++    }
++}
++
++async fn deliver_to_gateway(
++    agent: String,
++    binding: ConversationBinding,
++    messages: Vec<ChatMessage>,
++    notice: ExchangeNotice,
++) {
++    let job_id = notice.job_id.clone();
++    let Some(owner) = wait_for_owner(ConversationSurface::Gateway, &agent).await else {
++        ::zeroclaw_log::record!(
++            WARN,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                .with_attrs(::serde_json::json!({
++                    "job_id": job_id,
++                    "target_kind": "gateway",
++                    "session_key": binding.key,
++                    "agent_alias": agent,
++                })),
++            "cron origin delivery failed: gateway is not serving this agent"
++        );
++        return;
++    };
++    if let Err(error) = owner.deliver_exchange(&binding, messages, notice).await {
++        ::zeroclaw_log::record!(
++            WARN,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                .with_attrs(::serde_json::json!({
++                    "job_id": job_id,
++                    "target_kind": "gateway",
++                    "session_key": binding.key,
++                    "error": format!("{error:#}"),
++                })),
++            "cron origin delivery failed: gateway session append"
++        );
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::cron::{DeliveryConfig, Schedule, SessionTarget, add_agent_job_bound};
++    use std::sync::{Arc, Mutex};
++    use tempfile::TempDir;
++    use zeroclaw_api::conversation_binding::ConversationBindingOwner;
++
++    fn gateway_binding(key: &str) -> ConversationBinding {
++        ConversationBinding {
++            surface: ConversationSurface::Gateway,
++            route: "ws".into(),
++            key: key.into(),
++        }
++    }
++
++    fn channel_binding(key: &str) -> ConversationBinding {
++        ConversationBinding {
++            surface: ConversationSurface::Channel,
++            route: "whatsapp.default".into(),
++            key: key.into(),
++        }
++    }
++
++    fn announce() -> DeliveryConfig {
++        DeliveryConfig {
++            mode: "announce".into(),
++            channel: Some("whatsapp.default".into()),
++            to: Some("+31600000000".into()),
++            ..DeliveryConfig::default()
++        }
++    }
++
++    fn test_config(tmp: &TempDir, agent: &str) -> Config {
++        let mut config = Config {
++            data_dir: tmp.path().join("data"),
++            config_path: tmp.path().join("config.toml"),
++            ..Config::default()
++        };
++        crate::cron::store::claim_job_in_config(&mut config, agent, true, &[]);
++        std::fs::create_dir_all(&config.data_dir).unwrap();
++        config
++    }
++
++    fn add_job(
++        config: &Config,
++        agent: &str,
++        delivery: Option<DeliveryConfig>,
++        binding: Option<&ConversationBinding>,
++    ) -> CronJob {
++        add_agent_job_bound(
++            config,
++            agent,
++            Some("standup".into()),
++            Schedule::Cron {
++                expr: "*/5 * * * *".into(),
++                tz: None,
++            },
++            "remind me about standup",
++            SessionTarget::Isolated,
++            None,
++            delivery,
++            false,
++            None,
++            true,
++            binding,
++        )
++        .unwrap()
++    }
++
++    #[derive(Default)]
++    struct Recorder {
++        appended: Mutex<Vec<(ConversationBinding, Vec<ChatMessage>)>>,
++        delivered: Mutex<Vec<(ConversationBinding, Vec<ChatMessage>, ExchangeNotice)>>,
++        notify: tokio::sync::Notify,
++    }
++
++    impl ConversationBindingOwner for Recorder {
++        fn load(&self, _binding: &ConversationBinding) -> anyhow::Result<Vec<ChatMessage>> {
++            Ok(Vec::new())
++        }
++
++        fn append(
++            &self,
++            binding: &ConversationBinding,
++            messages: &[ChatMessage],
++        ) -> anyhow::Result<()> {
++            self.appended
++                .lock()
++                .unwrap()
++                .push((binding.clone(), messages.to_vec()));
++            Ok(())
++        }
++
++        fn deliver_exchange<'a>(
++            &'a self,
++            binding: &'a ConversationBinding,
++            messages: Vec<ChatMessage>,
++            notice: ExchangeNotice,
++        ) -> futures_util::future::BoxFuture<'a, anyhow::Result<()>> {
++            Box::pin(async move {
++                self.delivered
++                    .lock()
++                    .unwrap()
++                    .push((binding.clone(), messages, notice));
++                self.notify.notify_one();
++                Ok(())
++            })
++        }
++    }
++
++    #[test]
++    fn cron_origin_decision_covers_binding_delivery_and_output() {
++        let mut job = crate::cron::CronJob {
++            delivery: DeliveryConfig::default(),
++            ..exchange_job()
++        };
++        assert_eq!(
++            decide_origin_delivery(None, &job, true, "hi"),
++            OriginDecision::NotBound
++        );
++        assert_eq!(
++            decide_origin_delivery(Some(gateway_binding("gw_a")), &job, true, "hi"),
++            OriginDecision::Deliver(gateway_binding("gw_a"))
++        );
++        assert_eq!(
++            decide_origin_delivery(Some(gateway_binding("gw_a")), &job, false, "boom"),
++            OriginDecision::Quiet
++        );
++        assert_eq!(
++            decide_origin_delivery(Some(gateway_binding("gw_a")), &job, true, "NO_REPLY"),
++            OriginDecision::Quiet
++        );
++        job.delivery = announce();
++        // Explicit announce wins over a gateway origin...
++        assert_eq!(
++            decide_origin_delivery(Some(gateway_binding("gw_a")), &job, true, "hi"),
++            OriginDecision::ExplicitDeliveryWins
++        );
++        // ...while a channel origin still records the exchange; only the
++        // announce sends, so nothing reaches the chat twice.
++        assert_eq!(
++            decide_origin_delivery(Some(channel_binding("wa_1")), &job, true, "hi"),
++            OriginDecision::Deliver(channel_binding("wa_1"))
++        );
++    }
++
++    fn exchange_job() -> CronJob {
++        CronJob {
++            id: "job-1".into(),
++            expression: "* * * * *".into(),
++            schedule: Schedule::Cron {
++                expr: "* * * * *".into(),
++                tz: None,
++            },
++            command: String::new(),
++            prompt: Some("remind me".into()),
++            name: Some("standup".into()),
++            job_type: JobType::Agent,
++            session_target: SessionTarget::Isolated,
++            model: None,
++            agent_alias: "a".into(),
++            enabled: true,
++            delivery: DeliveryConfig::default(),
++            delete_after_run: false,
++            allowed_tools: None,
++            uses_memory: true,
++            source: "imperative".into(),
++            shell_output_format: Default::default(),
++            created_at: chrono::Utc::now(),
++            next_run: chrono::Utc::now(),
++            last_run: None,
++            last_status: None,
++            last_output: None,
++        }
++    }
++
++    #[test]
++    fn cron_origin_exchange_is_marked_as_cron() {
++        let mut job = exchange_job();
++        let messages = exchange_messages(&job, "Standup in 5");
++        assert_eq!(messages[0].role, "user");
++        assert_eq!(messages[0].content, "[cron:job-1 standup] remind me");
++        assert_eq!(messages[1].role, "assistant");
++        assert_eq!(messages[1].content, "Standup in 5");
++
++        job.name = None;
++        job.job_type = JobType::Shell;
++        job.command = "date".into();
++        assert_eq!(exchange_messages(&job, "x")[0].content, "[cron:job-1] date");
++    }
++
++    #[tokio::test]
++    async fn cron_origin_gateway_run_is_handed_to_the_gateway_owner() {
++        let agent = "cron-origin-gateway";
++        let tmp = TempDir::new().unwrap();
++        let config = test_config(&tmp, agent);
++        let owner = Arc::new(Recorder::default());
++        let _lease = zeroclaw_infra::conversation_owners::publish_conversation_owner(
++            ConversationSurface::Gateway,
++            agent,
++            owner.clone(),
++        );
++        let job = add_job(&config, agent, None, Some(&gateway_binding("gw_s1")));
++
++        assert_eq!(
++            deliver_to_origin(&config, &job, agent, true, "Standup in 5"),
++            "queued"
++        );
++        tokio::time::timeout(std::time::Duration::from_secs(5), owner.notify.notified())
++            .await
++            .expect("gateway owner received the exchange");
++        let delivered = owner.delivered.lock().unwrap();
++        assert_eq!(delivered.len(), 1);
++        let (binding, messages, notice) = &delivered[0];
++        assert_eq!(binding, &gateway_binding("gw_s1"));
++        assert_eq!(messages.len(), 2);
++        assert!(messages[0].content.starts_with("[cron:"));
++        assert_eq!(messages[1].content, "Standup in 5");
++        assert_eq!(notice.source, "cron");
++        assert_eq!(notice.job_id, job.id);
++        assert!(owner.appended.lock().unwrap().is_empty());
++    }
++
++    #[tokio::test]
++    async fn cron_origin_explicit_delivery_overrides_gateway_origin() {
++        let agent = "cron-origin-explicit";
++        let tmp = TempDir::new().unwrap();
++        let config = test_config(&tmp, agent);
++        let owner = Arc::new(Recorder::default());
++        let _lease = zeroclaw_infra::conversation_owners::publish_conversation_owner(
++            ConversationSurface::Gateway,
++            agent,
++            owner.clone(),
++        );
++        let job = add_job(
++            &config,
++            agent,
++            Some(announce()),
++            Some(&gateway_binding("gw_s1")),
++        );
++
++        assert_eq!(
++            deliver_to_origin(&config, &job, agent, true, "Standup in 5"),
++            "skipped"
++        );
++        tokio::task::yield_now().await;
++        assert!(owner.delivered.lock().unwrap().is_empty());
++        assert!(owner.appended.lock().unwrap().is_empty());
++    }
++
++    #[tokio::test]
++    async fn cron_origin_channel_run_appends_inline() {
++        let agent = "cron-origin-channel";
++        let tmp = TempDir::new().unwrap();
++        let config = test_config(&tmp, agent);
++        let owner = Arc::new(Recorder::default());
++        let _lease = zeroclaw_infra::conversation_owners::publish_conversation_owner(
++            ConversationSurface::Channel,
++            agent,
++            owner.clone(),
++        );
++        let job = add_job(
++            &config,
++            agent,
++            Some(announce()),
++            Some(&channel_binding("whatsapp_31600000000")),
++        );
++
++        assert_eq!(
++            deliver_to_origin(&config, &job, agent, true, "Standup in 5"),
++            "persisted"
++        );
++        let appended = owner.appended.lock().unwrap();
++        assert_eq!(appended.len(), 1);
++        assert_eq!(appended[0].0, channel_binding("whatsapp_31600000000"));
++        assert!(owner.delivered.lock().unwrap().is_empty());
++    }
++
++    #[tokio::test]
++    async fn cron_origin_unbound_and_foreign_agent_runs_touch_nothing() {
++        let agent = "cron-origin-unbound";
++        let tmp = TempDir::new().unwrap();
++        let mut config = test_config(&tmp, agent);
++        crate::cron::store::claim_job_in_config(&mut config, "other-agent", true, &[]);
++        let unbound = add_job(&config, agent, None, None);
++        assert_eq!(
++            deliver_to_origin(&config, &unbound, agent, true, "x"),
++            "not_bound"
++        );
++        let bound = add_job(&config, agent, None, Some(&gateway_binding("gw_s1")));
++        assert_eq!(
++            deliver_to_origin(&config, &bound, "other-agent", true, "x"),
++            "failed"
++        );
++    }
++}
+diff --git a/crates/zeroclaw-runtime/src/cron/scheduler.rs b/crates/zeroclaw-runtime/src/cron/scheduler.rs
+index e228afd..8c488d5 100644
+--- a/crates/zeroclaw-runtime/src/cron/scheduler.rs
++++ b/crates/zeroclaw-runtime/src/cron/scheduler.rs
+@@ -508,6 +508,7 @@ pub async fn run_with_capability(
+             session_target: None,
+             delivery: None,
+             shell_output_format: CronShellOutputFormat::default(),
++            origin_session: None,
+         };
+         ::zeroclaw_log::record!(
+             DEBUG,
+@@ -1379,6 +1380,10 @@ async fn persist_job_result(
+         CronDeliveryContext::Scheduled,
+     )
+     .await;
++    // The origin conversation gets the run's own output, not the delivery
++    // classifier's (which may carry a delivery error).
++    let persistence =
++        super::origin::deliver_to_origin(config, job, executing_agent, success, output);
+ 
+     let action = if is_one_shot_auto_delete(job) && outcome.success {
+         RunCompletionAction::Delete
+@@ -1403,9 +1408,7 @@ async fn persist_job_result(
+         crate::cron::store::RunOutcomes {
+             execution: outcome.execution,
+             delivery: outcome.delivery.as_str(),
+-            // No conversation binding exists yet; every run records the
+-            // explicit absence rather than an empty guess.
+-            persistence: "not_bound",
++            persistence,
+         },
+         // Immutable provenance from the same job snapshot the run was
+         // dispatched with: what a later rename can no longer rewrite.
+diff --git a/crates/zeroclaw-runtime/src/cron/store.rs b/crates/zeroclaw-runtime/src/cron/store.rs
+index fe71e71..7dfa9b6 100644
+--- a/crates/zeroclaw-runtime/src/cron/store.rs
++++ b/crates/zeroclaw-runtime/src/cron/store.rs
+@@ -5,10 +5,13 @@ use crate::cron::{
+ use anyhow::{Context, Result};
+ use chrono::{DateTime, Utc};
+ use rusqlite::types::{FromSqlResult, ValueRef};
+-use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
++use rusqlite::{
++    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
++};
+ use std::collections::HashSet;
+ use std::sync::{LazyLock, Mutex, OnceLock};
+ use uuid::Uuid;
++use zeroclaw_api::conversation_binding::{ConversationBinding, ConversationSurface};
+ use zeroclaw_config::schema::{Config, CronShellOutputFormat};
+ 
+ const MAX_CRON_OUTPUT_BYTES: usize = 16 * 1024;
+@@ -233,6 +236,40 @@ pub fn add_agent_job(
+     delete_after_run: bool,
+     allowed_tools: Option<Vec<String>>,
+     uses_memory: bool,
++) -> Result<CronJob> {
++    add_agent_job_bound(
++        config,
++        agent_alias,
++        name,
++        schedule,
++        prompt,
++        session_target,
++        model,
++        delivery,
++        delete_after_run,
++        allowed_tools,
++        uses_memory,
++        None,
++    )
++}
++
++/// [`add_agent_job`], recording in the same insert the conversation the job
++/// was created from. The binding is stored beside the job, never on
++/// [`CronJob`], so it is not serialized to tools, the API, or RPC clients.
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn add_agent_job_bound(
++    config: &Config,
++    agent_alias: &str,
++    name: Option<String>,
++    schedule: Schedule,
++    prompt: &str,
++    session_target: SessionTarget,
++    model: Option<String>,
++    delivery: Option<DeliveryConfig>,
++    delete_after_run: bool,
++    allowed_tools: Option<Vec<String>>,
++    uses_memory: bool,
++    conversation_binding: Option<&ConversationBinding>,
+ ) -> Result<CronJob> {
+     let now = Utc::now();
+     validate_schedule(&schedule, now)?;
+@@ -246,14 +283,18 @@ pub fn add_agent_job(
+     if agent_alias.is_empty() {
+         anyhow::bail!("agent_alias is required; cron jobs must name an owning agent");
+     }
++    let conversation_binding = conversation_binding
++        .map(serde_json::to_string)
++        .transpose()?;
+ 
+     with_initialized_connection(config, |conn| {
+         conn.execute(
+             "INSERT INTO cron_jobs (
+                 id, expression, command, schedule, job_type, prompt, name, session_target, model,
+                 enabled, delivery, delete_after_run, allowed_tools, agent_alias, created_at, next_run,
+-                uses_memory
+-             ) VALUES (?1, ?2, '', ?3, 'agent', ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
++                uses_memory, conversation_binding
++             ) VALUES (?1, ?2, '', ?3, 'agent', ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
++                       ?15)",
+             params![
+                 id,
+                 expression,
+@@ -269,6 +310,7 @@ pub fn add_agent_job(
+                 now.to_rfc3339(),
+                 next_run.to_rfc3339(),
+                 if uses_memory { 1 } else { 0 },
++                conversation_binding,
+             ],
+         )
+         .context("Failed to insert cron agent job")?;
+@@ -278,6 +320,74 @@ pub fn add_agent_job(
+     get_job(config, &id)
+ }
+ 
++/// The conversation `job_id` was created from, when one was recorded.
++///
++/// `Ok(None)` covers a job with no binding and a job that no longer exists.
++/// A stored value that does not parse is an error: the job is bound, but to
++/// nothing this build can resolve, and the caller must not treat that as
++/// "never bound".
++pub(crate) fn job_conversation_binding(
++    config: &Config,
++    job_id: &str,
++) -> Result<Option<ConversationBinding>> {
++    let stored = with_read_connection(config, |conn| {
++        conn.query_row(
++            "SELECT conversation_binding FROM cron_jobs WHERE id = ?1",
++            params![job_id],
++            |row| row.get::<_, Option<String>>(0),
++        )
++        .optional()
++        .context("Failed to read cron job conversation binding")
++    })?
++    .flatten()
++    .flatten();
++    stored
++        .map(|raw| {
++            serde_json::from_str(&raw).context("Stored cron job conversation binding is invalid")
++        })
++        .transpose()
++}
++
++/// Record the conversation a job created outside [`add_agent_job_bound`]
++/// (a `cron_add` shell job) came from. A separate write: the shell insert
++/// is shared with callers that never bind.
++pub(crate) fn set_job_conversation_binding(
++    config: &Config,
++    job_id: &str,
++    conversation_binding: &ConversationBinding,
++) -> Result<()> {
++    let raw = serde_json::to_string(conversation_binding)?;
++    with_initialized_connection(config, |conn| {
++        conn.execute(
++            "UPDATE cron_jobs SET conversation_binding = ?2 WHERE id = ?1",
++            params![job_id, raw],
++        )
++        .context("Failed to record cron job conversation binding")?;
++        Ok(())
++    })
++}
++
++/// Route recorded on gateway bindings.
++pub(crate) const GATEWAY_ROUTE: &str = zeroclaw_api::conversation_binding::GATEWAY_WS_ROUTE;
++
++/// The binding `[cron.<id>].origin_session` declares: a gateway session key,
++/// given as `gw_<id>` or as the bare id the web UI shows. `None` for blank.
++pub(crate) fn origin_session_binding(origin_session: Option<&str>) -> Option<ConversationBinding> {
++    let raw = origin_session
++        .map(str::trim)
++        .filter(|raw| !raw.is_empty())?;
++    let key = if raw.starts_with("gw_") {
++        raw.to_string()
++    } else {
++        format!("gw_{raw}")
++    };
++    Some(ConversationBinding {
++        surface: ConversationSurface::Gateway,
++        route: GATEWAY_ROUTE.to_string(),
++        key,
++    })
++}
++
+ pub fn list_jobs(config: &Config) -> Result<Vec<CronJob>> {
+     let Some(jobs) = with_read_connection(config, |conn| {
+         let mut stmt = conn.prepare(
+@@ -1899,6 +2009,11 @@ pub fn sync_declarative_jobs(
+             let allowed_tools_json = encode_allowed_tools(decl.allowed_tools.as_ref())?;
+             let command = decl.command.as_deref().unwrap_or("");
+             let delete_after_run = matches!(decl.schedule, CronScheduleDecl::At { .. });
++            // Configuration owns a declarative job's binding: `origin_session`
++            // or none, rewritten on every sync.
++            let conversation_binding = origin_session_binding(decl.origin_session.as_deref())
++                .map(|binding| serde_json::to_string(&binding))
++                .transpose()?;
+ 
+             // Check if job already exists.
+             let exists: bool = conn
+@@ -1926,7 +2041,7 @@ pub fn sync_declarative_jobs(
+                              prompt = ?5, name = ?6, session_target = ?7, model = ?8,
+                              enabled = ?9, delivery = ?10, delete_after_run = ?11,
+                              allowed_tools = ?12, source = 'declarative', next_run = ?13,
+-                             uses_memory = ?14
++                             uses_memory = ?14, conversation_binding = ?16
+                          WHERE id = ?15",
+                         params![
+                             expression,
+@@ -1944,6 +2059,7 @@ pub fn sync_declarative_jobs(
+                             next_run.to_rfc3339(),
+                             i32::from(decl.uses_memory),
+                             id,
++                            conversation_binding,
+                         ],
+                     )
+                     .with_context(|| format!("Failed to update declarative cron job '{id}'"))?;
+@@ -1954,7 +2070,7 @@ pub fn sync_declarative_jobs(
+                              prompt = ?5, name = ?6, session_target = ?7, model = ?8,
+                              enabled = ?9, delivery = ?10, delete_after_run = ?11,
+                              allowed_tools = ?12, source = 'declarative',
+-                             uses_memory = ?13
++                             uses_memory = ?13, conversation_binding = ?15
+                          WHERE id = ?14",
+                         params![
+                             expression,
+@@ -1971,6 +2087,7 @@ pub fn sync_declarative_jobs(
+                             allowed_tools_json,
+                             i32::from(decl.uses_memory),
+                             id,
++                            conversation_binding,
+                         ],
+                     )
+                     .with_context(|| format!("Failed to update declarative cron job '{id}'"))?;
+@@ -2018,8 +2135,9 @@ pub fn sync_declarative_jobs(
+                     "INSERT INTO cron_jobs (
+                         id, expression, command, schedule, job_type, prompt, name,
+                         session_target, model, enabled, delivery, delete_after_run,
+-                        allowed_tools, source, uses_memory, agent_alias, created_at, next_run
+-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'declarative', ?14, ?15, ?16, ?17)",
++                        allowed_tools, source, uses_memory, agent_alias, created_at, next_run,
++                        conversation_binding
++                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'declarative', ?14, ?15, ?16, ?17, ?18)",
+                     params![
+                         id,
+                         expression,
+@@ -2038,6 +2156,7 @@ pub fn sync_declarative_jobs(
+                         agent_alias,
+                         now.to_rfc3339(),
+                         next_run.to_rfc3339(),
++                        conversation_binding,
+                     ],
+                 )
+                 .with_context(|| {
+@@ -2437,6 +2556,10 @@ fn apply_schema_and_migrations(conn: &Connection, config: &Config) -> Result<()>
+     // recovery preserves only tokens whose manual-run guards are still live in
+     // this process; all other locks are eligible for cleanup.
+     add_column_if_missing(conn, "cron_jobs", "lock_token", "TEXT")?;
++    // The conversation a job was created from (or `[cron.<id>].origin_session`
++    // declares), as serialized `ConversationBinding` JSON, or NULL when none
++    // was recorded. Read only by the scheduler's origin delivery.
++    add_column_if_missing(conn, "cron_jobs", "conversation_binding", "TEXT")?;
+     add_column_if_missing(
+         conn,
+         "cron_jobs",
+@@ -6044,6 +6167,7 @@ mod tests {
+             session_target: None,
+             delivery: None,
+             shell_output_format: zeroclaw_config::schema::CronShellOutputFormat::Raw,
++            origin_session: None,
+         };
+         config.cron.insert("raw-shadow".to_string(), decl);
+         // Selection only offers a declarative job that exactly one enabled
+@@ -6179,6 +6303,7 @@ mod tests {
+             session_target: None,
+             delivery: None,
+             shell_output_format: zeroclaw_config::schema::CronShellOutputFormat::Raw,
++            origin_session: None,
+         };
+         config.cron.insert("blob-shadow".to_string(), decl);
+         // Selection only offers a declarative job that exactly one enabled
+@@ -6428,6 +6553,7 @@ mod tests {
+                 session_target: None,
+                 delivery: None,
+                 shell_output_format: Default::default(),
++                origin_session: None,
+             },
+         )
+     }
+@@ -6455,6 +6581,7 @@ mod tests {
+                 session_target: None,
+                 delivery: None,
+                 shell_output_format: Default::default(),
++                origin_session: None,
+             },
+         )
+     }
+@@ -6729,6 +6856,7 @@ mod tests {
+             session_target: None,
+             delivery: None,
+             shell_output_format: Default::default(),
++            origin_session: None,
+         };
+ 
+         let mut decls = std::collections::HashMap::new();
+@@ -7074,6 +7202,7 @@ schedule = { kind = "every", every_ms = 300000 }
+             session_target: None,
+             delivery: None,
+             shell_output_format: zeroclaw_config::schema::CronShellOutputFormat::Raw,
++            origin_session: None,
+         };
+         let decls = decls_map(vec![("raw-decl".to_string(), decl.clone())]);
+         // Populate config.cron so resolution finds the canonical source.
+@@ -7128,6 +7257,7 @@ schedule = { kind = "every", every_ms = 300000 }
+             session_target: None,
+             delivery: None,
+             shell_output_format: zeroclaw_config::schema::CronShellOutputFormat::Raw,
++            origin_session: None,
+         };
+         let decls = decls_map(vec![("raw-decl".to_string(), decl.clone())]);
+         config.cron.insert("raw-decl".to_string(), decl.clone());
+@@ -7256,6 +7386,7 @@ schedule = { kind = "every", every_ms = 300000 }
+             session_target: None,
+             delivery: None,
+             shell_output_format: zeroclaw_config::schema::CronShellOutputFormat::Wrapped,
++            origin_session: None,
+         };
+         let decls = decls_map(vec![("decl-job".to_string(), decl.clone())]);
+         config.cron.insert("decl-job".to_string(), decl);
+@@ -7304,6 +7435,7 @@ schedule = { kind = "every", every_ms = 300000 }
+             session_target: None,
+             delivery: None,
+             shell_output_format: zeroclaw_config::schema::CronShellOutputFormat::Wrapped,
++            origin_session: None,
+         };
+         let decls = decls_map(vec![("decl-job".to_string(), decl.clone())]);
+         config.cron.insert("decl-job".to_string(), decl);
+@@ -7412,6 +7544,7 @@ schedule = { kind = "every", every_ms = 300000 }
+             session_target: None,
+             delivery: None,
+             shell_output_format: zeroclaw_config::schema::CronShellOutputFormat::Wrapped,
++            origin_session: None,
+         };
+         let decls = decls_map(vec![("orphan-decl".to_string(), decl.clone())]);
+         config.cron.insert("orphan-decl".to_string(), decl.clone());
+@@ -7457,4 +7590,61 @@ schedule = { kind = "every", every_ms = 300000 }
+         let job = get_job(&config, "orphan-decl").unwrap();
+         assert_eq!(job.source, "declarative");
+     }
++
++    #[test]
++    fn cron_origin_config_origin_session_binds_the_gateway_session() {
++        let tmp = TempDir::new().unwrap();
++        let mut config = test_config(&tmp);
++        seed_claiming_agent(&mut config, &["standup"]);
++
++        // Bare display id and full key name the same session.
++        assert_eq!(
++            origin_session_binding(Some(" 1234-abcd ")),
++            origin_session_binding(Some("gw_1234-abcd"))
++        );
++        assert_eq!(origin_session_binding(Some("  ")), None);
++        assert_eq!(origin_session_binding(None), None);
++
++        let (id, mut decl) = make_shell_decl("standup", "0 9 * * *", "echo standup");
++        decl.origin_session = Some("1234-abcd".to_string());
++        sync_declarative_jobs(&config, &decls_map(vec![(id.clone(), decl.clone())])).unwrap();
++        assert_eq!(
++            job_conversation_binding(&config, "standup").unwrap(),
++            Some(ConversationBinding {
++                surface: ConversationSurface::Gateway,
++                route: GATEWAY_ROUTE.to_string(),
++                key: "gw_1234-abcd".to_string(),
++            })
++        );
++        // The binding stays internal: the job as listed does not carry it.
++        let listed = serde_json::to_string(&get_job(&config, "standup").unwrap()).unwrap();
++        assert!(!listed.contains("gw_1234-abcd"));
++
++        // Configuration owns it: dropping the field unbinds on the next sync.
++        decl.origin_session = None;
++        sync_declarative_jobs(&config, &decls_map(vec![(id, decl)])).unwrap();
++        assert_eq!(job_conversation_binding(&config, "standup").unwrap(), None);
++    }
++
++    #[test]
++    fn cron_origin_config_origin_session_parses_from_toml() {
++        let decl: zeroclaw_config::schema::CronJobDecl = toml::from_str(
++            r#"
++                job_type = "agent"
++                prompt = "standup reminder"
++                origin_session = "gw_1234-abcd"
++                schedule = { kind = "cron", expr = "0 9 * * 1-5" }
++            "#,
++        )
++        .unwrap();
++        assert_eq!(decl.origin_session.as_deref(), Some("gw_1234-abcd"));
++        let without: zeroclaw_config::schema::CronJobDecl = toml::from_str(
++            r#"
++                command = "date"
++                schedule = { kind = "cron", expr = "0 9 * * 1-5" }
++            "#,
++        )
++        .unwrap();
++        assert_eq!(without.origin_session, None);
++    }
+ }
+diff --git a/crates/zeroclaw-runtime/src/cron/types.rs b/crates/zeroclaw-runtime/src/cron/types.rs
+index 6fcdd2c..85ec181 100644
+--- a/crates/zeroclaw-runtime/src/cron/types.rs
++++ b/crates/zeroclaw-runtime/src/cron/types.rs
+@@ -205,8 +205,10 @@ pub struct CronRun {
+     /// `None` on rows recorded before the triple existed.
+     #[serde(default)]
+     pub delivery: Option<String>,
+-    /// Persistence axis (`not_bound | persisted | failed`). `None` on rows
+-    /// recorded before the triple existed.
++    /// Persistence axis (`not_bound | persisted | failed | skipped | queued`):
++    /// what the run did about its origin conversation. `queued` = handed to
++    /// the gateway, which appends once the session is idle and logs the
++    /// outcome. `None` on rows recorded before the triple existed.
+     #[serde(default)]
+     pub persistence: Option<String>,
+     /// The initiating principal stamped at dispatch, verbatim — immune to
+diff --git a/crates/zeroclaw-runtime/src/tools/cron_add.rs b/crates/zeroclaw-runtime/src/tools/cron_add.rs
+index 391832f..ea12a62 100644
+--- a/crates/zeroclaw-runtime/src/tools/cron_add.rs
++++ b/crates/zeroclaw-runtime/src/tools/cron_add.rs
+@@ -7,6 +7,7 @@ use async_trait::async_trait;
+ use chrono::{Duration as ChronoDuration, Utc};
+ use serde_json::{Value, json};
+ use std::sync::Arc;
++use zeroclaw_api::conversation_binding::ConversationBinding;
+ use zeroclaw_api::runtime_traits::RuntimeAdapter;
+ use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
+ use zeroclaw_config::schema::Config;
+@@ -473,6 +474,13 @@ impl Tool for CronAddTool {
+                     delivery,
+                     approved,
+                 )
++                .and_then(|job| {
++                    if let Some(binding) = ConversationBinding::of_current_turn(&self.agent_alias) {
++                        cron::set_job_conversation_binding(&self.config, &job.id, &binding)?;
++                        log_origin_recorded(&job.id, &binding);
++                    }
++                    Ok(job)
++                })
+             }
+             JobType::Agent => {
+                 let prompt = match args.get("prompt").and_then(serde_json::Value::as_str) {
+@@ -537,7 +545,14 @@ impl Tool for CronAddTool {
+                     Err(error) => return Ok(schedule_error_result(error)),
+                 };
+ 
+-                cron::add_agent_job(
++                // The conversation this call is served in, from state the
++                // serving surface scoped around the turn (a channel
++                // conversation or a gateway session); no tool argument can
++                // select it. Unlike upstream's `main`-only binding, every job
++                // remembers its origin so its result can go back there.
++                let conversation_binding = ConversationBinding::of_current_turn(&self.agent_alias);
++
++                cron::add_agent_job_bound(
+                     &self.config,
+                     &self.agent_alias,
+                     name,
+@@ -549,7 +564,13 @@ impl Tool for CronAddTool {
+                     delete_after_run,
+                     allowed_tools,
+                     uses_memory,
++                    conversation_binding.as_ref(),
+                 )
++                .inspect(|job| {
++                    if let Some(binding) = conversation_binding.as_ref() {
++                        log_origin_recorded(&job.id, binding);
++                    }
++                })
+             }
+         };
+ 
+@@ -568,6 +589,21 @@ impl Tool for CronAddTool {
+     }
+ }
+ 
++fn log_origin_recorded(job_id: &str, binding: &ConversationBinding) {
++    ::zeroclaw_log::record!(
++        INFO,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
++            ::serde_json::json!({
++                "job_id": job_id,
++                "surface": binding.surface.as_str(),
++                "route": binding.route,
++                "session_key": binding.key,
++            })
++        ),
++        "cron job remembers its origin conversation"
++    );
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -1465,4 +1501,120 @@ mod tests {
+             "at description should require explicit Z or offset: {at_description}"
+         );
+     }
++
++    fn active_conversation(
++        surface: zeroclaw_api::conversation_binding::ConversationSurface,
++        route: &str,
++        key: &str,
++        agent: &str,
++    ) -> Option<zeroclaw_api::conversation_binding::ActiveConversation> {
++        Some(zeroclaw_api::conversation_binding::ActiveConversation {
++            surface,
++            route: route.to_string(),
++            key: key.to_string(),
++            agent_alias: agent.to_string(),
++        })
++    }
++
++    /// Run `cron_add` as the surface serving `conversation` would and return
++    /// the binding stored for the job it created.
++    async fn origin_of_job_added_in(
++        cfg: &Arc<Config>,
++        conversation: Option<zeroclaw_api::conversation_binding::ActiveConversation>,
++        args: serde_json::Value,
++    ) -> Option<ConversationBinding> {
++        let tool = CronAddTool::new(cfg.clone(), test_security(cfg), TEST_AGENT);
++        let result = zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION
++            .scope(conversation, tool.execute(args))
++            .await
++            .unwrap();
++        assert!(result.success, "{:?}", result.error);
++        let jobs = cron::list_jobs(cfg).unwrap();
++        assert_eq!(jobs.len(), 1);
++        cron::job_conversation_binding(cfg, &jobs[0].id).unwrap()
++    }
++
++    fn reminder_args() -> serde_json::Value {
++        json!({
++            "schedule": { "kind": "cron", "expr": "*/5 * * * *" },
++            "job_type": "agent",
++            "prompt": "remind me to call Sam",
++        })
++    }
++
++    #[tokio::test]
++    async fn cron_origin_stored_from_gateway_ws_session() {
++        use zeroclaw_api::conversation_binding::ConversationSurface;
++        let tmp = TempDir::new().unwrap();
++        let cfg = test_config(&tmp).await;
++
++        let binding = origin_of_job_added_in(
++            &cfg,
++            active_conversation(ConversationSurface::Gateway, "ws", "gw_s1", TEST_AGENT),
++            reminder_args(),
++        )
++        .await;
++
++        assert_eq!(
++            binding,
++            Some(ConversationBinding {
++                surface: ConversationSurface::Gateway,
++                route: "ws".to_string(),
++                key: "gw_s1".to_string(),
++            })
++        );
++        let listed = serde_json::to_string(&cron::list_jobs(&cfg).unwrap()).unwrap();
++        assert!(!listed.contains("gw_s1"));
++    }
++
++    #[tokio::test]
++    async fn cron_origin_stored_from_channel_conversation() {
++        use zeroclaw_api::conversation_binding::ConversationSurface;
++        let tmp = TempDir::new().unwrap();
++        let cfg = test_config(&tmp).await;
++
++        let binding = origin_of_job_added_in(
++            &cfg,
++            active_conversation(
++                ConversationSurface::Channel,
++                "whatsapp.default",
++                "whatsapp_31600000000",
++                TEST_AGENT,
++            ),
++            reminder_args(),
++        )
++        .await;
++
++        assert_eq!(
++            binding.map(|b| (b.surface, b.route, b.key)),
++            Some((
++                ConversationSurface::Channel,
++                "whatsapp.default".to_string(),
++                "whatsapp_31600000000".to_string()
++            ))
++        );
++    }
++
++    #[tokio::test]
++    async fn cron_origin_not_stored_outside_a_conversation_or_for_another_agent() {
++        use zeroclaw_api::conversation_binding::ConversationSurface;
++        let tmp = TempDir::new().unwrap();
++        let cfg = test_config(&tmp).await;
++        assert_eq!(
++            origin_of_job_added_in(&cfg, None, reminder_args()).await,
++            None
++        );
++
++        let tmp = TempDir::new().unwrap();
++        let cfg = test_config(&tmp).await;
++        assert_eq!(
++            origin_of_job_added_in(
++                &cfg,
++                active_conversation(ConversationSurface::Gateway, "ws", "gw_s1", "other"),
++                reminder_args(),
++            )
++            .await,
++            None
++        );
++    }
+ }
+-- 
+2.56.1
+

@@ -22,7 +22,8 @@ Items
 1. Sticky context (pinned blocks: read_skill + repo_docs, AGENTS.md of touched ~/Source/<repo>). Then remove someclaw server/skills.ts.
 2. Resume killed turns + steers, ZeroClaw sole owner. Then remove someclaw cut-off-turn resend, inflight journal, steer carry-over; sync restart deferral.
 3. Small: dead turns at startup (via 0.9.0), truncate API, 429 reset headers to clients.
-5. Later: cron result to origin session, turn watchdog, cross-channel session (use the WhatsApp thread in someclaw without forking; replaces `<continued-from>`), outbox/scheduled/media-marker/handoff edge cases.
+5. Cron result to origin session, turn watchdog, cross-channel session (use the WhatsApp thread in someclaw without forking; replaces `<continued-from>`).
+6. Outbox/scheduled/media-marker/handoff (`POST /someclaw/send`): stay in someclaw, TEST ONLY vs 0013 resume + steer inbox (e.g. scheduled msg during resume landing twice). No cleanup script for old `<loaded-skill>`/`<cut-off-turn>` blocks in sessions.db (Rutger: no).
 
 Stays in someclaw: titles, pairing, search, drafts, archive, unread, previews, per-chat model (0001), ask_user routing (0003), attach (0004), holding sockets.
 
@@ -51,3 +52,4 @@ Progress log (autonomous run from 2026-11-29 'go': steps 1 someclaw cleanup ✓ 
 - 2026-11-30 05:29: WhatsApp kill test: turn 09fcfb18 (tel tot 5, sleep 30) running; restart via systemd-run +30s. After: check journal resume of 09fcfb18 attempt=1, reply arrives on WhatsApp, then merge zeroclaw-config #163.
 - 2026-11-30 05:33: WhatsApp kill test PASSED (turn 09fcfb18 resumed attempt 1, finished, reply on WA, journal cleared). zeroclaw-config #163 (drop restart defer) merged. Finding: channel turns persist full tool rounds in history (upstream, pre-0013; e.g. 'Zet mn pc aan' 2026-11-29) → violates no-tool-results rule; candidate patch. Remaining: item 5 (Rutger to choose).
 - 2026-11-30 05:40: correction: channel tool rounds in history = NOT upstream bug/patch: config `[runtime_profiles.unbounded] keep_tool_context_turns = 8` (since 2026-11-02 port); gateway WS ignores it. Fix: zeroclaw-config PR #164 sets 0, waiting for Rutger's merge ok (config.toml → 1 restart). Remaining: item 5 (Rutger to choose).
+- 2026-11-30 05:52: #164 merged (Rutger). Rutger: no cleanup script; edge cases test-only (item 6). Now: research + design item 5 (watchdog, cron-to-origin, cross-channel session), agree with Rutger before building.

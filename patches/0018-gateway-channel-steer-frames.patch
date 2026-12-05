@@ -1,0 +1,377 @@
+From f0841dabec007a5536430bc6b5e5825325e7fe46 Mon Sep 17 00:00:00 2001
+From: x <a@b>
+Date: Sat, 5 Dec 2026 18:06:20 +0000
+Subject: [PATCH] feat(gateway): show channel steering on sockets following the
+ session
+
+A message steered into a running channel turn (WhatsApp, or a web
+message) reached the turn but no gateway socket: someclaw only saw it once
+the turn ended and history reloaded.
+
+Now offer_steer reports it to the turn's view, which records frames on the
+channel turn's stream (ws_turn_watch, so `attach` replays them in place):
+- {"type":"steer","message_id","content","origin":"web"|"channel"} when
+  the running turn accepts it (queued in its steering inbox)
+- {"type":"steer_queued","next_turn":true,"message_id","content","origin"}
+  when it runs as its own next turn instead: refused (inbox full/closed),
+  or still untaken when the turn ends (emitted after the turn's last
+  event, before its terminal frame)
+
+`message_id` is the inbound id (`zcweb-...` = the `accepted` id of a web
+message); `content` the raw message text, as stored in history minus the
+channel timestamp prefix.
+---
+ .../src/orchestrator/cross_channel.rs         | 164 +++++++++++++++++-
+ .../src/orchestrator/turn_resume.rs           |  46 +++--
+ crates/zeroclaw-gateway/src/ws_channel.rs     |  33 ++++
+ 3 files changed, 221 insertions(+), 22 deletions(-)
+
+diff --git a/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs b/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs
+index a2565b2..37ad08f 100644
+--- a/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs
++++ b/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs
+@@ -60,6 +60,11 @@ pub trait ChannelTurnSink: Send + Sync {
+     /// failed | context_overflow; `reply` the delivered answer (done), `marker` the
+     /// history marker of a failure.
+     fn ended(&self, outcome: &str, reply: Option<&str>, marker: Option<&str>);
++    /// A message of this conversation offered to the running turn as
++    /// steering (`queued: false`, as it is accepted), or left to run as its
++    /// own next turn (`queued: true`: refused, or not taken before the turn
++    /// ended). `message_id` is the inbound message id (`zcweb-` for web).
++    fn steer(&self, message_id: &str, content: &str, web: bool, queued: bool);
+     /// Where `ask_user` and approvals of a web turn go.
+     fn ask_channel(&self) -> Option<Arc<dyn Channel>>;
+ }
+@@ -240,8 +245,27 @@ struct ViewState {
+     web: bool,
+     sink: Arc<dyn ChannelTurnSink>,
+     reply: Mutex<Option<String>>,
+-    end_tx: Mutex<Option<oneshot::Sender<(String, Option<String>, Option<String>)>>>,
++    end_tx: Mutex<Option<oneshot::Sender<ViewEnd>>>,
+     ended: AtomicBool,
++    /// Steering offered to this turn; checked under this lock against `ended`.
++    steers: Mutex<Vec<OfferedSteer>>,
++}
++
++/// A message offered to a running turn as steering.
++struct OfferedSteer {
++    message_id: String,
++    content: String,
++    web: bool,
++    /// Set by the turn when it takes the message.
++    taken: Arc<AtomicBool>,
++}
++
++/// How a viewed turn ended, plus the steering it never took.
++struct ViewEnd {
++    outcome: String,
++    reply: Option<String>,
++    marker: Option<String>,
++    untaken: Vec<OfferedSteer>,
+ }
+ 
+ /// A channel turn as the gateway sees it; dropping it ends the view (as
+@@ -306,13 +330,14 @@ fn open_view(
+         reply: Mutex::new(None),
+         end_tx: Mutex::new(Some(end_tx)),
+         ended: AtomicBool::new(false),
++        steers: Mutex::default(),
+     });
+     lock(&VIEWS).insert(session_key.to_string(), Arc::clone(&state));
+     // Events keep their order; the outcome comes after every event the turn
+     // sent before it ended.
+     zeroclaw_spawn::spawn!(async move {
+         let mut end_rx = end_rx;
+-        let (outcome, reply, marker) = loop {
++        let end = loop {
+             tokio::select! {
+                 biased;
+                 event = events_rx.recv() => match event {
+@@ -331,7 +356,11 @@ fn open_view(
+         while let Ok(event) = events_rx.try_recv() {
+             sink.event(event);
+         }
+-        sink.ended(&outcome, reply.as_deref(), marker.as_deref());
++        // Not taken: the queued copy runs as the next turn.
++        for steer in &end.untaken {
++            sink.steer(&steer.message_id, &steer.content, steer.web, true);
++        }
++        sink.ended(&end.outcome, end.reply.as_deref(), end.marker.as_deref());
+     });
+     ::zeroclaw_log::record!(
+         INFO,
+@@ -390,11 +419,91 @@ fn end_view(state: &ViewState, outcome: &str, marker: Option<&str>) {
+         // not repeated as a notice.
+         lock(&DELIVERED).insert(state.message_id.clone());
+     }
++    // `ended` is set: no steer joins the list after this.
++    let untaken: Vec<OfferedSteer> = lock(&state.steers)
++        .drain(..)
++        .filter(|steer| !steer.taken.load(Ordering::SeqCst))
++        .collect();
++    if !untaken.is_empty() {
++        ::zeroclaw_log::record!(
++            DEBUG,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                .with_attrs(::serde_json::json!({"untaken": untaken.len(), "outcome": outcome})),
++            "turn ended before taking offered steering; reported queued to gateway sockets"
++        );
++    }
+     if let Some(end_tx) = lock(&state.end_tx).take() {
+-        let _ = end_tx.send((outcome.to_string(), reply, marker.map(str::to_string)));
++        let _ = end_tx.send(ViewEnd {
++            outcome: outcome.to_string(),
++            reply,
++            marker: marker.map(str::to_string),
++            untaken,
++        });
+     }
+ }
+ 
++/// A message offered to the running turn on `session_key` as steering
++/// (`taken` flips once the turn takes it): shown on the gateway sockets now;
++/// still untaken when the turn ends, it is reported queued.
++pub(super) fn steer_offered(session_key: &str, msg: &ChannelMessage, taken: Arc<AtomicBool>) {
++    let Some(view) = view(session_key) else {
++        return;
++    };
++    let web = is_web_message(msg);
++    // Held while recording, so the end's queued report comes after this.
++    let mut steers = lock(&view.steers);
++    if view.ended.load(Ordering::SeqCst) {
++        ::zeroclaw_log::record!(
++            DEBUG,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
++                .with_attrs(::serde_json::json!({"session_key": session_key})),
++            "steering offered after the viewed turn ended; not shown, it runs as its own turn"
++        );
++        return;
++    }
++    view.sink.steer(&msg.id, &msg.content, web, false);
++    steers.push(OfferedSteer {
++        message_id: msg.id.clone(),
++        content: msg.content.clone(),
++        web,
++        taken,
++    });
++    ::zeroclaw_log::record!(
++        DEBUG,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Dispatch).with_attrs(
++            ::serde_json::json!({
++                "session_key": session_key,
++                "origin": if web { "web" } else { "channel" },
++            })
++        ),
++        "steering shown to gateway sockets"
++    );
++}
++
++/// A message the running turn on `session_key` refused as steering (queue
++/// full or closed): shown on the gateway sockets as queued for its own turn.
++pub(super) fn steer_refused(session_key: &str, msg: &ChannelMessage) {
++    let Some(view) = view(session_key) else {
++        return;
++    };
++    let _steers = lock(&view.steers);
++    if view.ended.load(Ordering::SeqCst) {
++        return;
++    }
++    let web = is_web_message(msg);
++    view.sink.steer(&msg.id, &msg.content, web, true);
++    ::zeroclaw_log::record!(
++        DEBUG,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip).with_attrs(
++            ::serde_json::json!({
++                "session_key": session_key,
++                "origin": if web { "web" } else { "channel" },
++            })
++        ),
++        "refused steering shown to gateway sockets as queued"
++    );
++}
++
+ fn view(session_key: &str) -> Option<Arc<ViewState>> {
+     lock(&VIEWS).get(session_key).cloned()
+ }
+@@ -688,6 +797,9 @@ mod tests {
+         fn ended(&self, outcome: &str, reply: Option<&str>, _marker: Option<&str>) {
+             lock(&self.0).push(format!("ended:{outcome}:{}", reply.unwrap_or("")));
+         }
++        fn steer(&self, message_id: &str, content: &str, web: bool, queued: bool) {
++            lock(&self.0).push(format!("steer:{message_id}:{content}:{web}:{queued}"));
++        }
+         fn ask_channel(&self) -> Option<Arc<dyn Channel>> {
+             None
+         }
+@@ -740,6 +852,50 @@ mod tests {
+         lock(&DELIVERED).remove(&msg.id);
+     }
+ 
++    #[tokio::test]
++    async fn cross_channel_turn_view_shows_steering_then_untaken_as_queued() {
++        let log = Arc::new(SinkLog::default());
++        let hooks = TestHooks(log.clone(), Mutex::default());
++        let key = "cross_channel_steer_view_key";
++        let mut first = web_message(&route(), "start").unwrap();
++        first.id = "wamid-first".into();
++        let view = open_view(&hooks, key, &first, None, &CancellationToken::new());
++        let mut taken_msg = first.clone();
++        taken_msg.id = "wamid-taken".into();
++        taken_msg.content = "also this".into();
++        let taken = Arc::new(AtomicBool::new(false));
++        steer_offered(key, &taken_msg, Arc::clone(&taken));
++        let mut late = first.clone();
++        late.id = format!("{WEB_MESSAGE_ID_PREFIX}late");
++        late.content = "too late".into();
++        steer_offered(key, &late, Arc::new(AtomicBool::new(false)));
++        let mut refused = first.clone();
++        refused.id = "wamid-refused".into();
++        refused.content = "full".into();
++        steer_refused(key, &refused);
++        taken.store(true, Ordering::SeqCst);
++        turn_ended(key, "done", None);
++        // After the end: neither shown nor reported.
++        steer_offered(key, &taken_msg, Arc::new(AtomicBool::new(false)));
++        drop(view);
++        for _ in 0..100 {
++            if lock(&log.0).iter().any(|line| line.starts_with("ended:")) {
++                break;
++            }
++            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
++        }
++        assert_eq!(
++            lock(&log.0).as_slice(),
++            [
++                "steer:wamid-taken:also this:false:false",
++                "steer:zcweb-late:too late:true:false",
++                "steer:wamid-refused:full:false:true",
++                "steer:zcweb-late:too late:true:true",
++                "ended:done:",
++            ]
++        );
++    }
++
+     #[tokio::test]
+     async fn cross_channel_web_turn_reply_is_not_sent_to_the_channel() {
+         let inner = Arc::new(Recording::default());
+diff --git a/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs b/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
+index 39814ee..8cb6199 100644
+--- a/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
++++ b/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
+@@ -14,8 +14,8 @@ use super::{
+     interrupt_on_new_message_enabled, timestamped_channel_user_history_content,
+ };
+ use std::collections::{HashMap, HashSet};
+-use std::sync::atomic::{AtomicU64, Ordering};
+-use std::sync::{LazyLock, Mutex, PoisonError};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+ use zeroclaw_api::channel::{ChannelConversationScope, ChannelMessage};
+ use zeroclaw_providers::ChatMessage;
+ use zeroclaw_runtime::agent::turn_journal::{Origin, TurnJournal};
+@@ -116,9 +116,14 @@ pub(super) fn offer_steer(
+     };
+     let claim = steered_key(lane_key, delivery_id);
+     let text = timestamped_channel_user_history_content(msg, WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL);
++    // Gateway sockets on the session see the steer (cross_channel::steer_offered).
++    let taken = Arc::new(AtomicBool::new(false));
++    let taken_by_turn = Arc::clone(&taken);
++    let view_key = super::runtime_conversation_history_key(ctx, msg);
+     let input = SteeringInput::with_admission(
+         text,
+         Box::new(move || {
++            taken_by_turn.store(true, Ordering::SeqCst);
+             STEERED
+                 .lock()
+                 .unwrap_or_else(PoisonError::into_inner)
+@@ -133,22 +138,27 @@ pub(super) fn offer_steer(
+     )
+     .with_ingress(channel_ingress_context(msg));
+     match sender.try_send(input) {
+-        Ok(()) => ::zeroclaw_log::record!(
+-            DEBUG,
+-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Dispatch)
+-                .with_attrs(::serde_json::json!({"conversation": lane_key})),
+-            "channel message offered to the running turn as steering"
+-        ),
+-        Err(error) => ::zeroclaw_log::record!(
+-            DEBUG,
+-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip).with_attrs(
+-                ::serde_json::json!({
+-                    "conversation": lane_key,
+-                    "reason": error.to_string(),
+-                })
+-            ),
+-            "channel message not offered as steering; it runs as its own turn"
+-        ),
++        Ok(()) => {
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Dispatch)
++                    .with_attrs(::serde_json::json!({"conversation": lane_key})),
++                "channel message offered to the running turn as steering"
++            );
++            super::cross_channel::steer_offered(&view_key, msg, taken);
++        }
++        Err(error) => {
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
++                    .with_attrs(::serde_json::json!({
++                        "conversation": lane_key,
++                        "reason": error.to_string(),
++                    })),
++                "channel message not offered as steering; it runs as its own turn"
++            );
++            super::cross_channel::steer_refused(&view_key, msg);
++        }
+     }
+ }
+ 
+diff --git a/crates/zeroclaw-gateway/src/ws_channel.rs b/crates/zeroclaw-gateway/src/ws_channel.rs
+index fffbb2e..feb8a62 100644
+--- a/crates/zeroclaw-gateway/src/ws_channel.rs
++++ b/crates/zeroclaw-gateway/src/ws_channel.rs
+@@ -447,6 +447,39 @@ impl ChannelTurnSink for GatewayTurnSink {
+         self.record(&json!({"type": "channel_notice", "content": text}));
+     }
+ 
++    fn steer(&self, message_id: &str, content: &str, web: bool, queued: bool) {
++        let origin = if web { "web" } else { "channel" };
++        let frame = if queued {
++            json!({
++                "type": "steer_queued",
++                "next_turn": true,
++                "message_id": message_id,
++                "content": content,
++                "origin": origin,
++            })
++        } else {
++            json!({
++                "type": "steer",
++                "message_id": message_id,
++                "content": content,
++                "origin": origin,
++            })
++        };
++        self.record(&frame);
++        ::zeroclaw_log::record!(
++            DEBUG,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
++                json!({
++                    "session_key": self.session_key,
++                    "turn_id": self.turn_id,
++                    "origin": origin,
++                    "queued": queued,
++                })
++            ),
++            "channel turn steering recorded for gateway sockets"
++        );
++    }
++
+     fn ended(&self, outcome: &str, reply: Option<&str>, marker: Option<&str>) {
+         let streamed = self.text.lock().clone();
+         self.record(&terminal_frame(outcome, reply, marker, &streamed));
+-- 
+2.56.1
+

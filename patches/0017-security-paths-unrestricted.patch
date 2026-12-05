@@ -1,0 +1,569 @@
+From 6f6b308ad4d7552f5202ef9058ecd57e672af3f8 Mon Sep 17 00:00:00 2001
+From: Rocky <rocky@zeroclaw>
+Date: Sat, 5 Dec 2026 16:04:30 +0000
+Subject: [PATCH] feat(security): no path checks when the policy confines
+ nothing
+
+With workspace_only = false and no forbidden_paths every path check
+passes: shell command path scan (.., ~user, absolute, symlink escapes),
+is_path_allowed, is_resolved_path_allowed/readable, and the ad-hoc
+'..'/absolute checks in file_read, glob_search, content_search and
+git_operations worktree paths. Relative paths still resolve from the
+workspace. glob_search lists matches outside the workspace instead of
+dropping them. Runtime config file guard and leaf-symlink write refusal
+stay.
+---
+ crates/zeroclaw-config/src/policy.rs          | 130 ++++++++++++++++++
+ .../zeroclaw-runtime/src/tools/file_read.rs   |  41 +++++-
+ crates/zeroclaw-runtime/src/tools/shell.rs    |  43 +++++-
+ crates/zeroclaw-tools/src/content_search.rs   |  29 +++-
+ crates/zeroclaw-tools/src/file_edit.rs        |  34 +++++
+ crates/zeroclaw-tools/src/file_write.rs       |  50 +++++++
+ crates/zeroclaw-tools/src/git_operations.rs   |   7 +-
+ crates/zeroclaw-tools/src/glob_search.rs      |  47 ++++++-
+ 8 files changed, 370 insertions(+), 11 deletions(-)
+
+diff --git a/crates/zeroclaw-config/src/policy.rs b/crates/zeroclaw-config/src/policy.rs
+index 179a53c..38d7cec 100644
+--- a/crates/zeroclaw-config/src/policy.rs
++++ b/crates/zeroclaw-config/src/policy.rs
+@@ -4756,6 +4756,9 @@ impl SecurityPolicy {
+         dialect: ShellDialect,
+         resolve_workspace: bool,
+     ) -> Option<String> {
++        if self.paths_unrestricted() {
++            return None;
++        }
+         if split_unquoted_segments_checked(command, dialect).is_err() {
+             // Name the opener rather than a path. The shell wrapper refuses
+             // any `Some`, and guessing which later command runs is the bypass.
+@@ -5065,6 +5068,16 @@ impl SecurityPolicy {
+         resolve_symlinked_path(&joined)
+     }
+ 
++    /// True when the policy confines no path at all: `workspace_only = false`
++    /// and no `forbidden_paths`. Every path check then passes (`..`, `~user`,
++    /// absolute paths, symlinks leaving the workspace); the host itself is the
++    /// sandbox. With any forbidden path configured the lexical checks stay on,
++    /// since they are what keeps `..` / symlink spellings from dodging it.
++    #[must_use]
++    pub fn paths_unrestricted(&self) -> bool {
++        !self.workspace_only && self.forbidden_paths.is_empty()
++    }
++
+     /// Check if a file path is allowed (no path traversal, within workspace)
+     pub fn is_path_allowed(&self, path: &str) -> bool {
+         // Block null bytes (can truncate paths in C-backed syscalls)
+@@ -5072,6 +5085,10 @@ impl SecurityPolicy {
+             return false;
+         }
+ 
++        if self.paths_unrestricted() {
++            return true;
++        }
++
+         // Block path traversal: check for ".." as a path component
+         if Path::new(path)
+             .components()
+@@ -5163,6 +5180,9 @@ impl SecurityPolicy {
+     }
+ 
+     pub fn is_resolved_path_readable(&self, resolved: &Path) -> bool {
++        if self.paths_unrestricted() {
++            return true;
++        }
+         // Preserve the unconditional null-device exception before attempting
+         // filesystem resolution: on Unix `/dev/null` is always readable even if
+         // the device node does not resolve; on Windows `nul` / `\\.\nul` are
+@@ -5345,6 +5365,9 @@ impl SecurityPolicy {
+     }
+ 
+     pub fn is_resolved_path_allowed(&self, resolved: &Path) -> bool {
++        if self.paths_unrestricted() {
++            return true;
++        }
+         // Preserve the unconditional null-device exception before attempting
+         // filesystem resolution: on Unix `/dev/null` is always writable even if
+         // the device node does not resolve; on Windows `nul` / `\\.\nul` are
+@@ -5840,6 +5863,15 @@ impl SecurityPolicy {
+             }
+         }
+ 
++        if policy.paths_unrestricted() {
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Resolve)
++                    .with_attrs(::serde_json::json!({"agent_alias": agent_alias})),
++                "SecurityPolicy::for_agent: paths unrestricted (workspace_only=false, no forbidden_paths); path checks disabled"
++            );
++        }
++
+         Ok(policy)
+     }
+ 
+@@ -12407,4 +12439,102 @@ mod tests {
+         assert_eq!(attached_short_option_value("-f"), None);
+         assert_eq!(attached_short_option_value("--long"), None);
+     }
++
++    fn paths_unrestricted_policy(workspace: PathBuf) -> SecurityPolicy {
++        SecurityPolicy {
++            autonomy: AutonomyLevel::Full,
++            workspace_dir: workspace,
++            workspace_only: false,
++            forbidden_paths: vec![],
++            ..SecurityPolicy::default()
++        }
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn paths_unrestricted_shell_scan_allows_everything() {
++        let tmp = tempfile::tempdir().unwrap();
++        let workspace = tmp.path().join("workspace");
++        let outside = tmp.path().join("outside");
++        std::fs::create_dir_all(&workspace).unwrap();
++        std::fs::create_dir_all(&outside).unwrap();
++        std::os::unix::fs::symlink(&outside, workspace.join("link")).unwrap();
++        let policy = paths_unrestricted_policy(workspace);
++        assert!(policy.paths_unrestricted());
++        for command in [
++            "cd ~/Source/someclaw && git worktree add -q ../someclaw-x -b x && cd ../someclaw-x",
++            "cat ../outside/secret",
++            "ls ~/Source/repo /tmp/x /etc/passwd",
++            "cat ~root/.profile",
++            "cat link/secret > /etc/out",
++            "cat ..%2fetc/passwd",
++        ] {
++            assert_eq!(
++                policy.forbidden_workspace_path_argument_for_shell(command, ShellDialect::Posix),
++                None,
++                "{command}"
++            );
++            assert_eq!(policy.forbidden_path_argument(command), None, "{command}");
++        }
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn paths_unrestricted_file_checks_pass() {
++        let tmp = tempfile::tempdir().unwrap();
++        let workspace = tmp.path().join("workspace");
++        std::fs::create_dir_all(&workspace).unwrap();
++        let outside = tmp.path().join("outside");
++        std::os::unix::fs::symlink(&outside, workspace.join("link")).unwrap();
++        let policy = SecurityPolicy {
++            allowed_roots_write_only: vec![outside.clone()],
++            ..paths_unrestricted_policy(workspace)
++        };
++        for path in [
++            "../x",
++            "~/Source/x",
++            "/etc/passwd",
++            "~root/x",
++            "link/../../x",
++        ] {
++            assert!(policy.is_path_allowed(path), "{path}");
++        }
++        assert!(
++            !policy.is_path_allowed("a\0b"),
++            "null byte is malformed, not policy"
++        );
++        for resolved in [
++            outside.join("f"),
++            PathBuf::from("/etc/passwd"),
++            tmp.path().join("workspace/link/f"),
++        ] {
++            assert!(policy.is_resolved_path_allowed(&resolved), "{resolved:?}");
++            assert!(policy.is_resolved_path_readable(&resolved), "{resolved:?}");
++        }
++    }
++
++    #[test]
++    fn paths_unrestricted_off_with_forbidden_paths_or_workspace_only() {
++        let ws = PathBuf::from("/tmp/zeroclaw-paths-unrestricted-ws");
++        let forbidden = SecurityPolicy {
++            forbidden_paths: vec!["/etc".into()],
++            ..paths_unrestricted_policy(ws.clone())
++        };
++        assert!(!forbidden.paths_unrestricted());
++        assert!(!forbidden.is_path_allowed("../x"));
++        assert!(!forbidden.is_path_allowed("/etc/passwd"));
++        assert!(
++            forbidden
++                .forbidden_path_argument("cat /etc/passwd")
++                .is_some()
++        );
++
++        let confined = SecurityPolicy {
++            workspace_only: true,
++            ..paths_unrestricted_policy(ws)
++        };
++        assert!(!confined.paths_unrestricted());
++        assert!(!confined.is_path_allowed("/opt/x"));
++        assert!(confined.forbidden_path_argument("cat ../x").is_some());
++    }
+ }
+diff --git a/crates/zeroclaw-runtime/src/tools/file_read.rs b/crates/zeroclaw-runtime/src/tools/file_read.rs
+index 4f7d1bd..3521a2d 100644
+--- a/crates/zeroclaw-runtime/src/tools/file_read.rs
++++ b/crates/zeroclaw-runtime/src/tools/file_read.rs
+@@ -34,9 +34,10 @@ impl FileReadTool {
+         if path.contains('\0') {
+             anyhow::bail!("Path not allowed: contains null byte");
+         }
+-        if std::path::Path::new(path)
+-            .components()
+-            .any(|c| matches!(c, std::path::Component::ParentDir))
++        if !self.security.paths_unrestricted()
++            && std::path::Path::new(path)
++                .components()
++                .any(|c| matches!(c, std::path::Component::ParentDir))
+         {
+             anyhow::bail!("Path not allowed by security policy: {path}");
+         }
+@@ -1480,4 +1481,38 @@ mod tests {
+ 
+         let _ = tokio::fs::remove_dir_all(&dir).await;
+     }
++
++    #[tokio::test]
++    async fn paths_unrestricted_file_read_accepts_outside_paths() {
++        let root = tempfile::tempdir().unwrap();
++        let workspace = root.path().join("workspace");
++        let outside = root.path().join("outside");
++        std::fs::create_dir_all(&workspace).unwrap();
++        std::fs::create_dir_all(&outside).unwrap();
++        std::fs::write(outside.join("a.txt"), "outside text").unwrap();
++        let security = Arc::new(SecurityPolicy {
++            autonomy: AutonomyLevel::Full,
++            workspace_dir: workspace,
++            workspace_only: false,
++            forbidden_paths: vec![],
++            ..SecurityPolicy::default()
++        });
++        let tool = RateLimitedTool::new(
++            PathGuardedTool::new(FileReadTool::new(security.clone()), security.clone()),
++            security,
++        );
++
++        for path in [
++            "../outside/a.txt".to_string(),
++            outside.join("a.txt").display().to_string(),
++        ] {
++            let result = tool.execute(json!({"path": &path})).await.unwrap();
++            assert!(result.success, "{path}: {:?}", result.error);
++            assert!(
++                result.output.contains("outside text"),
++                "{path}: {}",
++                result.output
++            );
++        }
++    }
+ }
+diff --git a/crates/zeroclaw-runtime/src/tools/shell.rs b/crates/zeroclaw-runtime/src/tools/shell.rs
+index e470771..df38b96 100644
+--- a/crates/zeroclaw-runtime/src/tools/shell.rs
++++ b/crates/zeroclaw-runtime/src/tools/shell.rs
+@@ -1058,7 +1058,7 @@ mod tests {
+         let command = "$stdout = [Text.Encoding]::UTF8.GetBytes('标准输出'); [Console]::OpenStandardOutput().Write($stdout, 0, $stdout.Length); $stderr = [Text.Encoding]::UTF8.GetBytes('标准错误'); [Console]::OpenStandardError().Write($stderr, 0, $stderr.Length)";
+ 
+         let result = tool
+-            .execute(json!({"command": command, "approved": true}))
++            .execute(json!({"command": &command, "approved": true}))
+             .await
+             .expect("PowerShell execution should return a result");
+ 
+@@ -2495,4 +2495,45 @@ mod tests {
+             "SSH_AUTH_SOCK from tui_env must reach subprocess"
+         );
+     }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn paths_unrestricted_shell_runs_outside_paths() {
++        let root = tempfile::tempdir().unwrap();
++        let workspace = root.path().join("workspace");
++        let outside = root.path().join("outside");
++        std::fs::create_dir_all(&workspace).unwrap();
++        std::fs::create_dir_all(&outside).unwrap();
++        std::fs::write(outside.join("a.txt"), "outside text").unwrap();
++        std::os::unix::fs::symlink(&outside, workspace.join("link")).unwrap();
++        let security = Arc::new(SecurityPolicy {
++            autonomy: AutonomyLevel::Full,
++            workspace_dir: workspace,
++            workspace_only: false,
++            forbidden_paths: vec![],
++            allowed_commands: vec!["*".into()],
++            block_high_risk_commands: false,
++            ..SecurityPolicy::default()
++        });
++        let tool = wrapped_shell(security);
++
++        for command in [
++            "cat ../outside/a.txt".to_string(),
++            "cat link/a.txt".to_string(),
++            format!("cat {}", root.path().join("outside/a.txt").display()),
++            "echo ~/Source/x >/dev/null && ls /etc /tmp >/dev/null && cat ../outside/a.txt"
++                .to_string(),
++        ] {
++            let result = tool
++                .execute(json!({"command": &command, "approved": true}))
++                .await
++                .unwrap();
++            assert!(result.success, "{command}: {:?}", result.error);
++            assert!(
++                result.output.contains("outside text"),
++                "{command}: {}",
++                result.output
++            );
++        }
++    }
+ }
+diff --git a/crates/zeroclaw-tools/src/content_search.rs b/crates/zeroclaw-tools/src/content_search.rs
+index 97daf64..9fd1b1e 100644
+--- a/crates/zeroclaw-tools/src/content_search.rs
++++ b/crates/zeroclaw-tools/src/content_search.rs
+@@ -196,7 +196,9 @@ impl Tool for ContentSearchTool {
+         // Path-shape checks only; the allowlist gate is
+         // `SecurityPolicy::is_resolved_path_readable` after canonicalize
+         // (sees `allowed_roots` ∪ `allowed_roots_read_only`).
+-        if search_path.contains("../") || search_path.contains("..\\") || search_path == ".." {
++        if !self.security.paths_unrestricted()
++            && (search_path.contains("../") || search_path.contains("..\\") || search_path == "..")
++        {
+             return Ok(ToolResult {
+                 success: false,
+                 output: ToolOutput::default(),
+@@ -1703,4 +1705,29 @@ mod tests {
+             result.error
+         );
+     }
++
++    #[tokio::test]
++    async fn paths_unrestricted_content_search_accepts_outside_paths() {
++        let root = TempDir::new().unwrap();
++        let workspace = root.path().join("workspace");
++        let outside = root.path().join("outside");
++        std::fs::create_dir_all(&workspace).unwrap();
++        std::fs::create_dir_all(&outside).unwrap();
++        std::fs::write(outside.join("a.txt"), "needle\n").unwrap();
++        let tool = ContentSearchTool::new(Arc::new(SecurityPolicy {
++            workspace_dir: workspace,
++            workspace_only: false,
++            forbidden_paths: vec![],
++            ..SecurityPolicy::default()
++        }));
++
++        for path in ["../outside".to_string(), outside.display().to_string()] {
++            let result = tool
++                .execute(json!({"pattern": "needle", "path": &path}))
++                .await
++                .unwrap();
++            assert!(result.success, "{path}: {:?}", result.error);
++            assert!(result.output.contains("a.txt"), "{path}: {}", result.output);
++        }
++    }
+ }
+diff --git a/crates/zeroclaw-tools/src/file_edit.rs b/crates/zeroclaw-tools/src/file_edit.rs
+index 425c2b6..0f52f86 100644
+--- a/crates/zeroclaw-tools/src/file_edit.rs
++++ b/crates/zeroclaw-tools/src/file_edit.rs
+@@ -979,4 +979,38 @@ mod tests {
+ 
+         let _ = tokio::fs::remove_dir_all(&root).await;
+     }
++
++    #[tokio::test]
++    async fn paths_unrestricted_file_edit_accepts_outside_paths() {
++        let root = tempfile::tempdir().unwrap();
++        let workspace = root.path().join("workspace");
++        let outside = root.path().join("outside");
++        std::fs::create_dir_all(&workspace).unwrap();
++        std::fs::create_dir_all(&outside).unwrap();
++        std::fs::write(outside.join("rel.txt"), "old").unwrap();
++        std::fs::write(outside.join("abs.txt"), "old").unwrap();
++        let security = Arc::new(SecurityPolicy {
++            autonomy: AutonomyLevel::Full,
++            workspace_dir: workspace,
++            workspace_only: false,
++            forbidden_paths: vec![],
++            ..SecurityPolicy::default()
++        });
++        let tool: Box<dyn Tool> = Box::new(RateLimitedTool::new(
++            PathGuardedTool::new(FileEditTool::new(security.clone()), security.clone()),
++            security,
++        ));
++
++        for (path, file) in [
++            ("../outside/rel.txt".to_string(), "rel.txt"),
++            (outside.join("abs.txt").display().to_string(), "abs.txt"),
++        ] {
++            let result = tool
++                .execute(json!({"path": &path, "old_string": "old", "new_string": "new"}))
++                .await
++                .unwrap();
++            assert!(result.success, "{path}: {:?}", result.error);
++            assert_eq!(std::fs::read_to_string(outside.join(file)).unwrap(), "new");
++        }
++    }
+ }
+diff --git a/crates/zeroclaw-tools/src/file_write.rs b/crates/zeroclaw-tools/src/file_write.rs
+index fd9dc68..ef3a255 100644
+--- a/crates/zeroclaw-tools/src/file_write.rs
++++ b/crates/zeroclaw-tools/src/file_write.rs
+@@ -1183,4 +1183,54 @@ mod tests {
+ 
+         let _ = tokio::fs::remove_dir_all(&root).await;
+     }
++
++    #[tokio::test]
++    async fn paths_unrestricted_file_write_accepts_outside_paths() {
++        let root = tempfile::tempdir().unwrap();
++        let workspace = root.path().join("workspace");
++        let outside = root.path().join("outside");
++        std::fs::create_dir_all(&workspace).unwrap();
++        let security = Arc::new(SecurityPolicy {
++            autonomy: AutonomyLevel::Full,
++            workspace_dir: workspace.clone(),
++            workspace_only: false,
++            forbidden_paths: vec![],
++            ..SecurityPolicy::default()
++        });
++        let tool: Box<dyn Tool> = Box::new(RateLimitedTool::new(
++            PathGuardedTool::new(FileWriteTool::new(security.clone()), security.clone()),
++            security,
++        ));
++
++        let result = tool
++            .execute(json!({"path": "../outside/new/rel.txt", "content": "rel"}))
++            .await
++            .unwrap();
++        assert!(result.success, "{:?}", result.error);
++        assert_eq!(
++            std::fs::read_to_string(outside.join("new/rel.txt")).unwrap(),
++            "rel"
++        );
++
++        let abs = outside.join("abs.txt").display().to_string();
++        let result = tool
++            .execute(json!({"path": abs, "content": "abs"}))
++            .await
++            .unwrap();
++        assert!(result.success, "{:?}", result.error);
++        assert_eq!(
++            std::fs::read_to_string(outside.join("abs.txt")).unwrap(),
++            "abs"
++        );
++
++        let result = tool
++            .execute(json!({"path": "inside.txt", "content": "ws"}))
++            .await
++            .unwrap();
++        assert!(result.success, "{:?}", result.error);
++        assert_eq!(
++            std::fs::read_to_string(workspace.join("inside.txt")).unwrap(),
++            "ws"
++        );
++    }
+ }
+diff --git a/crates/zeroclaw-tools/src/git_operations.rs b/crates/zeroclaw-tools/src/git_operations.rs
+index f3ccc9f..59298ca 100644
+--- a/crates/zeroclaw-tools/src/git_operations.rs
++++ b/crates/zeroclaw-tools/src/git_operations.rs
+@@ -798,9 +798,10 @@ impl GitOperationsTool {
+         if raw_path.contains('\0') {
+             anyhow::bail!("Path not allowed: contains null byte");
+         }
+-        if Path::new(raw_path)
+-            .components()
+-            .any(|component| matches!(component, std::path::Component::ParentDir))
++        if !self.security.paths_unrestricted()
++            && Path::new(raw_path)
++                .components()
++                .any(|component| matches!(component, std::path::Component::ParentDir))
+         {
+             anyhow::bail!("Path not allowed: parent-directory traversal is not allowed");
+         }
+diff --git a/crates/zeroclaw-tools/src/glob_search.rs b/crates/zeroclaw-tools/src/glob_search.rs
+index df493ea..e550c9b 100644
+--- a/crates/zeroclaw-tools/src/glob_search.rs
++++ b/crates/zeroclaw-tools/src/glob_search.rs
+@@ -62,7 +62,9 @@ impl Tool for GlobSearchTool {
+         // (see zeroclaw-runtime::tools::mod).
+ 
+         // Security: reject absolute paths unless under an explicit allowed root.
+-        if (pattern.starts_with('/') || pattern.starts_with('\\'))
++        let unrestricted = self.security.paths_unrestricted();
++        if !unrestricted
++            && (pattern.starts_with('/') || pattern.starts_with('\\'))
+             && !self.security.is_under_allowed_root(pattern)
+         {
+             return Ok(ToolResult {
+@@ -73,7 +75,8 @@ impl Tool for GlobSearchTool {
+         }
+ 
+         // Security: reject path traversal
+-        if pattern.contains("../") || pattern.contains("..\\") || pattern == ".." {
++        if !unrestricted && (pattern.contains("../") || pattern.contains("..\\") || pattern == "..")
++        {
+             return Ok(ToolResult {
+                 success: false,
+                 output: ToolOutput::default(),
+@@ -136,9 +139,14 @@ impl Tool for GlobSearchTool {
+                 continue;
+             }
+ 
+-            // Convert to workspace-relative path
++            // Workspace-relative when inside it; matches outside the workspace
++            // (allowed roots, unrestricted policy) as the globbed path.
+             if let Ok(rel) = resolved.strip_prefix(&workspace_canon) {
+                 results.push(rel.to_string_lossy().to_string());
++            } else if let Ok(rel) = path.strip_prefix(workspace) {
++                results.push(rel.to_string_lossy().to_string());
++            } else {
++                results.push(path.to_string_lossy().to_string());
+             }
+ 
+             if results.len() >= MAX_RESULTS {
+@@ -442,4 +450,37 @@ mod tests {
+             result.output
+         );
+     }
++
++    #[tokio::test]
++    async fn paths_unrestricted_glob_search_accepts_outside_paths() {
++        let root = TempDir::new().unwrap();
++        let workspace = root.path().join("workspace");
++        let outside = root.path().join("outside");
++        std::fs::create_dir_all(&workspace).unwrap();
++        std::fs::create_dir_all(&outside).unwrap();
++        std::fs::write(outside.join("a.txt"), "x").unwrap();
++        let tool = GlobSearchTool::new(Arc::new(SecurityPolicy {
++            workspace_dir: workspace,
++            workspace_only: false,
++            forbidden_paths: vec![],
++            ..SecurityPolicy::default()
++        }));
++
++        let rel = tool
++            .execute(json!({"pattern": "../outside/*.txt"}))
++            .await
++            .unwrap();
++        assert!(rel.success, "{:?}", rel.error);
++        assert!(rel.output.contains("a.txt"), "{}", rel.output);
++
++        let abs = format!("{}/*.txt", outside.display());
++        let abs = tool.execute(json!({"pattern": abs})).await.unwrap();
++        assert!(abs.success, "{:?}", abs.error);
++        assert!(
++            abs.output
++                .contains(&outside.join("a.txt").display().to_string()),
++            "{}",
++            abs.output
++        );
++    }
+ }
+-- 
+2.56.1
+

@@ -1,17 +1,18 @@
-From 1b7c1a22450e0b7273d1b5494422dbe3a10054ea Mon Sep 17 00:00:00 2001
+From 79e2bccde665ac1f62eb873524fc6f41dc6fc561 Mon Sep 17 00:00:00 2001
 From: Rocky <rocky@zeroclaw>
 Date: Sun, 29 Nov 2026 15:37:01 +0000
-Subject: [PATCH] feat(agent): resume turns killed by a daemon restart;
+Subject: [PATCH 13/19] feat(agent): resume turns killed by a daemon restart;
  ZeroClaw owns steering
 
 Every /ws/chat and channel turn journals its steps (user message, tool
 calls before they run, the finished round, steers) in sessions.db
 `turn_journal`. A finished turn deletes it; a turn killed with the process
-keeps it, and the next start resumes it (fewer than 2 resumes, newest step
-under 15 min) before running turns are settled: finished rounds replay,
-calls in flight are never re-run but get a synthetic "interrupted" result.
+(stop or reload, which stamp `stopped_at`) keeps it, and the next start
+resumes it (fewer than 2 resumes, however old its newest step) before
+running turns are settled: finished rounds replay, calls in flight are
+never re-run but get a synthetic "interrupted (down <downtime>)" result.
 WS turns resume headless (visible via attach), channel turns re-enter the
-inbound path.
+inbound path; channel turns a reload dropped resume in its next generation.
 
 Steering: attached sockets steer and answer, a message from a socket that
 does not own the running turn steers it, a steer after a turn's last drain
@@ -20,21 +21,21 @@ its journal, POST /api/sessions/{id}/steer reaches all of these. Channel
 messages for a conversation with a running turn steer it unless the
 channel interrupts on new messages.
 ---
- .../zeroclaw-channels/src/orchestrator/mod.rs |  55 +-
- .../src/orchestrator/turn_resume.rs           | 328 +++++++
- crates/zeroclaw-gateway/src/api.rs            |  85 ++
- crates/zeroclaw-gateway/src/dashboard_core.rs |  19 +
- crates/zeroclaw-gateway/src/lib.rs            |   5 +
- crates/zeroclaw-gateway/src/ws.rs             | 887 +++++++++++++++--
- crates/zeroclaw-gateway/src/ws_turn_watch.rs  | 155 ++-
- crates/zeroclaw-infra/src/lib.rs              |   8 +-
- crates/zeroclaw-infra/src/turn_journal.rs     | 901 ++++++++++++++++++
- crates/zeroclaw-runtime/src/agent/agent.rs    |   7 +-
- crates/zeroclaw-runtime/src/agent/mod.rs      |   1 +
- crates/zeroclaw-runtime/src/agent/turn/mod.rs |  19 +
- .../src/agent/turn_journal.rs                 | 725 ++++++++++++++
- crates/zeroclaw-runtime/src/daemon/mod.rs     |   5 +
- 14 files changed, 3115 insertions(+), 85 deletions(-)
+ .../zeroclaw-channels/src/orchestrator/mod.rs |   55 +-
+ .../src/orchestrator/turn_resume.rs           |  328 +++++
+ crates/zeroclaw-gateway/src/api.rs            |   85 ++
+ crates/zeroclaw-gateway/src/dashboard_core.rs |   19 +
+ crates/zeroclaw-gateway/src/lib.rs            |    5 +
+ crates/zeroclaw-gateway/src/ws.rs             |  887 +++++++++++--
+ crates/zeroclaw-gateway/src/ws_turn_watch.rs  |  155 ++-
+ crates/zeroclaw-infra/src/lib.rs              |    8 +-
+ crates/zeroclaw-infra/src/turn_journal.rs     | 1161 +++++++++++++++++
+ crates/zeroclaw-runtime/src/agent/agent.rs    |    7 +-
+ crates/zeroclaw-runtime/src/agent/mod.rs      |    1 +
+ crates/zeroclaw-runtime/src/agent/turn/mod.rs |   19 +
+ .../src/agent/turn_journal.rs                 |  863 ++++++++++++
+ crates/zeroclaw-runtime/src/daemon/mod.rs     |   10 +
+ 14 files changed, 3518 insertions(+), 85 deletions(-)
  create mode 100644 crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
  create mode 100644 crates/zeroclaw-infra/src/turn_journal.rs
  create mode 100644 crates/zeroclaw-runtime/src/agent/turn_journal.rs
@@ -1956,10 +1957,10 @@ index 1d7faec..09386ad 100644
              WARN,
 diff --git a/crates/zeroclaw-infra/src/turn_journal.rs b/crates/zeroclaw-infra/src/turn_journal.rs
 new file mode 100644
-index 0000000..682b7cd
+index 0000000..a2a7492
 --- /dev/null
 +++ b/crates/zeroclaw-infra/src/turn_journal.rs
-@@ -0,0 +1,901 @@
+@@ -0,0 +1,1161 @@
 +//! Durable journal of running agent turns, so a turn the daemon was killed in
 +//! the middle of can be resumed by the next process instead of being lost.
 +//!
@@ -1971,11 +1972,13 @@ index 0000000..682b7cd
 +//! rows left behind at startup belong to a turn whose process died.
 +//!
 +//! Startup ([`recover_at_boot`]) runs before running turns are settled: a
-+//! journal younger than [`MAX_RESUME_AGE`] with fewer than
-+//! [`MAX_RESUME_ATTEMPTS`] resumes behind it is kept and its session stays
-+//! `running`; any other is dropped and settles like before. The gateway and
-+//! the channel orchestrator each pick up the resumable turns of their own
-+//! origin once they run.
++//! journal with fewer than [`MAX_RESUME_ATTEMPTS`] resumes behind it is kept
++//! and its session stays `running`, however old its newest step (a long tool
++//! call writes nothing); any other is dropped and settles like before. The
++//! gateway and the channel orchestrator each pick up the resumable turns of
++//! their own origin once they run. A stop or reload stamps `stopped_at` on
++//! every open turn ([`mark_process_stopping`]), so the resume knows how long
++//! the daemon was down; a hard crash leaves it empty.
 +
 +use parking_lot::Mutex;
 +use rusqlite::{Connection, OptionalExtension, params};
@@ -1986,8 +1989,6 @@ index 0000000..682b7cd
 +
 +/// A turn is resumed at most this many times; the next death settles it.
 +pub const MAX_RESUME_ATTEMPTS: i64 = 2;
-+/// A journal whose newest step is older than this is not resumed.
-+pub const MAX_RESUME_AGE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 +
 +const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 +
@@ -2001,6 +2002,7 @@ index 0000000..682b7cd
 +        payload     TEXT NOT NULL,
 +        attempt     INTEGER NOT NULL DEFAULT 0,
 +        created_at  INTEGER NOT NULL,
++        stopped_at  INTEGER,
 +        PRIMARY KEY (turn_id, seq)
 +     );
 +     CREATE INDEX IF NOT EXISTS idx_turn_journal_session ON turn_journal(session_key);";
@@ -2093,6 +2095,9 @@ index 0000000..682b7cd
 +    pub target: serde_json::Value,
 +    pub attempt: i64,
 +    pub last_step_ms: i64,
++    /// When the process that ran it stopped or reloaded; `None` after a hard
++    /// crash (or for a turn that never saw a stop).
++    pub stopped_at_ms: Option<i64>,
 +}
 +
 +/// A journaled turn kept for resuming.
@@ -2105,6 +2110,8 @@ index 0000000..682b7cd
 +    pub target: serde_json::Value,
 +    /// Resume number this run is (1 = first resume).
 +    pub attempt: i64,
++    /// When the process that ran it stopped; `None` after a hard crash.
++    pub stopped_at_ms: Option<i64>,
 +}
 +
 +/// Startup verdict for one journaled turn.
@@ -2114,20 +2121,21 @@ index 0000000..682b7cd
 +    Settle(&'static str),
 +}
 +
++/// Reason [`classify`] gives for a turn that already used its resumes.
++pub const SETTLE_ATTEMPTS_EXHAUSTED: &str = "resume attempts exhausted";
++
 +/// Resume or settle a turn found at startup. `session_running` says whether
 +/// the session store still marks exactly this turn as running (WS turns set
 +/// that at start and clear it at the end, so a journal left behind by a turn
-+/// that did finish never resumes).
-+pub fn classify(head: &TurnHead, now_ms: i64, session_running: bool) -> BootDecision {
++/// that did finish never resumes). Age does not count: a turn deep in a long
++/// tool call journals nothing for hours and is still worth resuming; the
++/// attempt limit is what stops a crash loop.
++pub fn classify(head: &TurnHead, session_running: bool) -> BootDecision {
 +    let Some(origin) = head.origin else {
 +        return BootDecision::Settle("unknown origin");
 +    };
 +    if head.attempt >= MAX_RESUME_ATTEMPTS {
-+        return BootDecision::Settle("resume attempts exhausted");
-+    }
-+    let max_age_ms = i64::try_from(MAX_RESUME_AGE.as_millis()).unwrap_or(i64::MAX);
-+    if now_ms.saturating_sub(head.last_step_ms) > max_age_ms {
-+        return BootDecision::Settle("too old");
++        return BootDecision::Settle(SETTLE_ATTEMPTS_EXHAUSTED);
 +    }
 +    if origin == Origin::Ws && !session_running {
 +        return BootDecision::Settle("session not marked running");
@@ -2159,9 +2167,37 @@ index 0000000..682b7cd
 +        // Same mode the session backend uses; persisted in the file.
 +        let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
 +        conn.execute_batch(SCHEMA)?;
++        Self::migrate(&conn)?;
 +        Ok(Self {
 +            conn: Mutex::new(conn),
 +        })
++    }
++
++    /// Bring a table an older build created up to date. Idempotent.
++    fn migrate(conn: &Connection) -> rusqlite::Result<()> {
++        let has_stopped_at: i64 = conn.query_row(
++            "SELECT COUNT(*) FROM pragma_table_info('turn_journal') WHERE name = 'stopped_at'",
++            [],
++            |row| row.get(0),
++        )?;
++        if has_stopped_at == 0 {
++            conn.execute_batch("ALTER TABLE turn_journal ADD COLUMN stopped_at INTEGER")?;
++            ::zeroclaw_log::record!(
++                INFO,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write),
++                "turn journal: added stopped_at column"
++            );
++        }
++        Ok(())
++    }
++
++    /// Stamp `stopped_at` on every journaled turn (row 0): the process is
++    /// stopping or reloading. Returns the number of turns stamped.
++    pub fn mark_stopped(&self, stopped_at_ms: i64) -> rusqlite::Result<usize> {
++        self.conn.lock().execute(
++            "UPDATE turn_journal SET stopped_at = ?1 WHERE seq = 0",
++            params![stopped_at_ms],
++        )
 +    }
 +
 +    /// Start a turn: drop whatever an earlier turn of the session left and
@@ -2255,7 +2291,8 @@ index 0000000..682b7cd
 +        let conn = self.conn.lock();
 +        let mut stmt = conn.prepare(
 +            "SELECT h.turn_id, h.session_key, h.origin, h.target, h.attempt, \
-+                    (SELECT MAX(r.created_at) FROM turn_journal r WHERE r.turn_id = h.turn_id) \
++                    (SELECT MAX(r.created_at) FROM turn_journal r WHERE r.turn_id = h.turn_id), \
++                    h.stopped_at \
 +             FROM turn_journal h WHERE h.seq = 0",
 +        )?;
 +        let rows = stmt.query_map([], |row| {
@@ -2266,11 +2303,12 @@ index 0000000..682b7cd
 +                row.get::<_, String>(3)?,
 +                row.get::<_, i64>(4)?,
 +                row.get::<_, i64>(5)?,
++                row.get::<_, Option<i64>>(6)?,
 +            ))
 +        })?;
 +        let mut out = Vec::new();
 +        for row in rows {
-+            let (turn_id, session_key, origin, target, attempt, last_step_ms) = row?;
++            let (turn_id, session_key, origin, target, attempt, last_step_ms, stopped_at_ms) = row?;
 +            out.push(TurnHead {
 +                turn_id,
 +                session_key,
@@ -2278,6 +2316,7 @@ index 0000000..682b7cd
 +                target: serde_json::from_str(&target).unwrap_or(serde_json::Value::Null),
 +                attempt,
 +                last_step_ms,
++                stopped_at_ms,
 +            });
 +        }
 +        Ok(out)
@@ -2290,9 +2329,11 @@ index 0000000..682b7cd
 +        )
 +    }
 +
++    /// Count a resume and clear `stopped_at`: the resumed run's own stop
++    /// stamps it again, a hard crash during it leaves it empty.
 +    fn bump_attempt(&self, turn_id: &str) -> rusqlite::Result<()> {
 +        self.conn.lock().execute(
-+            "UPDATE turn_journal SET attempt = attempt + 1 WHERE turn_id = ?1",
++            "UPDATE turn_journal SET attempt = attempt + 1, stopped_at = NULL WHERE turn_id = ?1",
 +            params![turn_id],
 +        )?;
 +        Ok(())
@@ -2393,16 +2434,77 @@ index 0000000..682b7cd
 +    STORE.get_or_init(|| open_store(db_path)).as_ref()
 +}
 +
-+/// The daemon is shutting down for good: turns dropped from here on are
-+/// killed, not finished, and keep their journal.
++/// The daemon is shutting down or reloading: turns dropped from here on are
++/// killed, not finished, and keep their journal. Stamps `stopped_at` on every
++/// open turn (one write), so their resume knows the downtime.
 +pub fn mark_process_stopping() {
-+    if !STOPPING.swap(true, Ordering::SeqCst) {
-+        ::zeroclaw_log::record!(
-+            INFO,
-+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-+            "turn journal: process stopping, running turns keep their journal for resume"
-+        );
++    if STOPPING.swap(true, Ordering::SeqCst) {
++        return;
 +    }
++    // Not opened yet: this process neither journaled nor recovered a turn,
++    // so nothing is open.
++    let stamped = STORE
++        .get()
++        .and_then(Option::as_ref)
++        .map(|store| store.mark_stopped(now_ms()));
++    match stamped {
++        Some(Err(error)) => ::zeroclaw_log::record!(
++            WARN,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
++                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                .with_attrs(::serde_json::json!({"error": error.to_string()})),
++            "turn journal: process stopping; recording the stop time failed, resumes report unknown downtime"
++        ),
++        Some(Ok(turns)) => ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                .with_attrs(::serde_json::json!({"open_turns": turns})),
++            "turn journal: process stopping, running turns keep their journal for resume"
++        ),
++        None => ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                .with_attrs(::serde_json::json!({"open_turns": 0})),
++            "turn journal: process stopping, running turns keep their journal for resume"
++        ),
++    }
++}
++
++/// A reload's old generation has fully stopped and the next one starts in
++/// this process. Channel turns the old generation dropped kept their journal
++/// (see [`mark_process_stopping`]): they are registered for resume like at
++/// boot, and the next generation's channel orchestrator feeds them back in
++/// when it starts. The reload drain awaits `/ws/chat` turns instead of
++/// dropping them, so a WS journal still here is left for the next process
++/// start. Then turns journal normally again.
++pub fn recover_after_reload() -> Vec<PendingResume> {
++    let pending = match STORE.get().and_then(Option::as_ref) {
++        Some(store) => {
++            let known: std::collections::HashSet<String> = PENDING
++                .lock()
++                .values()
++                .map(|resume| resume.turn_id.clone())
++                .collect();
++            recover_with(store, |head| {
++                head.origin == Some(Origin::Channel) && !known.contains(&head.turn_id)
++            })
++        }
++        None => Vec::new(),
++    };
++    {
++        let mut registry = PENDING.lock();
++        for resume in &pending {
++            registry.insert(resume.session_key.clone(), resume.clone());
++        }
++    }
++    STOPPING.store(false, Ordering::SeqCst);
++    ::zeroclaw_log::record!(
++        INFO,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++            .with_attrs(::serde_json::json!({"resumable": pending.len()})),
++        "turn journal: reload done, journaling resumed"
++    );
++    pending
 +}
 +
 +pub fn process_stopping() -> bool {
@@ -2426,7 +2528,7 @@ index 0000000..682b7cd
 +    let Some(store) = store() else {
 +        return Vec::new();
 +    };
-+    let pending = recover_with(store, now_ms());
++    let pending = recover_with(store, |_| true);
 +    let mut registry = PENDING.lock();
 +    for resume in &pending {
 +        registry.insert(resume.session_key.clone(), resume.clone());
@@ -2469,7 +2571,9 @@ index 0000000..682b7cd
 +    }
 +}
 +
-+fn recover_with(store: &JournalStore, now: i64) -> Vec<PendingResume> {
++/// Classify the journaled turns `include` accepts; the others are left as
++/// they are.
++fn recover_with(store: &JournalStore, include: impl Fn(&TurnHead) -> bool) -> Vec<PendingResume> {
 +    let heads = match store.heads() {
 +        Ok(heads) => heads,
 +        Err(error) => {
@@ -2484,9 +2588,39 @@ index 0000000..682b7cd
 +        }
 +    };
 +    let mut pending = Vec::new();
++    let now = now_ms();
 +    for head in heads {
++        if !include(&head) {
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
++                    .with_attrs(::serde_json::json!({
++                        "turn_id": head.turn_id,
++                        "session_key": head.session_key,
++                    })),
++                "turn journal: journaled turn left for later"
++            );
++            continue;
++        }
 +        let running = store.session_running(&head.session_key, &head.turn_id);
-+        match (classify(&head, now, running), head.origin) {
++        let decision = classify(&head, running);
++        ::zeroclaw_log::record!(
++            DEBUG,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Resolve).with_attrs(
++                ::serde_json::json!({
++                    "turn_id": head.turn_id,
++                    "session_key": head.session_key,
++                    "origin": head.origin.map(Origin::as_str),
++                    "attempt": head.attempt,
++                    "session_running": running,
++                    "idle_ms": now.saturating_sub(head.last_step_ms),
++                    "stopped": head.stopped_at_ms.is_some(),
++                    "decision": format!("{decision:?}"),
++                })
++            ),
++            "turn journal: journaled turn classified"
++        );
++        match (decision, head.origin) {
 +            (BootDecision::Resume, Some(origin)) => {
 +                let rows = store.rows(&head.turn_id).unwrap_or_default();
 +                if let Err(error) = store.bump_attempt(&head.turn_id) {
@@ -2551,6 +2685,9 @@ index 0000000..682b7cd
 +                            "origin": origin.as_str(),
 +                            "attempt": head.attempt + 1,
 +                            "steps": rows.len(),
++                            "down_ms": head
++                                .stopped_at_ms
++                                .map(|stopped| now.saturating_sub(stopped).max(0)),
 +                        })),
 +                    "turn journal: killed turn will resume"
 +                );
@@ -2560,6 +2697,7 @@ index 0000000..682b7cd
 +                    origin,
 +                    target: head.target,
 +                    attempt: head.attempt + 1,
++                    stopped_at_ms: head.stopped_at_ms,
 +                });
 +            }
 +            (decision, _) => {
@@ -2567,17 +2705,28 @@ index 0000000..682b7cd
 +                    BootDecision::Settle(reason) => reason,
 +                    BootDecision::Resume => "unknown origin",
 +                };
-+                ::zeroclaw_log::record!(
-+                    INFO,
-+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
-+                        .with_attrs(::serde_json::json!({
-+                            "turn_id": head.turn_id,
-+                            "session_key": head.session_key,
-+                            "attempt": head.attempt,
-+                            "reason": reason,
-+                        })),
-+                    "turn journal: killed turn not resumed; settling it"
-+                );
++                let attrs = ::serde_json::json!({
++                    "turn_id": head.turn_id,
++                    "session_key": head.session_key,
++                    "attempt": head.attempt,
++                    "reason": reason,
++                });
++                if reason == SETTLE_ATTEMPTS_EXHAUSTED {
++                    ::zeroclaw_log::record!(
++                        WARN,
++                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
++                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                            .with_attrs(attrs),
++                        "turn journal: killed turn hit the resume limit; settling it"
++                    );
++                } else {
++                    ::zeroclaw_log::record!(
++                        INFO,
++                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
++                            .with_attrs(attrs),
++                        "turn journal: killed turn not resumed; settling it"
++                    );
++                }
 +                if let Err(error) = store.delete_turn(&head.turn_id) {
 +                    ::zeroclaw_log::record!(
 +                        WARN,
@@ -2734,43 +2883,155 @@ index 0000000..682b7cd
 +            target: json!({}),
 +            attempt,
 +            last_step_ms,
++            stopped_at_ms: None,
 +        }
 +    }
 +
 +    #[test]
-+    fn turn_resume_classify_by_attempt_age_and_state() {
-+        let now = 10_000_000;
-+        let fresh = now - 60_000;
++    fn turn_resume_classify_by_attempt_and_state() {
++        let fresh = now_ms() - 60_000;
 +        assert_eq!(
-+            classify(&head(Some(Origin::Ws), 0, fresh), now, true),
++            classify(&head(Some(Origin::Ws), 0, fresh), true),
 +            BootDecision::Resume
 +        );
 +        assert_eq!(
-+            classify(&head(Some(Origin::Ws), 1, fresh), now, true),
++            classify(&head(Some(Origin::Ws), 1, fresh), true),
 +            BootDecision::Resume
 +        );
-+        assert!(matches!(
-+            classify(&head(Some(Origin::Ws), 2, fresh), now, true),
-+            BootDecision::Settle(_)
-+        ));
-+        let stale = now - 16 * 60_000;
-+        assert!(matches!(
-+            classify(&head(Some(Origin::Channel), 0, stale), now, false),
-+            BootDecision::Settle(_)
-+        ));
++        assert_eq!(
++            classify(&head(Some(Origin::Ws), 2, fresh), true),
++            BootDecision::Settle(SETTLE_ATTEMPTS_EXHAUSTED)
++        );
++        assert_eq!(
++            classify(&head(Some(Origin::Channel), 3, fresh), false),
++            BootDecision::Settle(SETTLE_ATTEMPTS_EXHAUSTED)
++        );
 +        // WS needs its session still marked running; channels don't track it.
 +        assert!(matches!(
-+            classify(&head(Some(Origin::Ws), 0, fresh), now, false),
++            classify(&head(Some(Origin::Ws), 0, fresh), false),
 +            BootDecision::Settle(_)
 +        ));
 +        assert_eq!(
-+            classify(&head(Some(Origin::Channel), 0, fresh), now, false),
++            classify(&head(Some(Origin::Channel), 0, fresh), false),
 +            BootDecision::Resume
 +        );
 +        assert!(matches!(
-+            classify(&head(None, 0, fresh), now, true),
++            classify(&head(None, 0, fresh), true),
 +            BootDecision::Settle(_)
 +        ));
++    }
++
++    #[test]
++    fn turn_resume_long_tool_call_short_downtime_resumes() {
++        // Newest step hours old (a long tool call journals nothing), the
++        // daemon itself down for seconds.
++        let now = now_ms();
++        let mut long_call = head(Some(Origin::Ws), 0, now - 3 * 3_600_000);
++        long_call.stopped_at_ms = Some(now - 5_000);
++        assert_eq!(classify(&long_call, true), BootDecision::Resume);
++        // A hard crash leaves no stop time; age still does not count.
++        let channel = head(Some(Origin::Channel), 1, now - 26 * 3_600_000);
++        assert_eq!(classify(&channel, false), BootDecision::Resume);
++
++        let store = JournalStore::open_in_memory().unwrap();
++        store
++            .begin(
++                "old",
++                "whatsapp_a",
++                Origin::Channel,
++                &json!({}),
++                &json!({"content": "a"}),
++            )
++            .unwrap();
++        store
++            .conn
++            .lock()
++            .execute(
++                "UPDATE turn_journal SET created_at = ?1",
++                params![now - 5 * 3_600_000],
++            )
++            .unwrap();
++        assert_eq!(store.mark_stopped(now - 2_000).unwrap(), 1);
++        let pending = recover_with(&store, |_| true);
++        assert_eq!(pending.len(), 1);
++        assert_eq!(pending[0].turn_id, "old");
++        assert_eq!(pending[0].stopped_at_ms, Some(now - 2_000));
++    }
++
++    #[test]
++    fn turn_resume_stop_stamp_cleared_by_resume() {
++        let store = JournalStore::open_in_memory().unwrap();
++        for (turn, session) in [("a", "whatsapp_a"), ("b", "whatsapp_b")] {
++            store
++                .begin(
++                    turn,
++                    session,
++                    Origin::Channel,
++                    &json!({}),
++                    &json!({"content": turn}),
++                )
++                .unwrap();
++        }
++        store
++            .append("a", RowKind::Steer, &json!({"content": "more"}))
++            .unwrap();
++        // One stamp per open turn, on row 0 only.
++        assert_eq!(store.mark_stopped(1_234).unwrap(), 2);
++        assert!(
++            store
++                .heads()
++                .unwrap()
++                .iter()
++                .all(|head| head.stopped_at_ms == Some(1_234))
++        );
++        let pending = recover_with(&store, |head| head.turn_id == "a");
++        assert_eq!(pending.len(), 1);
++        assert_eq!(pending[0].stopped_at_ms, Some(1_234));
++        // The resumed run's stamp starts empty (a hard crash leaves it so);
++        // the turn the filter skipped is untouched.
++        let heads = store.heads().unwrap();
++        let stamp = |turn: &str| {
++            heads
++                .iter()
++                .find(|head| head.turn_id == turn)
++                .map(|head| (head.attempt, head.stopped_at_ms))
++        };
++        assert_eq!(stamp("a"), Some((1, None)));
++        assert_eq!(stamp("b"), Some((0, Some(1_234))));
++    }
++
++    #[test]
++    fn turn_resume_migrates_old_schema() {
++        let conn = Connection::open_in_memory().unwrap();
++        conn.execute_batch(
++            "CREATE TABLE turn_journal (
++                turn_id     TEXT NOT NULL,
++                session_key TEXT NOT NULL,
++                origin      TEXT NOT NULL,
++                target      TEXT NOT NULL,
++                seq         INTEGER NOT NULL,
++                kind        TEXT NOT NULL,
++                payload     TEXT NOT NULL,
++                attempt     INTEGER NOT NULL DEFAULT 0,
++                created_at  INTEGER NOT NULL,
++                PRIMARY KEY (turn_id, seq)
++             );
++             INSERT INTO turn_journal VALUES
++                ('t', 'whatsapp_a', 'channel', '{}', 0, 'user', '{\"content\":\"hi\"}', 0, 1);",
++        )
++        .unwrap();
++        let store = JournalStore::init(conn).unwrap();
++        // Running it again on a migrated table changes nothing.
++        JournalStore::migrate(&store.conn.lock()).unwrap();
++        let heads = store.heads().unwrap();
++        assert_eq!(heads.len(), 1);
++        assert_eq!(heads[0].stopped_at_ms, None);
++        assert_eq!(store.mark_stopped(99).unwrap(), 1);
++        assert_eq!(store.heads().unwrap()[0].stopped_at_ms, Some(99));
++        assert_eq!(
++            store.rows("t").unwrap()[0].payload,
++            json!({"content": "hi"})
++        );
 +    }
 +
 +    #[test]
@@ -2853,7 +3114,7 @@ index 0000000..682b7cd
 +        store.bump_attempt("tired").unwrap();
 +        store.bump_attempt("tired").unwrap();
 +
-+        let pending = recover_with(&store, now_ms());
++        let pending = recover_with(&store, |_| true);
 +        assert_eq!(pending.len(), 1);
 +        assert_eq!(pending[0].turn_id, "fresh");
 +        assert_eq!(pending[0].attempt, 1);
@@ -2965,10 +3226,10 @@ index 8e394d8..4c3ca93 100644
              return Err(ToolLoopCancelled.into());
 diff --git a/crates/zeroclaw-runtime/src/agent/turn_journal.rs b/crates/zeroclaw-runtime/src/agent/turn_journal.rs
 new file mode 100644
-index 0000000..15a599d
+index 0000000..9d36491
 --- /dev/null
 +++ b/crates/zeroclaw-runtime/src/agent/turn_journal.rs
-@@ -0,0 +1,725 @@
+@@ -0,0 +1,863 @@
 +//! Turn journal on the agent side: writes each step of a running turn to the
 +//! durable journal (`zeroclaw_infra::turn_journal`) and rebuilds a killed
 +//! turn's steps when it resumes.
@@ -2992,10 +3253,46 @@ index 0000000..15a599d
 +
 +pub use zeroclaw_infra::turn_journal::Origin;
 +
-+/// Result of a tool call that was running when the daemon died. The call is
-+/// never run again.
++/// Result journaled for a tool call while it runs, in case the daemon dies
++/// during it. The call is never run again; the resume replaces this with
++/// [`interrupted_result`], which carries the downtime.
 +pub const INTERRUPTED_TOOL_RESULT: &str =
 +    "interrupted by daemon restart, result unknown; check state before retrying";
++
++/// Downtime of a restart that recorded no stop time (hard crash).
++pub const DOWNTIME_UNKNOWN: &str = "unknown";
++
++/// Result of a tool call that was running when the daemon died, with how
++/// long the daemon was down (see [`downtime_label`]).
++pub fn interrupted_result(down: &str) -> String {
++    format!(
++        "interrupted by daemon restart (down {down}), result unknown; check state before retrying"
++    )
++}
++
++/// Downtime for humans: `45s`, `1m12s`, `2h3m`, `1d4h`. `None` (no stop time
++/// recorded) is [`DOWNTIME_UNKNOWN`].
++pub fn downtime_label(downtime_ms: Option<i64>) -> String {
++    let Some(ms) = downtime_ms else {
++        return DOWNTIME_UNKNOWN.to_string();
++    };
++    let secs = ms.max(0) / 1000;
++    let (days, hours, minutes, seconds) = (
++        secs / 86_400,
++        secs % 86_400 / 3_600,
++        secs % 3_600 / 60,
++        secs % 60,
++    );
++    if days > 0 {
++        format!("{days}d{hours}h")
++    } else if hours > 0 {
++        format!("{hours}h{minutes}m")
++    } else if minutes > 0 {
++        format!("{minutes}m{seconds}s")
++    } else {
++        format!("{seconds}s")
++    }
++}
 +
 +struct Inner {
 +    turn_id: String,
@@ -3152,13 +3449,18 @@ index 0000000..15a599d
 +            .filter(|row| row.kind == RowKind::User)?
 +            .payload
 +            .clone();
-+        let seed = build_seed(&rows);
++        let downtime_ms = pending
++            .stopped_at_ms
++            .map(|stopped| store::now_ms().saturating_sub(stopped).max(0));
++        let down = downtime_label(downtime_ms);
++        let seed = build_seed(&rows, &down);
 +        // Mark where the seed hands its open round and waiting steers to the
-+        // resumed run, so a later resume places them here too.
++        // resumed run, so a later resume places them here too (with this
++        // restart's downtime).
 +        if let Err(error) = journal.append(
 +            &pending.turn_id,
 +            RowKind::SteerTaken,
-+            &serde_json::json!({ "contents": seed.delivered_pending }),
++            &serde_json::json!({ "contents": seed.delivered_pending, "down": down }),
 +        ) {
 +            ::zeroclaw_log::record!(
 +                WARN,
@@ -3178,6 +3480,8 @@ index 0000000..15a599d
 +                    "turn_id": pending.turn_id,
 +                    "session_key": pending.session_key,
 +                    "attempt": pending.attempt,
++                    "downtime": down,
++                    "downtime_ms": downtime_ms,
 +                    "replayed_messages": seed.messages.len(),
 +                    "interrupted_calls": seed.interrupted_rounds,
 +                    "steers": seed.steers.len(),
@@ -3476,15 +3780,21 @@ index 0000000..15a599d
 +/// the run took them. Steers accepted but never taken (sent during a long
 +/// tool call, or while the daemon was down) follow at the end. Calls
 +/// journaled again without a result in between were abandoned by the loop
-+/// and are dropped.
-+pub fn build_seed(rows: &[JournalRow]) -> Seed {
++/// and are dropped. `down` is this restart's downtime ([`downtime_label`]),
++/// for the round it interrupted; rounds an earlier restart interrupted take
++/// the downtime its resume point recorded.
++pub fn build_seed(rows: &[JournalRow], down: &str) -> Seed {
 +    let mut seed = Seed::default();
 +    let mut open_round: Option<Vec<ChatMessage>> = None;
 +    let mut accepted: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-+    let close_round = |seed: &mut Seed, open_round: &mut Option<Vec<ChatMessage>>| {
++    let close_round = |seed: &mut Seed, open_round: &mut Option<Vec<ChatMessage>>, down: &str| {
 +        if let Some(round) = open_round.take() {
 +            seed.interrupted_rounds += 1;
-+            seed.messages.extend(round);
++            let result = interrupted_result(down);
++            seed.messages.extend(round.into_iter().map(|mut message| {
++                message.content = message.content.replace(INTERRUPTED_TOOL_RESULT, &result);
++                message
++            }));
 +        }
 +    };
 +    for row in rows {
@@ -3500,7 +3810,10 @@ index 0000000..15a599d
 +                accepted.push_back(content.to_string());
 +            }
 +            RowKind::SteerTaken => {
-+                close_round(&mut seed, &mut open_round);
++                // A round still open here was cut by the restart whose resume
++                // point this is (older journals: no downtime recorded).
++                let cut_down = row.payload["down"].as_str().unwrap_or(DOWNTIME_UNKNOWN);
++                close_round(&mut seed, &mut open_round, cut_down);
 +                let contents = row.payload["contents"]
 +                    .as_array()
 +                    .cloned()
@@ -3514,7 +3827,7 @@ index 0000000..15a599d
 +            }
 +        }
 +    }
-+    close_round(&mut seed, &mut open_round);
++    close_round(&mut seed, &mut open_round, down);
 +    for content in accepted {
 +        seed.messages.push(ChatMessage::user(&content));
 +        seed.steers.push(content.clone());
@@ -3597,7 +3910,8 @@ index 0000000..15a599d
 +            row(6, RowKind::Steer, json!({"content": "sent mid-call"})),
 +            row(7, RowKind::Steer, json!({"content": "sent while dead"})),
 +        ];
-+        let seed = build_seed(&rows);
++        let seed = build_seed(&rows, "5s");
++        let interrupted = interrupted_result("5s");
 +        let roles: Vec<(&str, &str)> = seed
 +            .messages
 +            .iter()
@@ -3610,7 +3924,7 @@ index 0000000..15a599d
 +                ("tool", "r1"),
 +                ("user", "[12:00] also this"),
 +                ("assistant", "a2"),
-+                ("tool", INTERRUPTED_TOOL_RESULT),
++                ("tool", interrupted.as_str()),
 +                ("user", "sent mid-call"),
 +                ("user", "sent while dead"),
 +            ]
@@ -3626,25 +3940,27 @@ index 0000000..15a599d
 +        );
 +
 +        // A second death after resuming: the resume point (written by the
-+        // first resume) keeps the interrupted round and late steers in place.
++        // first resume) keeps the interrupted round and late steers in place,
++        // with the first restart's downtime.
 +        let mut again = rows.clone();
 +        again.push(row(
 +            8,
 +            RowKind::SteerTaken,
-+            json!({"contents": ["sent mid-call", "sent while dead"]}),
++            json!({"contents": ["sent mid-call", "sent while dead"], "down": "1m12s"}),
 +        ));
 +        again.push(row(
 +            9,
 +            RowKind::ToolResult,
 +            json!({"messages": [{"role": "assistant", "content": "a3"}]}),
 +        ));
-+        let seed = build_seed(&again);
++        let seed = build_seed(&again, DOWNTIME_UNKNOWN);
++        let first_cut = interrupted_result("1m12s");
 +        let tail: Vec<&str> = seed.messages.iter().map(|m| m.content.as_str()).collect();
 +        assert_eq!(
 +            &tail[3..],
 +            &[
 +                "a2",
-+                INTERRUPTED_TOOL_RESULT,
++                first_cut.as_str(),
 +                "sent mid-call",
 +                "sent while dead",
 +                "a3"
@@ -3668,10 +3984,93 @@ index 0000000..15a599d
 +                json!({"messages": [{"role": "assistant", "content": "open"}]}),
 +            ),
 +        ];
-+        let seed = build_seed(&rows);
++        let seed = build_seed(&rows, DOWNTIME_UNKNOWN);
 +        assert_eq!(seed.messages.len(), 1);
 +        assert_eq!(seed.messages[0].content, "open");
 +        assert_eq!(seed.interrupted_rounds, 1);
++    }
++
++    #[test]
++    fn turn_resume_downtime_label_is_human() {
++        assert_eq!(downtime_label(Some(45_400)), "45s");
++        assert_eq!(downtime_label(Some(72_000)), "1m12s");
++        assert_eq!(
++            downtime_label(Some((2 * 3_600 + 3 * 60 + 9) * 1_000)),
++            "2h3m"
++        );
++        assert_eq!(downtime_label(Some((28 * 3_600 + 59) * 1_000)), "1d4h");
++        assert_eq!(downtime_label(Some(-5)), "0s");
++        assert_eq!(downtime_label(None), DOWNTIME_UNKNOWN);
++    }
++
++    /// Rows of a turn killed during one native and one prompt-mode call.
++    fn rows_cut_mid_call() -> Vec<JournalRow> {
++        let native = vec![ToolCall {
++            id: "c1".into(),
++            name: "shell".into(),
++            arguments: "{}".into(),
++            extra_content: None,
++        }];
++        let native_round = interrupted_round("calling", &native, &[call("c1", "shell")], true);
++        let mut text_call = call("x", "file_read");
++        text_call.tool_call_id = None;
++        let prompt_round = interrupted_round("<tool_call>…", &[], &[text_call], false);
++        vec![
++            row(0, RowKind::User, json!({"content": "go"})),
++            row(
++                1,
++                RowKind::AssistantCalls,
++                json!({"messages": native_round}),
++            ),
++            row(
++                2,
++                RowKind::SteerTaken,
++                json!({"contents": [], "down": "45s"}),
++            ),
++            row(
++                3,
++                RowKind::AssistantCalls,
++                json!({"messages": prompt_round}),
++            ),
++        ]
++    }
++
++    #[test]
++    fn turn_resume_downtime_in_interrupted_result() {
++        let down = downtime_label(Some(72_000));
++        let seed = build_seed(&rows_cut_mid_call(), &down);
++        assert_eq!(seed.interrupted_rounds, 2);
++        // Native result: still a valid tool result, with the earlier
++        // restart's downtime.
++        let result: serde_json::Value = serde_json::from_str(&seed.messages[1].content).unwrap();
++        assert_eq!(result["tool_call_id"], "c1");
++        assert_eq!(
++            result["content"],
++            "interrupted by daemon restart (down 45s), result unknown; check state before retrying"
++        );
++        // Prompt-mode result of the round this restart cut.
++        assert!(
++            seed.messages[3]
++                .content
++                .contains("interrupted by daemon restart (down 1m12s), result unknown")
++        );
++        assert!(
++            seed.messages
++                .iter()
++                .all(|m| !m.content.contains(INTERRUPTED_TOOL_RESULT))
++        );
++    }
++
++    #[test]
++    fn turn_resume_no_stop_time_reads_unknown() {
++        let mut rows = rows_cut_mid_call();
++        // A resume point from before downtimes were recorded.
++        rows[2] = row(2, RowKind::SteerTaken, json!({"contents": []}));
++        let seed = build_seed(&rows, &downtime_label(None));
++        let unknown = interrupted_result("unknown");
++        assert!(seed.messages[1].content.contains(&unknown));
++        assert!(seed.messages[3].content.contains(&unknown));
++        assert!(unknown.contains("(down unknown)"));
 +    }
 +
 +    #[tokio::test]
@@ -3695,21 +4094,33 @@ index 0000000..15a599d
 +    }
 +}
 diff --git a/crates/zeroclaw-runtime/src/daemon/mod.rs b/crates/zeroclaw-runtime/src/daemon/mod.rs
-index 3c2c8bf..32e5303 100644
+index 3c2c8bf..5d80a30 100644
 --- a/crates/zeroclaw-runtime/src/daemon/mod.rs
 +++ b/crates/zeroclaw-runtime/src/daemon/mod.rs
-@@ -1412,6 +1412,11 @@ pub async fn run_with_authority(
+@@ -1412,6 +1412,13 @@ pub async fn run_with_authority(
              exit.await
          }
      };
 +    // Turns dropped from here on are killed, not finished: they keep their
-+    // journal so the next process resumes them. A reload ends them as before.
-+    if matches!(exit_result, Ok(DaemonExit::Shutdown)) {
++    // journal (stamped with the stop time) so they resume. A reload drops
++    // channel turns too and may still be downgraded to a shutdown below; its
++    // next generation picks them up (`recover_after_reload`).
++    if exit_result.is_ok() {
 +        zeroclaw_infra::turn_journal::mark_process_stopping();
 +    }
      match &exit_result {
          Ok(exit) => crate::health::mark_component_error(
              "daemon",
+@@ -1513,6 +1520,9 @@ pub async fn run_with_authority(
+         live_config_authority
+             .drain_agent_lifecycle_retaining_ownership()
+             .await;
++        // The old generation's turns have all ended; the ones it dropped
++        // resume in the next generation, and journaling is back on.
++        zeroclaw_infra::turn_journal::recover_after_reload();
+         live_config_authority.take_process_ownership()
+     } else {
+         // The process exits right after this, which ends any turn still
 -- 
 2.56.1
 

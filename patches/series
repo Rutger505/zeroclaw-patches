@@ -15,3 +15,4 @@
 0014-agent-turn-watchdog.patch
 0015-cron-origin-delivery.patch
 0016-gateway-cross-channel-session.patch
+0017-security-paths-unrestricted.patch

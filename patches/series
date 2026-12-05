@@ -16,3 +16,4 @@
 0015-cron-origin-delivery.patch
 0016-gateway-cross-channel-session.patch
 0017-security-paths-unrestricted.patch
+0018-gateway-ws-cache-writes.patch

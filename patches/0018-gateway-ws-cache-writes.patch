@@ -1,0 +1,556 @@
+From 8c951eef72bf1dc0e1071dfe75de4ba4a0391dd6 Mon Sep 17 00:00:00 2001
+From: Rocky <rocky@zeroclaw>
+Date: Sat, 5 Dec 2026 18:29:02 +0000
+Subject: [PATCH 18/18] feat(gateway): prompt-cache writes in the done frame
+
+TurnEvent::Usage carries cache_creation_input_tokens (Anthropic cache
+writes) from the provider's TokenUsage: accepted, rejected and
+max-iteration summary attempts. /ws/chat done frames (socket and
+in-process core) and RPC TurnUsageTotals sum it per (provider, model)
+in usage_by_provider[].cache_creation_input_tokens, next to
+cached_input_tokens. 0 when the provider reports none.
+---
+ crates/zeroclaw-api/src/agent.rs              |  4 ++
+ .../src/orchestrator/acp_server.rs            |  2 +
+ crates/zeroclaw-gateway/src/chat_core.rs      |  1 +
+ crates/zeroclaw-gateway/src/ws.rs             | 57 +++++++++++++++++++
+ .../tests/golden/ws_chat_turn_completes.json  |  1 +
+ crates/zeroclaw-rpc-proto/src/types.rs        |  4 ++
+ .../src/agent/subagent_events.rs              |  1 +
+ .../src/agent/turn/execution.rs               |  6 ++
+ .../src/agent/turn/max_iter.rs                |  2 +
+ crates/zeroclaw-runtime/src/agent/turn/mod.rs |  1 +
+ .../src/agent/turn/parse_response.rs          | 41 +++++++++++++
+ crates/zeroclaw-runtime/src/rpc/dispatch.rs   | 14 +++++
+ crates/zeroclaw-runtime/src/rpc/turn.rs       | 27 +++++++++
+ .../architecture/zeroclaw-rpc.openrpc.json    |  7 +++
+ 14 files changed, 168 insertions(+)
+
+diff --git a/crates/zeroclaw-api/src/agent.rs b/crates/zeroclaw-api/src/agent.rs
+index 0fd1a02..ce142b1 100644
+--- a/crates/zeroclaw-api/src/agent.rs
++++ b/crates/zeroclaw-api/src/agent.rs
+@@ -227,6 +227,10 @@ pub enum TurnEvent {
+         /// `cache_read_input_tokens`, OpenAI `cached_tokens`). Subset of
+         /// `input_tokens` — adding would double-count.
+         cached_input_tokens: Option<u64>,
++        /// Tokens written to the provider's prompt cache on this call
++        /// (Anthropic `cache_creation_input_tokens`). Subset of
++        /// `input_tokens`, disjoint from `cached_input_tokens`.
++        cache_creation_input_tokens: Option<u64>,
+         output_tokens: Option<u64>,
+         cost_usd: Option<f64>,
+         /// Proactive trim threshold resolved for the provider/model route that
+diff --git a/crates/zeroclaw-channels/src/orchestrator/acp_server.rs b/crates/zeroclaw-channels/src/orchestrator/acp_server.rs
+index 9f2023d..b4da6b9 100644
+--- a/crates/zeroclaw-channels/src/orchestrator/acp_server.rs
++++ b/crates/zeroclaw-channels/src/orchestrator/acp_server.rs
+@@ -4055,6 +4055,7 @@ mod tests {
+         let event = TurnEvent::Usage {
+             input_tokens: Some(10),
+             cached_input_tokens: Some(2),
++            cache_creation_input_tokens: None,
+             output_tokens: Some(3),
+             cost_usd: Some(0.01),
+             // This test asserts only that a Usage event produces no ACP
+@@ -4139,6 +4140,7 @@ mod tests {
+         let event = TurnEvent::Usage {
+             input_tokens: None,
+             cached_input_tokens: None,
++            cache_creation_input_tokens: None,
+             output_tokens: None,
+             cost_usd: None,
+             context_token_budget: Some(180_000),
+diff --git a/crates/zeroclaw-gateway/src/chat_core.rs b/crates/zeroclaw-gateway/src/chat_core.rs
+index 2470a63..eb56fcf 100644
+--- a/crates/zeroclaw-gateway/src/chat_core.rs
++++ b/crates/zeroclaw-gateway/src/chat_core.rs
+@@ -1079,6 +1079,7 @@ impl ContextMeter {
+                             "input_tokens": entry.input_tokens,
+                             "output_tokens": entry.output_tokens,
+                             "cached_input_tokens": entry.cached_input_tokens,
++                            "cache_creation_input_tokens": entry.cache_creation_input_tokens,
+                             "cost_usd": entry.cost_usd,
+                         })
+                     })
+diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
+index a703d19..c74c108 100644
+--- a/crates/zeroclaw-gateway/src/ws.rs
++++ b/crates/zeroclaw-gateway/src/ws.rs
+@@ -2626,6 +2626,8 @@ struct ProviderUsageEntry {
+     input_tokens: u64,
+     output_tokens: u64,
+     cached_input_tokens: u64,
++    /// Prompt-cache writes (Anthropic `cache_creation_input_tokens`).
++    cache_creation_input_tokens: u64,
+     cost_usd: f64,
+ }
+ 
+@@ -2677,6 +2679,7 @@ impl UsageFold {
+         let zeroclaw_api::agent::TurnEvent::Usage {
+             input_tokens,
+             cached_input_tokens,
++            cache_creation_input_tokens,
+             output_tokens,
+             cost_usd,
+             context_token_budget,
+@@ -2748,6 +2751,10 @@ impl UsageFold {
+         if let Some(ct) = cached_input_tokens {
+             entry.cached_input_tokens = entry.cached_input_tokens.saturating_add(ct);
+         }
++        if let Some(cw) = cache_creation_input_tokens {
++            entry.cache_creation_input_tokens =
++                entry.cache_creation_input_tokens.saturating_add(cw);
++        }
+         if let Some(cu) = cost_usd {
+             entry.cost_usd += cu;
+         }
+@@ -2826,6 +2833,7 @@ fn build_done_frame_json(
+             "input_tokens": e.input_tokens,
+             "output_tokens": e.output_tokens,
+             "cached_input_tokens": e.cached_input_tokens,
++            "cache_creation_input_tokens": e.cache_creation_input_tokens,
+             "cost_usd": e.cost_usd,
+         })).collect::<Vec<_>>(),
+     });
+@@ -8084,6 +8092,7 @@ data: {\"type\":\"message_stop\"}\n\n",
+         zeroclaw_api::agent::TurnEvent::Usage {
+             input_tokens,
+             cached_input_tokens,
++            cache_creation_input_tokens: None,
+             output_tokens,
+             cost_usd,
+             context_token_budget: None,
+@@ -8375,6 +8384,53 @@ data: {\"type\":\"message_stop\"}\n\n",
+         );
+     }
+ 
++    /// Prompt-cache writes sum per (provider, model) and reach the done
++    /// frame's `usage_by_provider` next to the cache reads.
++    #[test]
++    fn cache_writes_fold_into_done_frame() {
++        let mut fold = UsageFold::default();
++        for (cached, writes) in [(None, Some(300)), (Some(900), None), (Some(1200), Some(50))] {
++            let mut event = usage_event(
++                "anthropic.opus",
++                "claude-opus",
++                Some(1300),
++                cached,
++                Some(10),
++                None,
++                true,
++            );
++            if let zeroclaw_api::agent::TurnEvent::Usage {
++                ref mut cache_creation_input_tokens,
++                ..
++            } = event
++            {
++                *cache_creation_input_tokens = writes;
++            }
++            fold.apply(event);
++        }
++        let entries = fold.take_sorted_entries();
++        assert_eq!(entries[0].cached_input_tokens, 2100);
++        assert_eq!(entries[0].cache_creation_input_tokens, 350);
++        let meta = DoneFrameMeta {
++            full_response: "ok",
++            input_tokens: Some(3900),
++            output_tokens: Some(30),
++            tokens_used: Some(3930),
++            cost_usd: None,
++            model: "claude-opus",
++            provider: "anthropic.opus",
++            provider_ref: "anthropic.opus",
++            max_context_tokens: 800_000,
++            model_context_window: None,
++            last_input_tokens: Some(1300),
++            last_serving_provider_ref: Some("anthropic.opus"),
++            last_serving_model: Some("claude-opus"),
++        };
++        let done = build_done_frame_json(&meta, &entries);
++        assert_eq!(done["usage_by_provider"][0]["cache_creation_input_tokens"], 350);
++        assert_eq!(done["usage_by_provider"][0]["cached_input_tokens"], 2100);
++    }
++
+     #[test]
+     fn done_frame_accepted_usageless_route_serializes_null_snapshot() {
+         // Standalone wire-boundary pin for the accepted usage-less route,
+@@ -8387,6 +8443,7 @@ data: {\"type\":\"message_stop\"}\n\n",
+             input_tokens: 1000,
+             output_tokens: 100,
+             cached_input_tokens: 0,
++            cache_creation_input_tokens: 0,
+             cost_usd: 0.02,
+         }];
+         let meta = DoneFrameMeta {
+diff --git a/crates/zeroclaw-gateway/tests/golden/ws_chat_turn_completes.json b/crates/zeroclaw-gateway/tests/golden/ws_chat_turn_completes.json
+index 0070678..454de65 100644
+--- a/crates/zeroclaw-gateway/tests/golden/ws_chat_turn_completes.json
++++ b/crates/zeroclaw-gateway/tests/golden/ws_chat_turn_completes.json
+@@ -67,6 +67,7 @@
+         "type": "done",
+         "usage_by_provider": [
+           {
++            "cache_creation_input_tokens": 0,
+             "cached_input_tokens": 0,
+             "cost_usd": 0.0,
+             "input_tokens": 10,
+diff --git a/crates/zeroclaw-rpc-proto/src/types.rs b/crates/zeroclaw-rpc-proto/src/types.rs
+index dfa2e92..03f2920 100644
+--- a/crates/zeroclaw-rpc-proto/src/types.rs
++++ b/crates/zeroclaw-rpc-proto/src/types.rs
+@@ -1881,6 +1881,9 @@ rpc_type! {
+         pub input_tokens: u64,
+         pub output_tokens: u64,
+         pub cached_input_tokens: u64,
++        /// Prompt-cache writes (Anthropic `cache_creation_input_tokens`).
++        #[serde(default)]
++        pub cache_creation_input_tokens: u64,
+         pub cost_usd: f64,
+     }
+ }
+@@ -2213,6 +2216,7 @@ mod tests {
+                     input_tokens: 10,
+                     output_tokens: 5,
+                     cached_input_tokens: 0,
++                    cache_creation_input_tokens: 0,
+                     cost_usd: 0.25,
+                 }],
+             })),
+diff --git a/crates/zeroclaw-runtime/src/agent/subagent_events.rs b/crates/zeroclaw-runtime/src/agent/subagent_events.rs
+index f625a77..b9c2dba 100644
+--- a/crates/zeroclaw-runtime/src/agent/subagent_events.rs
++++ b/crates/zeroclaw-runtime/src/agent/subagent_events.rs
+@@ -93,6 +93,7 @@ mod tests {
+         TurnEvent::Usage {
+             input_tokens: Some(10),
+             cached_input_tokens: None,
++            cache_creation_input_tokens: None,
+             output_tokens: Some(2),
+             cost_usd: None,
+             context_token_budget: None,
+diff --git a/crates/zeroclaw-runtime/src/agent/turn/execution.rs b/crates/zeroclaw-runtime/src/agent/turn/execution.rs
+index c0643ba..a66b9a8 100644
+--- a/crates/zeroclaw-runtime/src/agent/turn/execution.rs
++++ b/crates/zeroclaw-runtime/src/agent/turn/execution.rs
+@@ -42,6 +42,7 @@ pub struct SettledAttemptSummary {
+     pub model: String,
+     pub input_tokens: Option<u64>,
+     pub cached_input_tokens: Option<u64>,
++    pub cache_creation_input_tokens: Option<u64>,
+     pub output_tokens: Option<u64>,
+     pub cost_usd: Option<f64>,
+     pub accepted: bool,
+@@ -61,6 +62,7 @@ fn extend_rejected_summaries(out: &mut Vec<SettledAttemptSummary>, attempts: &[A
+             model: billable.attempt.model().to_string(),
+             input_tokens: billable.usage.input_tokens,
+             cached_input_tokens: billable.usage.cached_input_tokens,
++            cache_creation_input_tokens: billable.usage.cache_creation_input_tokens,
+             output_tokens: billable.usage.output_tokens,
+             cost_usd: crate::agent::cost::compute_cost_usd(
+                 billable.attempt.provider_ref(),
+@@ -170,6 +172,10 @@ impl ResolvedModelAccess<'_> {
+                         .usage
+                         .as_ref()
+                         .and_then(|usage| usage.cached_input_tokens),
++                    cache_creation_input_tokens: response
++                        .usage
++                        .as_ref()
++                        .and_then(|usage| usage.cache_creation_input_tokens),
+                     output_tokens: response
+                         .usage
+                         .as_ref()
+diff --git a/crates/zeroclaw-runtime/src/agent/turn/max_iter.rs b/crates/zeroclaw-runtime/src/agent/turn/max_iter.rs
+index eb5978f..1ae9182 100644
+--- a/crates/zeroclaw-runtime/src/agent/turn/max_iter.rs
++++ b/crates/zeroclaw-runtime/src/agent/turn/max_iter.rs
+@@ -52,6 +52,7 @@ async fn emit_summary_attempt_usage(
+             sink.send(TurnEvent::Usage {
+                 input_tokens: summary.input_tokens,
+                 cached_input_tokens: summary.cached_input_tokens,
++                cache_creation_input_tokens: summary.cache_creation_input_tokens,
+                 output_tokens: summary.output_tokens,
+                 cost_usd: summary.cost_usd,
+                 context_token_budget: None,
+@@ -2241,6 +2242,7 @@ mod tests {
+             model: "m".into(),
+             input_tokens: Some(input),
+             cached_input_tokens: None,
++            cache_creation_input_tokens: None,
+             output_tokens: Some(1),
+             cost_usd: Some(0.01),
+             accepted,
+diff --git a/crates/zeroclaw-runtime/src/agent/turn/mod.rs b/crates/zeroclaw-runtime/src/agent/turn/mod.rs
+index 4c3ca93..460de80 100644
+--- a/crates/zeroclaw-runtime/src/agent/turn/mod.rs
++++ b/crates/zeroclaw-runtime/src/agent/turn/mod.rs
+@@ -1602,6 +1602,7 @@ async fn emit_rejected_attempt_usage(
+             sink.send(TurnEvent::Usage {
+                 input_tokens: billable.usage.input_tokens,
+                 cached_input_tokens: billable.usage.cached_input_tokens,
++                cache_creation_input_tokens: billable.usage.cache_creation_input_tokens,
+                 output_tokens: billable.usage.output_tokens,
+                 cost_usd,
+                 context_token_budget: None,
+diff --git a/crates/zeroclaw-runtime/src/agent/turn/parse_response.rs b/crates/zeroclaw-runtime/src/agent/turn/parse_response.rs
+index 7d3158d..7edb228 100644
+--- a/crates/zeroclaw-runtime/src/agent/turn/parse_response.rs
++++ b/crates/zeroclaw-runtime/src/agent/turn/parse_response.rs
+@@ -431,6 +431,7 @@ pub(crate) async fn record_accepted_chat_response(
+         sink.send(TurnEvent::Usage {
+             input_tokens,
+             cached_input_tokens,
++            cache_creation_input_tokens: usage.and_then(|u| u.cache_creation_input_tokens),
+             output_tokens,
+             cost_usd,
+             context_token_budget: Some(ctx.context_limits.context_token_budget as u64),
+@@ -1297,6 +1298,46 @@ mod cost_usd_regression_tests {
+         assert!(rx.try_recv().is_err(), "must emit exactly one Usage event");
+     }
+ 
++    /// Prompt-cache writes reported by the provider ride on the accepted
++    /// Usage event next to the cache reads.
++    #[tokio::test]
++    async fn cache_writes_reach_the_accepted_usage_event() {
++        let (tx, mut rx) = tokio::sync::mpsc::channel::<TurnEvent>(4);
++        let pacing = zeroclaw_config::schema::PacingConfig::default();
++        let ctx = estimate_test_ctx(&tx, &pacing, "anthropic", "claude", "turn-cache-writes");
++        let usage = zeroclaw_providers::traits::TokenUsage {
++            input_tokens: Some(1_000),
++            output_tokens: Some(10),
++            cached_input_tokens: Some(600),
++            cache_creation_input_tokens: Some(300),
++        };
++        record_accepted_chat_response(
++            &ctx,
++            "anthropic",
++            "claude",
++            "ok",
++            &[],
++            0,
++            Some(&usage),
++            &[ChatMessage::user("hi")],
++            std::time::Instant::now(),
++            0,
++            None,
++        )
++        .await;
++        match rx.try_recv().expect("accepted response must emit Usage") {
++            TurnEvent::Usage {
++                cached_input_tokens,
++                cache_creation_input_tokens,
++                ..
++            } => {
++                assert_eq!(cached_input_tokens, Some(600));
++                assert_eq!(cache_creation_input_tokens, Some(300));
++            }
++            other => panic!("expected TurnEvent::Usage, got {other:?}"),
++        }
++    }
++
+     /// A `spawn_subagent` child run has no stream of its own: its accepted
+     /// usage goes to the enclosing parent sink, keyed by the spawn's call id.
+     #[tokio::test]
+diff --git a/crates/zeroclaw-runtime/src/rpc/dispatch.rs b/crates/zeroclaw-runtime/src/rpc/dispatch.rs
+index 89daf49..a632ca8 100644
+--- a/crates/zeroclaw-runtime/src/rpc/dispatch.rs
++++ b/crates/zeroclaw-runtime/src/rpc/dispatch.rs
+@@ -32119,6 +32119,7 @@ mod tests {
+             model_context_window: None,
+             input_tokens: Some(100),
+             cached_input_tokens: None,
++            cache_creation_input_tokens: None,
+             output_tokens: Some(50),
+             cost_usd: Some(0.01),
+             provider_ref: String::new(),
+@@ -32210,6 +32211,7 @@ mod tests {
+             model_context_window: None,
+             input_tokens: Some(100),
+             cached_input_tokens: None,
++            cache_creation_input_tokens: None,
+             output_tokens: Some(50),
+             cost_usd: None,
+             provider_ref: String::new(),
+@@ -32367,6 +32369,7 @@ mod tests {
+             model_context_window: None,
+             input_tokens: Some(100),
+             cached_input_tokens: None,
++            cache_creation_input_tokens: None,
+             output_tokens: Some(50),
+             cost_usd: None,
+             provider_ref: String::new(),
+@@ -32458,6 +32461,7 @@ mod tests {
+             model_context_window: None,
+             input_tokens: Some(1000),
+             cached_input_tokens: None,
++            cache_creation_input_tokens: None,
+             output_tokens: Some(500),
+             cost_usd: Some(0.01),
+             provider_ref: "openai.default".to_string(),
+@@ -32509,6 +32513,7 @@ mod tests {
+         let event = TurnEvent::Usage {
+             input_tokens: Some(100),
+             cached_input_tokens: None,
++            cache_creation_input_tokens: None,
+             output_tokens: Some(50),
+             cost_usd: Some(0.01),
+             context_token_budget: Some(180_000),
+@@ -32542,6 +32547,7 @@ mod tests {
+         let event = TurnEvent::Usage {
+             input_tokens: None,
+             cached_input_tokens: None,
++            cache_creation_input_tokens: None,
+             output_tokens: None,
+             cost_usd: None,
+             context_token_budget: Some(180_000),
+@@ -32572,6 +32578,7 @@ mod tests {
+         let event = TurnEvent::Usage {
+             input_tokens: Some(100),
+             cached_input_tokens: None,
++            cache_creation_input_tokens: None,
+             output_tokens: Some(50),
+             cost_usd: Some(0.01),
+             context_token_budget: Some(180_000),
+@@ -32596,6 +32603,7 @@ mod tests {
+         let event = TurnEvent::Usage {
+             input_tokens: None,
+             cached_input_tokens: Some(80_000),
++            cache_creation_input_tokens: None,
+             output_tokens: Some(7),
+             cost_usd: None,
+             context_token_budget: Some(180_000),
+@@ -32627,6 +32635,7 @@ mod tests {
+         let event = TurnEvent::Usage {
+             input_tokens: None,
+             cached_input_tokens: None,
++            cache_creation_input_tokens: None,
+             output_tokens: Some(7),
+             cost_usd: None,
+             context_token_budget: Some(180_000),
+@@ -32653,6 +32662,7 @@ mod tests {
+         let event = TurnEvent::Usage {
+             input_tokens: Some(100),
+             cached_input_tokens: None,
++            cache_creation_input_tokens: None,
+             output_tokens: Some(50),
+             cost_usd: Some(0.01),
+             context_token_budget: Some(180_000),
+@@ -32807,6 +32817,7 @@ mod tests {
+         let event = TurnEvent::Usage {
+             input_tokens: Some(100),
+             cached_input_tokens: None,
++            cache_creation_input_tokens: None,
+             output_tokens: Some(50),
+             cost_usd: Some(0.01),
+             context_token_budget: Some(max_ctx),
+@@ -32835,6 +32846,7 @@ mod tests {
+         let event = TurnEvent::Usage {
+             input_tokens: None,
+             cached_input_tokens: None,
++            cache_creation_input_tokens: None,
+             output_tokens: Some(50),
+             cost_usd: None,
+             context_token_budget: None,
+@@ -32859,6 +32871,7 @@ mod tests {
+         let event = TurnEvent::Usage {
+             input_tokens: Some(25_000),
+             cached_input_tokens: Some(15_000),
++            cache_creation_input_tokens: None,
+             output_tokens: Some(200),
+             cost_usd: None,
+             context_token_budget: Some(200_000),
+@@ -32884,6 +32897,7 @@ mod tests {
+         let event = TurnEvent::Usage {
+             input_tokens: None,
+             cached_input_tokens: Some(80_000),
++            cache_creation_input_tokens: None,
+             output_tokens: Some(100),
+             cost_usd: None,
+             context_token_budget: Some(100_000),
+diff --git a/crates/zeroclaw-runtime/src/rpc/turn.rs b/crates/zeroclaw-runtime/src/rpc/turn.rs
+index fce36f5..beb5620 100644
+--- a/crates/zeroclaw-runtime/src/rpc/turn.rs
++++ b/crates/zeroclaw-runtime/src/rpc/turn.rs
+@@ -477,6 +477,7 @@ impl TurnUsageFold {
+         let TurnEvent::Usage {
+             input_tokens,
+             cached_input_tokens,
++            cache_creation_input_tokens,
+             output_tokens,
+             cost_usd,
+             context_token_budget,
+@@ -526,6 +527,10 @@ impl TurnUsageFold {
+         if let Some(ct) = cached_input_tokens {
+             entry.cached_input_tokens = entry.cached_input_tokens.saturating_add(*ct);
+         }
++        if let Some(cw) = cache_creation_input_tokens {
++            entry.cache_creation_input_tokens =
++                entry.cache_creation_input_tokens.saturating_add(*cw);
++        }
+         if let Some(cu) = cost_usd {
+             entry.cost_usd += cu;
+         }
+@@ -600,6 +605,7 @@ mod tests {
+         TurnEvent::Usage {
+             input_tokens: input,
+             cached_input_tokens: None,
++            cache_creation_input_tokens: None,
+             output_tokens: output,
+             cost_usd: cost,
+             context_token_budget: Some(1000),
+@@ -677,6 +683,7 @@ mod tests {
+         fold.apply(&TurnEvent::Usage {
+             input_tokens: None,
+             cached_input_tokens: None,
++            cache_creation_input_tokens: None,
+             output_tokens: None,
+             cost_usd: None,
+             context_token_budget: Some(180_000),
+@@ -696,6 +703,26 @@ mod tests {
+         assert_eq!(totals.cost_usd, None);
+     }
+ 
++    #[test]
++    fn cache_writes_fold_per_provider() {
++        let mut fold = TurnUsageFold::default();
++        for writes in [Some(300), None, Some(50)] {
++            let mut event = usage("a.primary", "m1", Some(10), Some(1), None, true);
++            if let TurnEvent::Usage {
++                cache_creation_input_tokens,
++                ..
++            } = &mut event
++            {
++                *cache_creation_input_tokens = writes;
++            }
++            fold.apply(&event);
++        }
++        let totals = fold.totals(None).expect("usage arrived");
++        assert_eq!(totals.usage_by_provider[0].cache_creation_input_tokens, 350);
++        let wire = serde_json::to_value(&totals).unwrap();
++        assert_eq!(wire["usage_by_provider"][0]["cache_creation_input_tokens"], 350);
++    }
++
+     // ── Matrix test support items (module-level) ──────────────────────────
+ 
+     use crate::agent::dispatcher::NativeToolDispatcher;
+diff --git a/docs/book/src/architecture/zeroclaw-rpc.openrpc.json b/docs/book/src/architecture/zeroclaw-rpc.openrpc.json
+index a28c738..4c24e93 100644
+--- a/docs/book/src/architecture/zeroclaw-rpc.openrpc.json
++++ b/docs/book/src/architecture/zeroclaw-rpc.openrpc.json
+@@ -2773,6 +2773,13 @@
+       "ProviderUsageTotals": {
+         "description": "Per-(provider, model) usage for one turn. Counts every billable\nattempt, including rejected fallback attempts.",
+         "properties": {
++          "cache_creation_input_tokens": {
++            "default": 0,
++            "description": "Prompt-cache writes (Anthropic `cache_creation_input_tokens`).",
++            "format": "uint64",
++            "minimum": 0,
++            "type": "integer"
++          },
+           "cached_input_tokens": {
+             "format": "uint64",
+             "minimum": 0,
+-- 
+2.56.1
+

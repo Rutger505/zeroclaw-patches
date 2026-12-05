@@ -95,7 +95,7 @@ jobs:
 
       - name: Test patched code
         working-directory: zeroclaw
-        run: cargo test --locked -p zeroclaw-config -p zeroclaw-gateway -p zeroclaw-tools -p zeroclaw-infra -p zeroclaw-runtime -p zeroclaw-providers -p zeroclaw-channels --lib -- ws_approval ask_user detach_mid_turn attach ws_turn_watch sessions_list_ list_sessions_ fts5_search subagent_event subagent_usage repo_docs sticky_ truncate_messages_ truncate_route_ rate_limit_ turn_resume_ steer_inbox_ turn_watchdog_ cron_origin_ cross_channel_ paths_unrestricted_
+        run: cargo test --locked -p zeroclaw-config -p zeroclaw-gateway -p zeroclaw-tools -p zeroclaw-infra -p zeroclaw-runtime -p zeroclaw-providers -p zeroclaw-channels --lib -- ws_approval ask_user detach_mid_turn attach ws_turn_watch sessions_list_ list_sessions_ fts5_search subagent_event subagent_usage repo_docs sticky_ truncate_messages_ truncate_route_ rate_limit_ turn_resume_ steer_inbox_ turn_watchdog_ cron_origin_ cross_channel_ paths_unrestricted_ cache_writes_
 
       - name: Build web dashboard
         working-directory: zeroclaw

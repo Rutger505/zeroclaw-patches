@@ -1,0 +1,2355 @@
+From 212884b967d9e7f27431af07e89948c69fb3ca48 Mon Sep 17 00:00:00 2001
+From: x <a@b>
+Date: Sun, 6 Dec 2026 13:38:21 +0000
+Subject: [PATCH] feat(agent): park rate-limited turns until the provider
+ resets
+
+---
+ .../src/orchestrator/cross_channel.rs         |  22 +-
+ .../zeroclaw-channels/src/orchestrator/mod.rs |  76 ++-
+ .../src/orchestrator/turn_resume.rs           | 155 +++++
+ crates/zeroclaw-gateway/src/api.rs            | 104 ++++
+ crates/zeroclaw-gateway/src/lib.rs            |   1 +
+ crates/zeroclaw-gateway/src/ws.rs             | 253 +++++++-
+ crates/zeroclaw-gateway/src/ws_channel.rs     |  24 +
+ crates/zeroclaw-infra/src/lib.rs              |   1 +
+ crates/zeroclaw-infra/src/rate_limits.rs      | 118 ++++
+ crates/zeroclaw-infra/src/turn_journal.rs     | 565 +++++++++++++++++-
+ crates/zeroclaw-providers/src/reliable.rs     | 173 +++++-
+ crates/zeroclaw-runtime/src/agent/mod.rs      |   1 +
+ .../src/agent/rate_limit_park.rs              | 201 +++++++
+ .../src/agent/turn_journal.rs                 |  18 +
+ crates/zeroclaw-runtime/src/cron/scheduler.rs | 153 +++++
+ 15 files changed, 1837 insertions(+), 28 deletions(-)
+ create mode 100644 crates/zeroclaw-infra/src/rate_limits.rs
+ create mode 100644 crates/zeroclaw-runtime/src/agent/rate_limit_park.rs
+
+diff --git a/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs b/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs
+index 37ad08f..226ad5e 100644
+--- a/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs
++++ b/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs
+@@ -57,8 +57,9 @@ pub trait ChannelTurnSink: Send + Sync {
+     /// notices); its final reply arrives in [`Self::ended`] instead.
+     fn notice(&self, text: &str);
+     /// The turn ended: `outcome` is done | no_reply | cancelled | timeout |
+-    /// failed | context_overflow; `reply` the delivered answer (done), `marker` the
+-    /// history marker of a failure.
++    /// failed | context_overflow | rate_limit_wait; `reply` the delivered
++    /// answer (done), `marker` the history marker of a failure (for
++    /// rate_limit_wait: the `rate_limit_wait` frame as JSON).
+     fn ended(&self, outcome: &str, reply: Option<&str>, marker: Option<&str>);
+     /// A message of this conversation offered to the running turn as
+     /// steering (`queued: false`, as it is accepted), or left to run as its
+@@ -515,6 +516,23 @@ pub(super) fn turn_reply(session_key: &str, reply: &str) {
+     }
+ }
+ 
++/// Queue a channel message on the inbound path (a parked turn resuming).
++/// False when the channels do not run.
++pub(super) async fn reinject(msg: ChannelMessage) -> bool {
++    let tx = { lock(&INBOUND).as_ref().and_then(mpsc::WeakSender::upgrade) };
++    match tx {
++        Some(tx) => tx.send(msg).await.is_ok(),
++        None => false,
++    }
++}
++
++/// The turn on `session_key` parked on a provider rate limit: its sockets
++/// get `frame` (`rate_limit_wait`) as the terminal frame (carried as the
++/// end marker of outcome `rate_limit_wait`).
++pub(super) fn turn_parked(session_key: &str, frame: &serde_json::Value) {
++    turn_ended(session_key, "rate_limit_wait", Some(&frame.to_string()));
++}
++
+ /// The turn on `session_key` ended (called from `turn_resume::end_turn`).
+ pub(super) fn turn_ended(session_key: &str, outcome: &str, marker: Option<&str>) {
+     if let Some(view) = view(session_key) {
+diff --git a/crates/zeroclaw-channels/src/orchestrator/mod.rs b/crates/zeroclaw-channels/src/orchestrator/mod.rs
+index a2a5346..db5b1cb 100644
+--- a/crates/zeroclaw-channels/src/orchestrator/mod.rs
++++ b/crates/zeroclaw-channels/src/orchestrator/mod.rs
+@@ -11389,9 +11389,32 @@ async fn process_channel_message_body(
+             }
+         }
+         LlmExecutionResult::Completed(Ok(Err(e))) => {
+-            if zeroclaw_runtime::agent::loop_::is_tool_loop_cancelled(&e)
+-                || cancellation_token.is_cancelled()
+-            {
++            let cancelled = zeroclaw_runtime::agent::loop_::is_tool_loop_cancelled(&e)
++                || cancellation_token.is_cancelled();
++            // A provider rate limit parks the turn (journal kept, resumed at
++            // the reset) instead of failing it; after the last wait it fails.
++            let rate_limit_park = if cancelled {
++                None
++            } else {
++                zeroclaw_runtime::agent::rate_limit_park::park_rate_limited(
++                    channel_turn_journal.as_ref(),
++                    &e,
++                    Some(route.model_provider.as_str()),
++                    chrono::Utc::now(),
++                )
++            };
++            let (parked, rate_limit_exhausted) = match rate_limit_park {
++                Some(zeroclaw_runtime::agent::rate_limit_park::RateLimitPark::Parked {
++                    pending,
++                    info,
++                }) => (Some((pending, info)), None),
++                Some(zeroclaw_runtime::agent::rate_limit_park::RateLimitPark::Exhausted {
++                    provider,
++                    ..
++                }) => (None, Some(provider)),
++                None => (None, None),
++            };
++            if cancelled {
+                 ::zeroclaw_log::record!(
+                     INFO,
+                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+@@ -11435,6 +11458,45 @@ async fn process_channel_message_body(
+                         &format!("Failed to cancel draft on {}", channel.name())
+                     );
+                 }
++            } else if let Some((pending, info)) = parked {
++                // No closing row, no failed end: the user message leaves the
++                // history (the resumed run appends it again) and the
++                // journal stays for the resume.
++                let rolled_back = !history_resync_failed
++                    && rollback_orphan_user_turn(ctx.as_ref(), &history_key, &timestamped_content);
++                let frame = zeroclaw_infra::turn_journal::rate_limit_wait_frame(
++                    &pending.turn_id,
++                    &info,
++                    pending.parks,
++                );
++                cross_channel::turn_parked(&history_key, &frame);
++                ::zeroclaw_log::record!(
++                    INFO,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Defer)
++                        .with_attrs(::serde_json::json!({
++                            "session_key": history_key,
++                            "trace_id": pending.turn_id,
++                            "model_provider": route.model_provider,
++                            "provider": info.provider,
++                            "resume_at": info.resume_at().to_rfc3339(),
++                            "park": pending.parks,
++                            "user_message_rolled_back": rolled_back,
++                        })),
++                    "channel turn waits for the provider rate limit to reset"
++                );
++                if let Some(channel) = target_channel.as_ref() {
++                    if let Some(draft_id) = draft_message_id.as_deref() {
++                        let _ = channel.cancel_draft(&msg.reply_target, draft_id).await;
++                    }
++                    let notice = zeroclaw_runtime::agent::rate_limit_park::wait_notice(
++                        &info,
++                        zeroclaw_runtime::agent::rate_limit_park::local_timezone(),
++                    );
++                    let _ = channel
++                        .send(&SendMessage::reply_to(&msg, notice).suppress_voice())
++                        .await;
++                }
++                turn_resume::schedule_park_resume(pending);
+             } else if is_context_window_overflow_error(&e) {
+                 // History is compacted and the user asked to resend: the
+                 // turn ends without closing rows.
+@@ -11577,7 +11639,13 @@ async fn process_channel_message_body(
+                     }
+                 }
+                 if let Some(channel) = target_channel.as_ref() {
+-                    let user_msg = channel_user_error_message(&e, &safe_error);
++                    let user_msg = match rate_limit_exhausted.as_deref() {
++                        Some(provider) => format!(
++                            "⚠️ Error: {}",
++                            zeroclaw_runtime::agent::rate_limit_park::exhausted_message(provider)
++                        ),
++                        None => channel_user_error_message(&e, &safe_error),
++                    };
+                     // Cancel any in-progress draft (don't finalize it with the
+                     // error text, which would trigger TTS on the error message)
+                     // then deliver the error as a plain suppressed send.
+diff --git a/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs b/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
+index 8cb6199..1d80c80 100644
+--- a/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
++++ b/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
+@@ -112,6 +112,7 @@ pub(super) fn offer_steer(
+         .get(lane_key)
+         .map(|inbox| inbox.sender.clone());
+     let Some(sender) = sender else {
++        steer_parked_turn(ctx, msg, lane_key, delivery_id);
+         return;
+     };
+     let claim = steered_key(lane_key, delivery_id);
+@@ -162,6 +163,142 @@ pub(super) fn offer_steer(
+     }
+ }
+ 
++/// A message for a conversation whose turn waits for a provider rate limit:
++/// journaled into that turn (delivered when it runs again, like steering a
++/// killed turn) and its queued copy skipped. Not the parked turn's own
++/// message re-entering to resume it.
++fn steer_parked_turn(
++    ctx: &ChannelRuntimeContext,
++    msg: &ChannelMessage,
++    lane_key: &str,
++    delivery_id: &str,
++) -> bool {
++    let history_key = super::runtime_conversation_history_key(ctx, msg);
++    let text = timestamped_channel_user_history_content(msg, WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL);
++    let journaled = zeroclaw_infra::turn_journal::journal_steer_if_pending_where(
++        &history_key,
++        &text,
++        |pending| {
++            pending.origin == Origin::Channel
++                && pending.park.is_some()
++                && pending.target["id"].as_str() != Some(msg.id.as_str())
++        },
++    );
++    if journaled {
++        STEERED
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .insert(steered_key(lane_key, delivery_id));
++        ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Defer)
++                .with_attrs(::serde_json::json!({"session_key": history_key})),
++            "channel message steered into the turn waiting for a rate limit"
++        );
++    }
++    journaled
++}
++
++/// Parked channel turns with a resume scheduled in this process (one
++/// waiter per turn, also across a reload).
++static SCHEDULED_PARKS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
++
++/// Run a parked channel turn again once its rate limit resets: its message
++/// re-enters the inbound path (like a killed turn's resume) and the run
++/// picks the journal up. Channels not running then: the next start or
++/// reload schedules it again.
++pub(super) fn schedule_park_resume(pending: zeroclaw_infra::turn_journal::PendingResume) {
++    if !SCHEDULED_PARKS
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner)
++        .insert(pending.turn_id.clone())
++    {
++        return;
++    }
++    zeroclaw_spawn::spawn!(async move {
++        if let Some(info) = pending.park.as_ref() {
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Schedule)
++                    .with_attrs(::serde_json::json!({
++                        "session_key": pending.session_key,
++                        "trace_id": pending.turn_id,
++                        "provider": info.provider,
++                        "resume_at": info.resume_at().to_rfc3339(),
++                    })),
++                "parked channel turn scheduled"
++            );
++            zeroclaw_runtime::agent::rate_limit_park::sleep_until_resume(info).await;
++        }
++        SCHEDULED_PARKS
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .remove(&pending.turn_id);
++        if !zeroclaw_infra::turn_journal::still_pending(&pending) {
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
++                    .with_attrs(::serde_json::json!({
++                        "session_key": pending.session_key,
++                        "trace_id": pending.turn_id,
++                    })),
++                "parked channel turn no longer waiting (cancelled); not resumed"
++            );
++            return;
++        }
++        let Some(message) = resume_message(&pending.target) else {
++            abandon_channel_resume(&pending, "unreadable reply target");
++            return;
++        };
++        let resumed = super::cross_channel::reinject(message).await;
++        ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Start).with_attrs(
++                ::serde_json::json!({
++                    "session_key": pending.session_key,
++                    "trace_id": pending.turn_id,
++                    "provider": pending.park.as_ref().map(|park| park.provider.clone()),
++                    "park": pending.parks,
++                    "queued": resumed,
++                })
++            ),
++            "resuming channel turn after its rate limit reset"
++        );
++        if !resumed {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Defer)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({
++                        "session_key": pending.session_key,
++                        "trace_id": pending.turn_id,
++                    })),
++                "channels not running; parked channel turn resumes when they start"
++            );
++        }
++    });
++}
++
++fn abandon_channel_resume(pending: &zeroclaw_infra::turn_journal::PendingResume, reason: &str) {
++    zeroclaw_infra::turn_journal::claim_pending(&pending.session_key, |claimed| {
++        claimed.turn_id == pending.turn_id
++    });
++    if let Some(journal) = zeroclaw_infra::turn_journal::store() {
++        let _ = journal.delete_turn(&pending.turn_id);
++    }
++    ::zeroclaw_log::record!(
++        WARN,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
++            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++            .with_attrs(::serde_json::json!({
++                "session_key": pending.session_key,
++                "trace_id": pending.turn_id,
++                "reason": reason,
++            })),
++        "parked channel turn not resumed"
++    );
++}
++
+ /// Whether the running turn already took this queued delivery as steering.
+ /// Consumes the mark.
+ pub(super) fn take_steered(lane_key: &str, delivery_id: &str) -> bool {
+@@ -190,6 +327,19 @@ pub(super) fn channel_turn_journal(
+     {
+         return Some(journal);
+     }
++    // A turn of this conversation waits for a rate limit: a fresh journal
++    // would replace its journal, so this one runs without.
++    if zeroclaw_infra::turn_journal::pending(history_key)
++        .is_some_and(|pending| pending.park.is_some())
++    {
++        ::zeroclaw_log::record!(
++            DEBUG,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
++                .with_attrs(::serde_json::json!({"session_key": history_key})),
++            "channel turn runs unjournaled: the conversation has a turn waiting for a rate limit"
++        );
++        return None;
++    }
+     TurnJournal::begin(
+         &uuid::Uuid::new_v4().to_string(),
+         history_key,
+@@ -305,6 +455,11 @@ fn resume_message(target: &serde_json::Value) -> Option<ChannelMessage> {
+ pub(super) fn killed_turn_messages() -> Vec<ChannelMessage> {
+     let mut messages = Vec::new();
+     for pending in zeroclaw_infra::turn_journal::pending_of(Origin::Channel) {
++        if pending.park.is_some() {
++            // Waiting for a rate limit: runs at its reset, not now.
++            schedule_park_resume(pending);
++            continue;
++        }
+         match resume_message(&pending.target) {
+             Some(message) => {
+                 ::zeroclaw_log::record!(
+diff --git a/crates/zeroclaw-gateway/src/api.rs b/crates/zeroclaw-gateway/src/api.rs
+index 601c77e..af9da8d 100644
+--- a/crates/zeroclaw-gateway/src/api.rs
++++ b/crates/zeroclaw-gateway/src/api.rs
+@@ -2426,10 +2426,81 @@ pub async fn handle_api_sessions_running(
+         })
+         .collect();
+     let sessions = with_running_channel_turns(sessions, backend.as_ref());
++    let sessions = with_parked_turns(sessions);
+ 
+     Json(serde_json::json!({ "sessions": sessions })).into_response()
+ }
+ 
++/// Turns waiting for a provider rate limit to reset: their entry (WS ones
++/// stay `running`; channel ones join) gets `parked: true` and `resume_at`.
++fn with_parked_turns(mut sessions: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
++    for pending in zeroclaw_infra::turn_journal::parked() {
++        let Some(park) = pending.park.as_ref() else {
++            continue;
++        };
++        let session_id = pending
++            .session_key
++            .strip_prefix("gw_")
++            .unwrap_or(&pending.session_key)
++            .to_string();
++        let resume_at = park
++            .resume_at()
++            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
++        if let Some(entry) = sessions
++            .iter_mut()
++            .find(|entry| entry["session_id"] == session_id.as_str())
++        {
++            entry["parked"] = true.into();
++            entry["resume_at"] = resume_at.into();
++            continue;
++        }
++        sessions.push(serde_json::json!({
++            "session_id": session_id,
++            "session_key": pending.session_key,
++            "turn_id": pending.turn_id,
++            "origin": pending.origin.as_str(),
++            "parked": true,
++            "resume_at": resume_at,
++        }));
++    }
++    sessions
++}
++
++/// The `GET /api/rate-limits` body at `now`: providers currently limited
++/// (per provider) and the turns waiting for one to reset.
++pub(crate) fn rate_limits_body(now: chrono::DateTime<chrono::Utc>) -> serde_json::Value {
++    let providers = zeroclaw_infra::rate_limits::active(now);
++    let parked: Vec<serde_json::Value> = zeroclaw_infra::turn_journal::parked()
++        .into_iter()
++        .filter_map(|pending| {
++            let park = pending.park.as_ref()?;
++            Some(serde_json::json!({
++                "session_key": pending.session_key,
++                "turn_id": pending.turn_id,
++                "origin": pending.origin.as_str(),
++                "provider": park.provider,
++                "resume_at": park
++                    .resume_at()
++                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
++                "park": pending.parks,
++                "max_parks": zeroclaw_infra::turn_journal::MAX_RATE_LIMIT_PARKS,
++            }))
++        })
++        .collect();
++    serde_json::json!({ "providers": providers, "parked": parked })
++}
++
++/// GET /api/rate-limits — provider rate limits and the turns waiting on them
++pub async fn handle_api_rate_limits(
++    State(state): State<AppState>,
++    headers: HeaderMap,
++) -> impl IntoResponse {
++    if let Err(e) = require_auth(&state, &headers) {
++        return e.into_response();
++    }
++    Json(rate_limits_body(chrono::Utc::now())).into_response()
++}
++
+ /// Channel conversations with a running turn join the list, keyed by their
+ /// full session key (also their `session_id` in `GET /api/sessions`).
+ fn with_running_channel_turns(
+@@ -2540,6 +2611,9 @@ pub async fn handle_api_session_abort(
+             "session abort requested"
+         );
+         Json(serde_json::json!({ "status": "aborted" })).into_response()
++    } else if crate::ws::cancel_parked_turn(&state, &id).await {
++        // A turn waiting for a rate limit to reset: the wait is cancelled.
++        Json(serde_json::json!({ "status": "aborted" })).into_response()
+     } else {
+         Json(serde_json::json!({ "status": "no_active_response" })).into_response()
+     }
+@@ -2595,6 +2669,36 @@ pub(crate) mod tests {
+     use zeroclaw_providers::ModelProvider;
+     use zeroclaw_runtime::security::pairing::PairingGuard;
+ 
++    #[test]
++    fn rate_limit_park_api_body_lists_limited_providers() {
++        let now = chrono::Utc::now();
++        zeroclaw_infra::rate_limits::note(
++            "rate_limit_park.api",
++            now + chrono::TimeDelta::hours(1),
++            Some("five_hour"),
++        );
++        let body = rate_limits_body(now);
++        let entry = body["providers"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .find(|p| p["provider"] == "rate_limit_park.api")
++            .cloned()
++            .expect("noted provider listed");
++        assert_eq!(entry["window"], "five_hour");
++        assert!(entry["resume_at"].is_string() && entry["noted_at"].is_string());
++        assert!(body["parked"].is_array());
++        // Expired limits are gone.
++        let later = rate_limits_body(now + chrono::TimeDelta::hours(2));
++        assert!(
++            !later["providers"]
++                .as_array()
++                .unwrap()
++                .iter()
++                .any(|p| p["provider"] == "rate_limit_park.api")
++        );
++    }
++
+     #[derive(Default)]
+     struct MockMemory {
+         entries: Vec<MemoryEntry>,
+diff --git a/crates/zeroclaw-gateway/src/lib.rs b/crates/zeroclaw-gateway/src/lib.rs
+index 2425f57..6ec353a 100644
+--- a/crates/zeroclaw-gateway/src/lib.rs
++++ b/crates/zeroclaw-gateway/src/lib.rs
+@@ -2738,6 +2738,7 @@ pub async fn run_gateway_with_plugin_webhooks(
+         .route("/api/tuis", get(api::handle_api_tuis))
+         .route("/api/sessions", get(dashboard_core::sessions_list))
+         .route("/api/sessions/running", get(api::handle_api_sessions_running))
++        .route("/api/rate-limits", get(api::handle_api_rate_limits))
+         .route(
+             "/api/sessions/{id}/messages",
+             get(dashboard_core::session_messages).post(api::handle_api_session_message_post),
+diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
+index c74c108..665b883 100644
+--- a/crates/zeroclaw-gateway/src/ws.rs
++++ b/crates/zeroclaw-gateway/src/ws.rs
+@@ -1837,6 +1837,8 @@ where
+     R: futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
+ {
+     let mut announced = false;
++    // The rate-limit wait this socket was told about, if any.
++    let mut announced_park: Option<String> = None;
+     let mut attached = loop {
+         if let Some(attached) = crate::ws_turn_watch::attach(session_key) {
+             break attached;
+@@ -1844,7 +1846,12 @@ where
+         let pending = zeroclaw_infra::turn_journal::pending(session_key)
+             .filter(|pending| pending.origin == zeroclaw_infra::turn_journal::Origin::Ws);
+         let Some(pending) = pending else {
+-            let frame = if announced {
++            let frame = if announced_park
++                .as_deref()
++                .is_some_and(parked_ws_turn_cancelled)
++            {
++                serde_json::json!({ "type": "aborted" })
++            } else if announced {
+                 // The resume this socket waited for never started.
+                 serde_json::json!({
+                     "type": "error",
+@@ -1858,21 +1865,41 @@ where
+         };
+         if !announced {
+             announced = true;
+-            let head = serde_json::json!({
+-                "type": "attached",
+-                "running": true,
+-                "pending": true,
+-                "turn_id": pending.turn_id,
+-                "replayed": 0,
+-                "resumed": true,
+-                "attempt": pending.attempt,
+-            });
++            let head = match pending.park.as_ref() {
++                // Waiting for a rate limit to reset: not running yet.
++                Some(info) => {
++                    announced_park = Some(pending.turn_id.clone());
++                    serde_json::json!({
++                        "type": "attached",
++                        "running": false,
++                        "pending": true,
++                        "turn_id": pending.turn_id,
++                        "replayed": 0,
++                        "rate_limit_wait": zeroclaw_infra::turn_journal::rate_limit_wait_frame(
++                            &pending.turn_id,
++                            info,
++                            pending.parks,
++                        ),
++                    })
++                }
++                None => serde_json::json!({
++                    "type": "attached",
++                    "running": true,
++                    "pending": true,
++                    "turn_id": pending.turn_id,
++                    "replayed": 0,
++                    "resumed": true,
++                    "attempt": pending.attempt,
++                }),
++            };
+             if sender.send(Message::Text(head.to_string().into())).await.is_err() {
+                 return false;
+             }
+         }
+-        // Wait for the resumer to start the turn, answering the client.
+-        let wait = tokio::time::sleep(Duration::from_millis(200));
++        // Wait for the resumer to start the turn, answering the client. A
++        // rate-limit wait lasts minutes to hours: look less often.
++        let poll_ms = if pending.park.is_some() { 1_000 } else { 200 };
++        let wait = tokio::time::sleep(Duration::from_millis(poll_ms));
+         tokio::pin!(wait);
+         loop {
+             tokio::select! {
+@@ -1911,7 +1938,9 @@ where
+         head["attempt"] = serde_json::Value::from(attached.attempt);
+     }
+     // A client told `pending` already has its head; it gets the frames.
+-    let head = (!announced).then_some(head);
++    // A socket told about a rate-limit wait (`running: false`) learns the
++    // turn now runs.
++    let head = (!announced || announced_park.is_some()).then_some(head);
+     for frame in head.into_iter().chain(attached.replay.drain(..)) {
+         if sender.send(Message::Text(frame.to_string().into())).await.is_err() {
+             return false;
+@@ -2178,6 +2207,10 @@ pub(crate) fn resume_killed_ws_turns(state: &AppState) {
+                 continue;
+             }
+         };
++        if pending.park.is_some() {
++            schedule_parked_ws_resume(state, target, pending);
++            continue;
++        }
+         ::zeroclaw_log::record!(
+             INFO,
+             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Start).with_attrs(
+@@ -2196,6 +2229,129 @@ pub(crate) fn resume_killed_ws_turns(state: &AppState) {
+     }
+ }
+ 
++/// Run a parked turn again once its provider rate limit resets: headless,
++/// like a killed turn's resume (journaled rounds replay, steers sent while
++/// it waited are delivered). A wait cancelled meanwhile does nothing.
++fn schedule_parked_ws_resume(
++    state: &AppState,
++    target: WsTurnTarget,
++    pending: zeroclaw_infra::turn_journal::PendingResume,
++) {
++    let state = state.clone();
++    zeroclaw_spawn::spawn!(async move {
++        if let Some(info) = pending.park.as_ref() {
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Schedule)
++                    .with_attrs(::serde_json::json!({
++                        "session_key": pending.session_key,
++                        "trace_id": pending.turn_id,
++                        "provider": info.provider,
++                        "resume_at": info.resume_at().to_rfc3339(),
++                    })),
++                "parked ws turn scheduled"
++            );
++            zeroclaw_runtime::agent::rate_limit_park::sleep_until_resume(info).await;
++        }
++        if !zeroclaw_infra::turn_journal::still_pending(&pending) {
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
++                    .with_attrs(::serde_json::json!({
++                        "session_key": pending.session_key,
++                        "trace_id": pending.turn_id,
++                    })),
++                "parked ws turn no longer waiting (cancelled); not resumed"
++            );
++            return;
++        }
++        ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Start)
++                .with_attrs(::serde_json::json!({
++                    "session_key": pending.session_key,
++                    "trace_id": pending.turn_id,
++                    "provider": pending.park.as_ref().map(|park| park.provider.clone()),
++                    "park": pending.parks,
++                })),
++            "resuming ws turn after its rate limit reset"
++        );
++        run_headless_ws_turns(state, target, HeadlessWork::Resume(pending)).await;
++    });
++}
++
++/// Turns whose rate-limit wait an abort cancelled (for `attach` sockets that
++/// watched the wait).
++static CANCELLED_PARKS: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> =
++    std::sync::LazyLock::new(Default::default);
++
++fn parked_ws_turn_cancelled(turn_id: &str) -> bool {
++    CANCELLED_PARKS.lock().contains(turn_id)
++}
++
++/// Abort a session's rate-limit wait (`POST /api/sessions/{id}/abort`): the
++/// turn ends as failed. WS: what it did so far is persisted like a failed
++/// turn's, state idle, `aborted` frame. Channel: dropped (its user message
++/// already left the history when it parked). False when nothing waits.
++pub(crate) async fn cancel_parked_turn(state: &AppState, id: &str) -> bool {
++    let ws_key = if id.starts_with(GW_SESSION_PREFIX) {
++        id.to_string()
++    } else {
++        format!("{GW_SESSION_PREFIX}{id}")
++    };
++    let cancelled = zeroclaw_infra::turn_journal::cancel_park(&ws_key)
++        .map(|cancelled| (ws_key.clone(), cancelled))
++        .or_else(|| {
++            zeroclaw_infra::turn_journal::cancel_park(id).map(|cancelled| (id.to_string(), cancelled))
++        });
++    let Some((session_key, (pending, rows))) = cancelled else {
++        return false;
++    };
++    if pending.origin == zeroclaw_infra::turn_journal::Origin::Ws {
++        CANCELLED_PARKS.lock().insert(pending.turn_id.clone());
++        if let Some(ref backend) = state.session_backend {
++            // Under the session permit, like every transcript writer.
++            let _guard = state.session_queue.acquire(&session_key).await.ok();
++            let mut messages =
++                zeroclaw_runtime::agent::rate_limit_park::journaled_turn_messages(&rows);
++            messages.push(zeroclaw_providers::ChatMessage::assistant(
++                zeroclaw_runtime::i18n::get_required_cli_string("turn-interrupted-by-user"),
++            ));
++            if let Err(error) = backend.append_exchange(&session_key, &messages) {
++                ::zeroclaw_log::record!(
++                    WARN,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
++                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                        .with_attrs(::serde_json::json!({
++                            "session_key": session_key,
++                            "error": error.to_string(),
++                        })),
++                    "persisting an aborted rate-limit wait failed"
++                );
++            }
++            state.session_queue.advance_generation(&session_key);
++            let _ = backend.set_session_state(&session_key, "idle", None);
++        }
++        let mut event = serde_json::json!({ "type": "aborted", "turn_id": pending.turn_id });
++        if let Some(session_id) = session_key.strip_prefix(GW_SESSION_PREFIX) {
++            event["session_id"] = session_id.into();
++        }
++        let _ = state.event_tx.send(event);
++    }
++    ::zeroclaw_log::record!(
++        INFO,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Cancel)
++            .with_attrs(::serde_json::json!({
++                "session_key": session_key,
++                "trace_id": pending.turn_id,
++                "origin": pending.origin.as_str(),
++                "provider": pending.park.as_ref().map(|park| park.provider.clone()),
++            })),
++        "rate-limit wait aborted"
++    );
++    true
++}
++
+ /// A resume that cannot run: settle it like a turn without a journal.
+ fn abandon_ws_resume(
+     state: &AppState,
+@@ -2917,6 +3073,7 @@ where
+ {
+     use futures_util::StreamExt as _;
+     use zeroclaw_runtime::agent::TurnEvent;
++    use zeroclaw_runtime::agent::rate_limit_park::RateLimitPark;
+     use zeroclaw_runtime::agent::turn_journal::{Origin as JournalOrigin, TurnJournal};
+ 
+     // The caller holds the session permit, which every gateway transcript
+@@ -3490,9 +3647,29 @@ where
+     };
+ 
+     let (result, (client_gone, timed_out)) = tokio::join!(turn_fut, forward_fut);
++    // A provider rate limit parks the turn (journal kept, resumed at the
++    // reset) instead of failing it; after the last allowed wait it fails.
++    let rate_limit_park = match &result {
++        Err(e) if !zeroclaw_runtime::agent::loop_::is_tool_loop_cancelled(&e.error) => {
++            zeroclaw_runtime::agent::rate_limit_park::park_rate_limited(
++                turn_journal.as_ref(),
++                &e.error,
++                Some(provider_label.as_str()),
++                chrono::Utc::now(),
++            )
++        }
++        _ => None,
++    };
++    let (mut parked, rate_limit_exhausted) = match rate_limit_park {
++        Some(RateLimitPark::Parked { pending, info }) => (Some((pending, info)), None),
++        Some(RateLimitPark::Exhausted { provider, .. }) => (None, Some(provider)),
++        None => (None, None),
++    };
+     // The turn is over: its journal goes before anything is persisted, so a
+     // death from here on never runs it a second time.
+-    if let Some(journal) = &turn_journal {
++    if let Some(journal) = &turn_journal
++        && parked.is_none()
++    {
+         journal.finish();
+     }
+ 
+@@ -3610,6 +3787,46 @@ where
+     }
+ 
+     match result {
++        // Parked: nothing persisted (the resume replays the journaled rounds),
++        // the session stays running for boot recovery and `attach`.
++        Err(_) if parked.is_some() => {
++            let Some((pending, info)) = parked.take() else {
++                return client_gone;
++            };
++            // Steers that missed the turn's last drain wait with it (delivered
++            // on resume) instead of running as a turn of their own now.
++            for content in spec.queued_next.drain(..) {
++                zeroclaw_infra::turn_journal::journal_steer_if_pending(session_key, &content);
++            }
++            let frame =
++                zeroclaw_infra::turn_journal::rate_limit_wait_frame(&turn_id, &info, pending.parks);
++            turn_watch.record(&frame);
++            let _ = sender.send(Message::Text(frame.to_string().into())).await;
++            let mut event = frame;
++            event["session_id"] = session_id.into();
++            let _ = state.event_tx.send(event);
++            ::zeroclaw_log::record!(
++                INFO,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Defer)
++                    .with_attrs(::serde_json::json!({
++                        "session_key": session_key,
++                        "trace_id": turn_id,
++                        "model_provider": &provider_label,
++                        "provider": info.provider,
++                        "resume_at": info.resume_at().to_rfc3339(),
++                        "park": pending.parks,
++                    })),
++                "ws turn waits for the provider rate limit to reset"
++            );
++            if let Some(ref backend) = state.session_backend {
++                zeroclaw_runtime::agent::sticky_context::save_session_pins(
++                    Some(backend.as_ref()),
++                    session_key,
++                    sticky_pins.as_ref(),
++                );
++            }
++            schedule_parked_ws_resume(state, spec.target.clone(), pending);
++        }
+         Ok(outcome) => {
+             if let Some(ref backend) = state.session_backend {
+                 persist_agent_conversation_state(backend.as_ref(), session_key, agent);
+@@ -3822,8 +4039,12 @@ where
+                     .with_attrs(::serde_json::json!({"error": format!("{}", e.error)})),
+                 "Agent turn failed"
+             );
+-            let user_message =
+-                zeroclaw_runtime::agent::terminal_completion_error_message(&e.error, None);
++            let user_message = match rate_limit_exhausted.as_deref() {
++                Some(provider) => Some(
++                    zeroclaw_runtime::agent::rate_limit_park::exhausted_message(provider),
++                ),
++                None => zeroclaw_runtime::agent::terminal_completion_error_message(&e.error, None),
++            };
+             let rate_limit = ws_turn_rate_limit(&e.error);
+             if let Some(ref rate_limit) = rate_limit {
+                 ::zeroclaw_log::record!(
+diff --git a/crates/zeroclaw-gateway/src/ws_channel.rs b/crates/zeroclaw-gateway/src/ws_channel.rs
+index feb8a62..dc4d69e 100644
+--- a/crates/zeroclaw-gateway/src/ws_channel.rs
++++ b/crates/zeroclaw-gateway/src/ws_channel.rs
+@@ -510,6 +510,9 @@ fn terminal_frame(
+     match outcome {
+         "done" => json!({"type": "done", "full_response": reply.unwrap_or(streamed)}),
+         "cancelled" => json!({"type": "aborted"}),
++        "rate_limit_wait" => marker
++            .and_then(|frame| serde_json::from_str(frame).ok())
++            .unwrap_or_else(|| json!({"type": "rate_limit_wait"})),
+         "timeout" => json!({"type": "error", "code": "turn_timeout", "message": marker}),
+         other => json!({"type": "error", "code": other, "message": marker}),
+     }
+@@ -1057,4 +1060,25 @@ mod tests {
+         assert_eq!(timeout["code"], "turn_timeout");
+         assert_eq!(terminal_frame("failed", None, None, "")["code"], "failed");
+     }
++
++    #[test]
++    fn rate_limit_park_channel_terminal_frame_is_the_wait_frame() {
++        let info = zeroclaw_infra::turn_journal::ParkInfo {
++            provider: "anthropic.opus".into(),
++            resume_at_ms: 1_796_565_600_000,
++            reset_at: None,
++            retry_after_secs: Some(60),
++            window: None,
++        };
++        let frame = zeroclaw_infra::turn_journal::rate_limit_wait_frame("t", &info, 1);
++        let marker = frame.to_string();
++        assert_eq!(
++            terminal_frame("rate_limit_wait", None, Some(&marker), ""),
++            frame
++        );
++        assert_eq!(
++            terminal_frame("rate_limit_wait", None, None, "")["type"],
++            "rate_limit_wait"
++        );
++    }
+ }
+diff --git a/crates/zeroclaw-infra/src/lib.rs b/crates/zeroclaw-infra/src/lib.rs
+index 09386ad..d3b859f 100644
+--- a/crates/zeroclaw-infra/src/lib.rs
++++ b/crates/zeroclaw-infra/src/lib.rs
+@@ -5,6 +5,7 @@ pub mod acp_session_store;
+ pub mod conversation_owners;
+ pub mod debounce;
+ pub mod net_guard;
++pub mod rate_limits;
+ pub mod session_backend;
+ pub mod session_queue;
+ pub mod session_sqlite;
+diff --git a/crates/zeroclaw-infra/src/rate_limits.rs b/crates/zeroclaw-infra/src/rate_limits.rs
+new file mode 100644
+index 0000000..68932f1
+--- /dev/null
++++ b/crates/zeroclaw-infra/src/rate_limits.rs
+@@ -0,0 +1,118 @@
++//! Process-wide view of the provider rate limits turns ran into, per provider
++//! (`<family>.<alias>`): a limit on one provider never says anything about
++//! another. In memory only; `GET /api/rate-limits` shows it.
++
++use chrono::{DateTime, Utc};
++use parking_lot::Mutex;
++use std::collections::HashMap;
++use std::sync::LazyLock;
++
++/// One provider's current limit.
++#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
++pub struct ProviderLimit {
++    pub provider: String,
++    /// When turns waiting on it try again.
++    pub resume_at: DateTime<Utc>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub window: Option<String>,
++    /// When the limit was last hit.
++    pub noted_at: DateTime<Utc>,
++}
++
++/// Limits by provider.
++#[derive(Debug, Default)]
++pub struct Registry {
++    limits: Mutex<HashMap<String, ProviderLimit>>,
++}
++
++impl Registry {
++    /// Record that `provider` is rate limited until `resume_at`. A later
++    /// note for the same provider replaces the earlier one.
++    pub fn note(
++        &self,
++        provider: &str,
++        resume_at: DateTime<Utc>,
++        window: Option<&str>,
++        now: DateTime<Utc>,
++    ) {
++        self.limits.lock().insert(
++            provider.to_string(),
++            ProviderLimit {
++                provider: provider.to_string(),
++                resume_at,
++                window: window.map(str::to_string),
++                noted_at: now,
++            },
++        );
++    }
++
++    /// Unexpired limits, soonest reset first; expired ones are dropped.
++    pub fn active(&self, now: DateTime<Utc>) -> Vec<ProviderLimit> {
++        let mut limits = self.limits.lock();
++        limits.retain(|_, limit| limit.resume_at > now);
++        let mut active: Vec<ProviderLimit> = limits.values().cloned().collect();
++        active.sort_by(|a, b| {
++            a.resume_at
++                .cmp(&b.resume_at)
++                .then(a.provider.cmp(&b.provider))
++        });
++        active
++    }
++}
++
++static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::default);
++
++/// Record a rate limit in the process registry.
++pub fn note(provider: &str, resume_at: DateTime<Utc>, window: Option<&str>) {
++    let now = Utc::now();
++    ::zeroclaw_log::record!(
++        DEBUG,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
++            ::serde_json::json!({
++                "provider": provider,
++                "resume_at": resume_at.to_rfc3339(),
++                "window": window,
++            })
++        ),
++        "provider rate limit noted"
++    );
++    REGISTRY.note(provider, resume_at, window, now);
++}
++
++/// The process registry's unexpired limits.
++pub fn active(now: DateTime<Utc>) -> Vec<ProviderLimit> {
++    REGISTRY.active(now)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn rate_limit_park_registry_is_per_provider_and_expires() {
++        let registry = Registry::default();
++        let now = DateTime::parse_from_rfc3339("2026-12-06T12:00:00Z")
++            .unwrap()
++            .with_timezone(&Utc);
++        let hour = chrono::TimeDelta::hours(1);
++        registry.note("anthropic.opus", now + hour, Some("five_hour"), now);
++        registry.note("openai.free14", now + hour * 3, None, now);
++        let active = registry.active(now);
++        assert_eq!(active.len(), 2);
++        assert_eq!(active[0].provider, "anthropic.opus");
++        assert_eq!(active[0].window.as_deref(), Some("five_hour"));
++        // A newer note replaces the provider's entry.
++        registry.note("anthropic.opus", now + hour * 2, None, now + hour);
++        let active = registry.active(now + hour);
++        assert_eq!(active[0].resume_at, now + hour * 2);
++        assert_eq!(active[0].noted_at, now + hour);
++        // Expired entries go.
++        let active = registry.active(now + hour * 2);
++        assert_eq!(active.len(), 1);
++        assert_eq!(active[0].provider, "openai.free14");
++        assert!(registry.active(now + hour * 4).is_empty());
++        let json = serde_json::to_value(&active[0]).unwrap();
++        assert!(json.get("window").is_none());
++        assert_eq!(json["provider"], "openai.free14");
++    }
++}
+diff --git a/crates/zeroclaw-infra/src/turn_journal.rs b/crates/zeroclaw-infra/src/turn_journal.rs
+index a2a7492..f55bc45 100644
+--- a/crates/zeroclaw-infra/src/turn_journal.rs
++++ b/crates/zeroclaw-infra/src/turn_journal.rs
+@@ -27,6 +27,10 @@ use std::sync::{LazyLock, OnceLock};
+ /// A turn is resumed at most this many times; the next death settles it.
+ pub const MAX_RESUME_ATTEMPTS: i64 = 2;
+ 
++/// A turn waits for a provider rate limit at most this many times; the next
++/// limit fails it. Counted apart from [`MAX_RESUME_ATTEMPTS`].
++pub const MAX_RATE_LIMIT_PARKS: i64 = 3;
++
+ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+ 
+ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS turn_journal (
+@@ -40,6 +44,9 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS turn_journal (
+         attempt     INTEGER NOT NULL DEFAULT 0,
+         created_at  INTEGER NOT NULL,
+         stopped_at  INTEGER,
++        parks       INTEGER NOT NULL DEFAULT 0,
++        parked_until INTEGER,
++        park_info   TEXT,
+         PRIMARY KEY (turn_id, seq)
+      );
+      CREATE INDEX IF NOT EXISTS idx_turn_journal_session ON turn_journal(session_key);";
+@@ -135,6 +142,58 @@ pub struct TurnHead {
+     /// When the process that ran it stopped or reloaded; `None` after a hard
+     /// crash (or for a turn that never saw a stop).
+     pub stopped_at_ms: Option<i64>,
++    /// Rate-limit waits so far.
++    pub parks: i64,
++    /// Waiting for a rate limit to reset (not running): what and until when.
++    pub park: Option<ParkInfo>,
++}
++
++/// What a turn parked on a provider rate limit waits for.
++#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct ParkInfo {
++    /// The limited provider (`<family>.<alias>`).
++    pub provider: String,
++    /// When the turn runs again (unix ms): the reset plus a margin.
++    pub resume_at_ms: i64,
++    /// The provider's reset (RFC3339), when it said.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub reset_at: Option<String>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub retry_after_secs: Option<u64>,
++    /// Which limit window was hit.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub window: Option<String>,
++}
++
++impl ParkInfo {
++    pub fn resume_at(&self) -> chrono::DateTime<chrono::Utc> {
++        chrono::DateTime::from_timestamp_millis(self.resume_at_ms).unwrap_or_default()
++    }
++}
++
++/// The `rate_limit_wait` frame of a parked turn (sockets, events, attach):
++/// `park` = this wait's number, null fields omitted.
++pub fn rate_limit_wait_frame(turn_id: &str, info: &ParkInfo, park: i64) -> serde_json::Value {
++    let mut frame = serde_json::json!({
++        "type": "rate_limit_wait",
++        "turn_id": turn_id,
++        "provider": info.provider,
++        "resume_at": info
++            .resume_at()
++            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
++        "park": park,
++        "max_parks": MAX_RATE_LIMIT_PARKS,
++    });
++    if let Some(window) = info.window.as_deref() {
++        frame["window"] = window.into();
++    }
++    if let Some(reset_at) = info.reset_at.as_deref() {
++        frame["reset_at"] = reset_at.into();
++    }
++    if let Some(secs) = info.retry_after_secs {
++        frame["retry_after_secs"] = secs.into();
++    }
++    frame
+ }
+ 
+ /// A journaled turn kept for resuming.
+@@ -149,6 +208,22 @@ pub struct PendingResume {
+     pub attempt: i64,
+     /// When the process that ran it stopped; `None` after a hard crash.
+     pub stopped_at_ms: Option<i64>,
++    /// Rate-limit waits so far.
++    pub parks: i64,
++    /// Set while it waits for a rate limit: run it at `resume_at_ms`, not
++    /// before (a past time: now).
++    pub park: Option<ParkInfo>,
++}
++
++/// What [`park_turn`] did.
++#[derive(Debug, Clone, PartialEq)]
++pub enum ParkOutcome {
++    /// Parked and registered pending; resume it at its `park.resume_at_ms`.
++    Parked(PendingResume),
++    /// Already waited [`MAX_RATE_LIMIT_PARKS`] times: fail the turn.
++    Exhausted { parks: i64 },
++    /// No journal (journaling off, or the turn has none): fail the turn.
++    Unavailable,
+ }
+ 
+ /// Startup verdict for one journaled turn.
+@@ -171,7 +246,8 @@ pub fn classify(head: &TurnHead, session_running: bool) -> BootDecision {
+     let Some(origin) = head.origin else {
+         return BootDecision::Settle("unknown origin");
+     };
+-    if head.attempt >= MAX_RESUME_ATTEMPTS {
++    // A parked turn was waiting, not running: no restart cut it.
++    if head.park.is_none() && head.attempt >= MAX_RESUME_ATTEMPTS {
+         return BootDecision::Settle(SETTLE_ATTEMPTS_EXHAUSTED);
+     }
+     if origin == Origin::Ws && !session_running {
+@@ -225,6 +301,26 @@ impl JournalStore {
+                 "turn journal: added stopped_at column"
+             );
+         }
++        for (column, ddl) in [
++            ("parks", "parks INTEGER NOT NULL DEFAULT 0"),
++            ("parked_until", "parked_until INTEGER"),
++            ("park_info", "park_info TEXT"),
++        ] {
++            let present: i64 = conn.query_row(
++                "SELECT COUNT(*) FROM pragma_table_info('turn_journal') WHERE name = ?1",
++                params![column],
++                |row| row.get(0),
++            )?;
++            if present == 0 {
++                conn.execute_batch(&format!("ALTER TABLE turn_journal ADD COLUMN {ddl}"))?;
++                ::zeroclaw_log::record!(
++                    INFO,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Migrate)
++                        .with_attrs(::serde_json::json!({"column": column})),
++                    "turn journal: added rate-limit park column"
++                );
++            }
++        }
+         Ok(())
+     }
+ 
+@@ -329,7 +425,7 @@ impl JournalStore {
+         let mut stmt = conn.prepare(
+             "SELECT h.turn_id, h.session_key, h.origin, h.target, h.attempt, \
+                     (SELECT MAX(r.created_at) FROM turn_journal r WHERE r.turn_id = h.turn_id), \
+-                    h.stopped_at \
++                    h.stopped_at, h.parks, h.parked_until, h.park_info \
+              FROM turn_journal h WHERE h.seq = 0",
+         )?;
+         let rows = stmt.query_map([], |row| {
+@@ -341,11 +437,25 @@ impl JournalStore {
+                 row.get::<_, i64>(4)?,
+                 row.get::<_, i64>(5)?,
+                 row.get::<_, Option<i64>>(6)?,
++                row.get::<_, i64>(7)?,
++                row.get::<_, Option<i64>>(8)?,
++                row.get::<_, Option<String>>(9)?,
+             ))
+         })?;
+         let mut out = Vec::new();
+         for row in rows {
+-            let (turn_id, session_key, origin, target, attempt, last_step_ms, stopped_at_ms) = row?;
++            let (
++                turn_id,
++                session_key,
++                origin,
++                target,
++                attempt,
++                last_step_ms,
++                stopped_at_ms,
++                parks,
++                parked_until,
++                park_info,
++            ) = row?;
+             out.push(TurnHead {
+                 turn_id,
+                 session_key,
+@@ -354,11 +464,72 @@ impl JournalStore {
+                 attempt,
+                 last_step_ms,
+                 stopped_at_ms,
++                parks,
++                park: parked_until.map(|until| park_info_of(park_info.as_deref(), until)),
+             });
+         }
+         Ok(out)
+     }
+ 
++    /// Park a turn on a rate limit: count the wait and record until when.
++    /// Its rows stay. Refuses past [`MAX_RATE_LIMIT_PARKS`].
++    pub fn park(&self, turn_id: &str, info: &ParkInfo) -> rusqlite::Result<ParkOutcome> {
++        let mut conn = self.conn.lock();
++        let tx = conn.transaction()?;
++        let head: Option<(String, String, String, i64, i64, Option<i64>)> = tx
++            .query_row(
++                "SELECT session_key, origin, target, attempt, parks, stopped_at \
++                 FROM turn_journal WHERE turn_id = ?1 AND seq = 0",
++                params![turn_id],
++                |row| {
++                    Ok((
++                        row.get(0)?,
++                        row.get(1)?,
++                        row.get(2)?,
++                        row.get(3)?,
++                        row.get(4)?,
++                        row.get(5)?,
++                    ))
++                },
++            )
++            .optional()?;
++        let Some((session_key, origin, target, attempt, parks, stopped_at_ms)) = head else {
++            return Ok(ParkOutcome::Unavailable);
++        };
++        let Some(origin) = Origin::parse(&origin) else {
++            return Ok(ParkOutcome::Unavailable);
++        };
++        if parks >= MAX_RATE_LIMIT_PARKS {
++            return Ok(ParkOutcome::Exhausted { parks });
++        }
++        let info_json = serde_json::to_string(info).unwrap_or_default();
++        tx.execute(
++            "UPDATE turn_journal SET parks = parks + 1, parked_until = ?2, park_info = ?3 \
++             WHERE turn_id = ?1",
++            params![turn_id, info.resume_at_ms, info_json],
++        )?;
++        tx.commit()?;
++        Ok(ParkOutcome::Parked(PendingResume {
++            turn_id: turn_id.to_string(),
++            session_key,
++            origin,
++            target: serde_json::from_str(&target).unwrap_or(serde_json::Value::Null),
++            attempt,
++            stopped_at_ms,
++            parks: parks + 1,
++            park: Some(info.clone()),
++        }))
++    }
++
++    /// A parked turn runs again: no longer waiting (its park count stays).
++    pub fn unpark(&self, turn_id: &str) -> rusqlite::Result<()> {
++        self.conn.lock().execute(
++            "UPDATE turn_journal SET parked_until = NULL WHERE turn_id = ?1",
++            params![turn_id],
++        )?;
++        Ok(())
++    }
++
+     pub fn delete_turn(&self, turn_id: &str) -> rusqlite::Result<usize> {
+         self.conn.lock().execute(
+             "DELETE FROM turn_journal WHERE turn_id = ?1",
+@@ -460,6 +631,21 @@ impl JournalStore {
+     }
+ }
+ 
++/// A stored park: `park_info` with the authoritative `parked_until`.
++fn park_info_of(raw: Option<&str>, parked_until_ms: i64) -> ParkInfo {
++    let mut info = raw
++        .and_then(|raw| serde_json::from_str::<ParkInfo>(raw).ok())
++        .unwrap_or_else(|| ParkInfo {
++            provider: "unknown".into(),
++            resume_at_ms: parked_until_ms,
++            reset_at: None,
++            retry_after_secs: None,
++            window: None,
++        });
++    info.resume_at_ms = parked_until_ms;
++    info
++}
++
+ static DB_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+ static STORE: OnceLock<Option<JournalStore>> = OnceLock::new();
+ static PENDING: LazyLock<Mutex<HashMap<String, PendingResume>>> = LazyLock::new(Default::default);
+@@ -658,6 +844,38 @@ fn recover_with(store: &JournalStore, include: impl Fn(&TurnHead) -> bool) -> Ve
+             "turn journal: journaled turn classified"
+         );
+         match (decision, head.origin) {
++            (BootDecision::Resume, Some(origin)) if head.park.is_some() => {
++                // Waiting for a rate limit, not cut by the restart: no resume
++                // attempt used, its user message already left the channel
++                // history when it parked. Runs at its time (past: now).
++                let rows = store.rows(&head.turn_id).unwrap_or_default();
++                store.restore_pins(&head.session_key, &rows);
++                let park = head.park.clone();
++                ::zeroclaw_log::record!(
++                    INFO,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Schedule)
++                        .with_attrs(::serde_json::json!({
++                            "turn_id": head.turn_id,
++                            "session_key": head.session_key,
++                            "origin": origin.as_str(),
++                            "provider": park.as_ref().map(|park| park.provider.clone()),
++                            "resume_at": park.as_ref().map(|park| park.resume_at().to_rfc3339()),
++                            "due": park.as_ref().is_some_and(|park| park.resume_at_ms <= now),
++                            "parks": head.parks,
++                        })),
++                    "turn journal: rate-limited turn keeps waiting for its reset"
++                );
++                pending.push(PendingResume {
++                    turn_id: head.turn_id,
++                    session_key: head.session_key,
++                    origin,
++                    target: head.target,
++                    attempt: head.attempt,
++                    stopped_at_ms: head.stopped_at_ms,
++                    parks: head.parks,
++                    park,
++                });
++            }
+             (BootDecision::Resume, Some(origin)) => {
+                 let rows = store.rows(&head.turn_id).unwrap_or_default();
+                 if let Err(error) = store.bump_attempt(&head.turn_id) {
+@@ -735,6 +953,8 @@ fn recover_with(store: &JournalStore, include: impl Fn(&TurnHead) -> bool) -> Ve
+                     target: head.target,
+                     attempt: head.attempt + 1,
+                     stopped_at_ms: head.stopped_at_ms,
++                    parks: head.parks,
++                    park: None,
+                 });
+             }
+             (decision, _) => {
+@@ -834,6 +1054,148 @@ pub fn claim_pending(
+     registry.remove(session_key)
+ }
+ 
++/// Park the turn `turn_id` on a provider rate limit: its journal stays,
++/// the wait is counted and recorded, and it is registered pending (steering
++/// for it is journaled and delivered when it runs again). The caller runs
++/// it again at `info.resume_at_ms`. A restart in between keeps it waiting
++/// ([`recover_at_boot`]).
++pub fn park_turn(turn_id: &str, info: &ParkInfo) -> ParkOutcome {
++    let Some(store) = store() else {
++        return ParkOutcome::Unavailable;
++    };
++    // Under the registry lock: a steer lands in the journal either way.
++    let mut registry = PENDING.lock();
++    let outcome = match store.park(turn_id, info) {
++        Ok(outcome) => outcome,
++        Err(error) => {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({
++                        "turn_id": turn_id,
++                        "error": error.to_string(),
++                    })),
++                "turn journal: parking a rate-limited turn failed; it fails instead"
++            );
++            return ParkOutcome::Unavailable;
++        }
++    };
++    match &outcome {
++        ParkOutcome::Parked(pending) => {
++            registry.insert(pending.session_key.clone(), pending.clone());
++            ::zeroclaw_log::record!(
++                INFO,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Defer)
++                    .with_attrs(::serde_json::json!({
++                        "turn_id": turn_id,
++                        "session_key": pending.session_key,
++                        "origin": pending.origin.as_str(),
++                        "provider": info.provider,
++                        "window": info.window,
++                        "resume_at": info.resume_at().to_rfc3339(),
++                        "park": pending.parks,
++                        "max_parks": MAX_RATE_LIMIT_PARKS,
++                    })),
++                "turn parked on a provider rate limit"
++            );
++        }
++        ParkOutcome::Exhausted { parks } => ::zeroclaw_log::record!(
++            WARN,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
++                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                .with_attrs(::serde_json::json!({
++                    "turn_id": turn_id,
++                    "provider": info.provider,
++                    "parks": parks,
++                })),
++            "rate-limited turn used all its waits; giving up"
++        ),
++        ParkOutcome::Unavailable => ::zeroclaw_log::record!(
++            DEBUG,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
++                .with_attrs(::serde_json::json!({"turn_id": turn_id})),
++            "rate-limited turn has no journal; not parked"
++        ),
++    }
++    outcome
++}
++
++/// A parked turn starts running again (its resume read the journal).
++pub fn unpark(turn_id: &str) {
++    let Some(store) = store() else {
++        return;
++    };
++    if let Err(error) = store.unpark(turn_id) {
++        ::zeroclaw_log::record!(
++            WARN,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
++                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                .with_attrs(::serde_json::json!({
++                    "turn_id": turn_id,
++                    "error": error.to_string(),
++                })),
++            "turn journal: clearing a park failed; a restart may treat the turn as still waiting"
++        );
++    }
++}
++
++/// Turns waiting for a rate limit to reset, soonest first.
++pub fn parked() -> Vec<PendingResume> {
++    let mut parked: Vec<PendingResume> = PENDING
++        .lock()
++        .values()
++        .filter(|resume| resume.park.is_some())
++        .cloned()
++        .collect();
++    parked.sort_by_key(|resume| resume.park.as_ref().map_or(0, |park| park.resume_at_ms));
++    parked
++}
++
++/// Whether `pending` is still the session's registered resume (not claimed,
++/// cancelled or replaced while it waited).
++pub fn still_pending(pending: &PendingResume) -> bool {
++    PENDING
++        .lock()
++        .get(&pending.session_key)
++        .is_some_and(|current| current.turn_id == pending.turn_id)
++}
++
++/// Cancel a session's rate-limit wait: unregister it and drop its journal.
++/// Returns the cancelled wait and its rows (read before they went).
++pub fn cancel_park(session_key: &str) -> Option<(PendingResume, Vec<JournalRow>)> {
++    let cancelled = claim_pending(session_key, |pending| pending.park.is_some())?;
++    let rows = store()
++        .and_then(|store| store.rows(&cancelled.turn_id).ok())
++        .unwrap_or_default();
++    if let Some(store) = store()
++        && let Err(error) = store.delete_turn(&cancelled.turn_id)
++    {
++        ::zeroclaw_log::record!(
++            WARN,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Delete)
++                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                .with_attrs(::serde_json::json!({
++                    "turn_id": cancelled.turn_id,
++                    "error": error.to_string(),
++                })),
++            "turn journal: deleting a cancelled park failed"
++        );
++    }
++    ::zeroclaw_log::record!(
++        INFO,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Cancel).with_attrs(
++            ::serde_json::json!({
++                "turn_id": cancelled.turn_id,
++                "session_key": session_key,
++                "origin": cancelled.origin.as_str(),
++            })
++        ),
++        "rate-limit wait cancelled"
++    );
++    Some((cancelled, rows))
++}
++
+ /// A steering message the running turn `turn_id` accepted: journaled until
+ /// the turn takes it, so a death before that still delivers it on resume.
+ /// False when the turn has no journal.
+@@ -866,8 +1228,17 @@ pub fn journal_steer(turn_id: &str, content: &str) -> bool {
+ /// A steering message for a session whose killed turn has not resumed yet:
+ /// journal it so the resumed run gets it. False when nothing is pending.
+ pub fn journal_steer_if_pending(session_key: &str, content: &str) -> bool {
++    journal_steer_if_pending_where(session_key, content, |_| true)
++}
++
++/// [`journal_steer_if_pending`] for a pending resume `accept` agrees to.
++pub fn journal_steer_if_pending_where(
++    session_key: &str,
++    content: &str,
++    accept: impl FnOnce(&PendingResume) -> bool,
++) -> bool {
+     let registry = PENDING.lock();
+-    let Some(resume) = registry.get(session_key) else {
++    let Some(resume) = registry.get(session_key).filter(|resume| accept(resume)) else {
+         return false;
+     };
+     let Some(store) = store() else {
+@@ -921,6 +1292,18 @@ mod tests {
+             attempt,
+             last_step_ms,
+             stopped_at_ms: None,
++            parks: 0,
++            park: None,
++        }
++    }
++
++    fn park_info(provider: &str, resume_at_ms: i64) -> ParkInfo {
++        ParkInfo {
++            provider: provider.into(),
++            resume_at_ms,
++            reset_at: Some("2026-12-06T14:00:00Z".into()),
++            retry_after_secs: None,
++            window: Some("five_hour".into()),
+         }
+     }
+ 
+@@ -1069,6 +1452,180 @@ mod tests {
+             store.rows("t").unwrap()[0].payload,
+             json!({"content": "hi"})
+         );
++        assert_eq!(heads[0].parks, 0);
++        assert_eq!(heads[0].park, None);
++    }
++
++    #[test]
++    fn rate_limit_park_migrates_stopped_at_schema() {
++        let conn = Connection::open_in_memory().unwrap();
++        conn.execute_batch(
++            "CREATE TABLE turn_journal (
++                turn_id     TEXT NOT NULL,
++                session_key TEXT NOT NULL,
++                origin      TEXT NOT NULL,
++                target      TEXT NOT NULL,
++                seq         INTEGER NOT NULL,
++                kind        TEXT NOT NULL,
++                payload     TEXT NOT NULL,
++                attempt     INTEGER NOT NULL DEFAULT 0,
++                created_at  INTEGER NOT NULL,
++                stopped_at  INTEGER,
++                PRIMARY KEY (turn_id, seq)
++             );
++             INSERT INTO turn_journal VALUES
++                ('t', 'gw_a', 'ws', '{}', 0, 'user', '{\"content\":\"hi\"}', 1, 1, 5);",
++        )
++        .unwrap();
++        let store = JournalStore::init(conn).unwrap();
++        JournalStore::migrate(&store.conn.lock()).unwrap();
++        let head = &store.heads().unwrap()[0];
++        assert_eq!(
++            (head.attempt, head.parks, head.stopped_at_ms),
++            (1, 0, Some(5))
++        );
++        assert!(matches!(
++            store.park("t", &park_info("anthropic.opus", 10)).unwrap(),
++            ParkOutcome::Parked(_)
++        ));
++        assert_eq!(store.heads().unwrap()[0].parks, 1);
++    }
++
++    #[test]
++    fn rate_limit_park_budget_is_separate_from_attempts() {
++        let store = JournalStore::open_in_memory().unwrap();
++        store
++            .begin(
++                "t",
++                "gw_a",
++                Origin::Ws,
++                &json!({"session_id": "a"}),
++                &json!({"content": "a"}),
++            )
++            .unwrap();
++        store.bump_attempt("t").unwrap();
++        for park in 1..=MAX_RATE_LIMIT_PARKS {
++            match store
++                .park("t", &park_info("openai.free14", 1_000 * park))
++                .unwrap()
++            {
++                ParkOutcome::Parked(pending) => {
++                    assert_eq!(pending.parks, park);
++                    // Parking never spends a restart resume.
++                    assert_eq!(pending.attempt, 1);
++                    assert_eq!(pending.origin, Origin::Ws);
++                    assert_eq!(pending.target, json!({"session_id": "a"}));
++                    assert_eq!(pending.park.unwrap().resume_at_ms, 1_000 * park);
++                }
++                other => panic!("park {park}: {other:?}"),
++            }
++            store.unpark("t").unwrap();
++        }
++        assert_eq!(
++            store.park("t", &park_info("openai.free14", 9)).unwrap(),
++            ParkOutcome::Exhausted {
++                parks: MAX_RATE_LIMIT_PARKS
++            }
++        );
++        assert_eq!(
++            store.park("gone", &park_info("x.y", 9)).unwrap(),
++            ParkOutcome::Unavailable
++        );
++        let head = &store.heads().unwrap()[0];
++        assert_eq!((head.attempt, head.parks, head.park.clone()), (1, 3, None));
++        // Rows survive parking.
++        assert_eq!(store.rows("t").unwrap().len(), 1);
++    }
++
++    #[test]
++    fn rate_limit_park_boot_keeps_future_and_past_parks_waiting() {
++        let store = JournalStore::open_in_memory().unwrap();
++        let now = now_ms();
++        for (turn, session) in [
++            ("future", "whatsapp_f"),
++            ("past", "whatsapp_p"),
++            ("cut", "whatsapp_c"),
++        ] {
++            store
++                .begin(
++                    turn,
++                    session,
++                    Origin::Channel,
++                    &json!({}),
++                    &json!({"content": turn}),
++                )
++                .unwrap();
++        }
++        // Parked twice already and resumed twice by restarts: still waits.
++        store.bump_attempt("future").unwrap();
++        store.bump_attempt("future").unwrap();
++        store
++            .park("future", &park_info("anthropic.opus", now + 3_600_000))
++            .unwrap();
++        store
++            .park("past", &park_info("openai.free14", now - 1_000))
++            .unwrap();
++        // Parked, then running again when the daemon died: a normal resume.
++        store
++            .park("cut", &park_info("openai.free14", now - 1_000))
++            .unwrap();
++        store.unpark("cut").unwrap();
++
++        let mut pending = recover_with(&store, |_| true);
++        pending.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
++        assert_eq!(pending.len(), 3);
++        let by = |turn: &str| pending.iter().find(|p| p.turn_id == turn).unwrap().clone();
++        let future = by("future");
++        assert_eq!(future.attempt, 2, "a wait is not a restart resume");
++        assert_eq!(future.parks, 1);
++        let park = future.park.expect("still parked");
++        assert_eq!(park.resume_at_ms, now + 3_600_000);
++        assert_eq!(park.provider, "anthropic.opus");
++        assert_eq!(park.window.as_deref(), Some("five_hour"));
++        let past = by("past");
++        assert_eq!(past.attempt, 0);
++        assert!(past.park.expect("due park").resume_at_ms <= now);
++        let cut = by("cut");
++        assert_eq!(cut.attempt, 1);
++        assert_eq!(cut.parks, 1);
++        assert!(cut.park.is_none());
++        let heads = store.heads().unwrap();
++        let attempt = |turn: &str| heads.iter().find(|h| h.turn_id == turn).unwrap().attempt;
++        assert_eq!(
++            (attempt("future"), attempt("past"), attempt("cut")),
++            (2, 0, 1)
++        );
++    }
++
++    #[test]
++    fn rate_limit_park_wait_frame_shape() {
++        let info = park_info("anthropic.opus", 1_796_565_600_000);
++        let frame = rate_limit_wait_frame("turn-1", &info, 2);
++        assert_eq!(
++            frame,
++            json!({
++                "type": "rate_limit_wait",
++                "turn_id": "turn-1",
++                "provider": "anthropic.opus",
++                "window": "five_hour",
++                "reset_at": "2026-12-06T14:00:00Z",
++                "resume_at": "2026-12-06T14:00:00Z",
++                "park": 2,
++                "max_parks": 3,
++            })
++        );
++        let bare = ParkInfo {
++            retry_after_secs: Some(30),
++            reset_at: None,
++            window: None,
++            ..info
++        };
++        let frame = rate_limit_wait_frame("t", &bare, 1);
++        assert_eq!(frame["retry_after_secs"], 30);
++        assert!(frame.get("window").is_none() && frame.get("reset_at").is_none());
++        let stored = serde_json::to_string(&bare).unwrap();
++        assert_eq!(park_info_of(Some(&stored), 5).resume_at_ms, 5);
++        assert_eq!(park_info_of(None, 7).provider, "unknown");
+     }
+ 
+     #[test]
+diff --git a/crates/zeroclaw-providers/src/reliable.rs b/crates/zeroclaw-providers/src/reliable.rs
+index a8bae37..acd5d08 100644
+--- a/crates/zeroclaw-providers/src/reliable.rs
++++ b/crates/zeroclaw-providers/src/reliable.rs
+@@ -928,9 +928,12 @@ fn is_non_retryable_rate_limit(err: &anyhow::Error) -> bool {
+         return false;
+     }
+ 
+-    let msg = err.to_string();
+-    let lower = msg.to_lowercase();
++    business_quota_hint(&err.to_string().to_lowercase())
++}
+ 
++/// A lowercased 429 message that names a plan/quota/balance problem: waiting
++/// does not help.
++fn business_quota_hint(lower: &str) -> bool {
+     let business_hints = [
+         "plan does not include",
+         "doesn't include",
+@@ -1088,6 +1091,80 @@ fn typed_retry_after_ms(err: &anyhow::Error) -> Option<u64> {
+     rate_limit?.retry_after_secs?.checked_mul(1_000)
+ }
+ 
++/// Margin after a provider's reset before a parked turn tries again.
++pub const RATE_LIMIT_PARK_MARGIN_SECS: i64 = 20;
++/// Wait for a 429 that says nothing about its reset.
++pub const RATE_LIMIT_PARK_DEFAULT_SECS: i64 = 300;
++/// A reset further out than this is no wait but a failure.
++pub const RATE_LIMIT_PARK_MAX_SECS: i64 = 8 * 24 * 3600;
++
++/// When and on what a turn that hit a provider rate limit waits.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct RateLimitParkPlan {
++    /// The limited provider (`<family>.<alias>`).
++    pub provider: String,
++    /// When the turn tries again: the reset plus a margin.
++    pub resume_at: chrono::DateTime<chrono::Utc>,
++    /// The provider's own hints (reset, retry-after, window); may be empty.
++    pub info: crate::rate_limit::RateLimitInfo,
++}
++
++/// Whether a failed turn should wait for a rate limit to reset instead of
++/// failing: only a 429 rate limit (typed status, or a terminal Reliable
++/// failure classified rate limited), never a plan/quota 429 that waiting
++/// does not fix, never a reset more than [`RATE_LIMIT_PARK_MAX_SECS`] out.
++/// The provider is the one the terminal failure tried last, else the
++/// session's own.
++#[must_use]
++pub fn rate_limit_park_plan(
++    err: &anyhow::Error,
++    session_provider: Option<&str>,
++    now: chrono::DateTime<chrono::Utc>,
++) -> Option<RateLimitParkPlan> {
++    let typed = typed_http_failure(err).filter(|(status, _)| *status == 429);
++    let terminal = err
++        .chain()
++        .find_map(|cause| cause.downcast_ref::<ReliableProviderTerminalFailure>());
++    let terminal_limited = terminal
++        .is_some_and(|failure| failure.kind() == ReliableProviderTerminalFailureKind::RateLimited);
++    if typed.is_none() && !terminal_limited {
++        return None;
++    }
++    // The terminal aggregate lists every attempt; judge the causes themselves.
++    let quota = err
++        .chain()
++        .filter(|cause| {
++            cause
++                .downcast_ref::<ReliableProviderTerminalFailure>()
++                .is_none()
++        })
++        .any(|cause| business_quota_hint(&cause.to_string().to_lowercase()));
++    if quota {
++        return None;
++    }
++    let provider = terminal
++        .and_then(ReliableProviderTerminalFailure::provider)
++        .or(session_provider)
++        .filter(|provider| !provider.is_empty())
++        .unwrap_or("unknown")
++        .to_string();
++    let info = typed
++        .and_then(|(_, info)| info.cloned())
++        .unwrap_or_default();
++    let resume_at = match info.resume_at(now) {
++        Some(reset) => reset.max(now) + chrono::TimeDelta::seconds(RATE_LIMIT_PARK_MARGIN_SECS),
++        None => now + chrono::TimeDelta::seconds(RATE_LIMIT_PARK_DEFAULT_SECS),
++    };
++    if resume_at - now > chrono::TimeDelta::seconds(RATE_LIMIT_PARK_MAX_SECS) {
++        return None;
++    }
++    Some(RateLimitParkPlan {
++        provider,
++        resume_at,
++        info,
++    })
++}
++
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ struct ProviderErrorDiagnostic {
+     kind: &'static str,
+@@ -8951,6 +9028,98 @@ mod tests {
+         assert_eq!(rate_limit.window.as_deref(), Some("five_hour"));
+     }
+ 
++    fn rate_limit_park_now() -> chrono::DateTime<chrono::Utc> {
++        chrono::DateTime::parse_from_rfc3339("2026-12-06T12:00:00Z")
++            .unwrap()
++            .with_timezone(&chrono::Utc)
++    }
++
++    fn rate_limit_park_typed(info: Option<crate::rate_limit::RateLimitInfo>) -> anyhow::Error {
++        anyhow::Error::new(
++            ProviderHttpError::new(
++                reqwest::StatusCode::TOO_MANY_REQUESTS,
++                "Anthropic API error (429 Too Many Requests): rate_limit_error",
++            )
++            .with_rate_limit(info),
++        )
++    }
++
++    #[test]
++    fn rate_limit_park_plan_uses_typed_reset_plus_margin() {
++        let now = rate_limit_park_now();
++        let reset = now + chrono::TimeDelta::hours(2);
++        let err = rate_limit_park_typed(Some(crate::rate_limit::RateLimitInfo {
++            retry_after_secs: None,
++            reset_at: Some(reset),
++            window: Some("five_hour".into()),
++        }));
++        let plan = rate_limit_park_plan(&err, Some("anthropic.opus"), now).expect("parks");
++        assert_eq!(plan.provider, "anthropic.opus");
++        assert_eq!(plan.resume_at, reset + chrono::TimeDelta::seconds(20));
++        assert_eq!(plan.info.window.as_deref(), Some("five_hour"));
++        // retry-after only
++        let plan = rate_limit_park_plan(&rate_limit_typed_429(60), Some("a.b"), now).unwrap();
++        assert_eq!(plan.resume_at, now + chrono::TimeDelta::seconds(80));
++    }
++
++    #[test]
++    fn rate_limit_park_plan_without_info_waits_five_minutes() {
++        let now = rate_limit_park_now();
++        let plan = rate_limit_park_plan(&rate_limit_park_typed(None), Some("openai.free14"), now)
++            .expect("parks");
++        assert_eq!(plan.resume_at, now + chrono::TimeDelta::minutes(5));
++        assert!(plan.info.is_empty());
++    }
++
++    #[test]
++    fn rate_limit_park_plan_skips_quota_far_resets_and_other_errors() {
++        let now = rate_limit_park_now();
++        let quota = anyhow::Error::new(ProviderHttpError::new(
++            reqwest::StatusCode::TOO_MANY_REQUESTS,
++            "OpenAI API error (429): insufficient_quota",
++        ));
++        assert!(rate_limit_park_plan(&quota, Some("openai.x"), now).is_none());
++        let far = rate_limit_park_typed(Some(crate::rate_limit::RateLimitInfo {
++            retry_after_secs: None,
++            reset_at: Some(now + chrono::TimeDelta::days(9)),
++            window: None,
++        }));
++        assert!(rate_limit_park_plan(&far, Some("a.b"), now).is_none());
++        let server = anyhow::Error::new(ProviderHttpError::new(
++            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
++            "boom",
++        ));
++        assert!(rate_limit_park_plan(&server, Some("a.b"), now).is_none());
++        assert!(rate_limit_park_plan(&anyhow::anyhow!("plain"), Some("a.b"), now).is_none());
++    }
++
++    #[test]
++    fn rate_limit_park_plan_prefers_terminal_failure_provider() {
++        let now = rate_limit_park_now();
++        let terminal = anyhow::Error::new(
++            ReliableProviderTerminalFailure::new(
++                ReliableProviderTerminalFailureKind::RateLimited,
++                None,
++                "provider error: kind=rate_limited; attempts 1113ms".into(),
++            )
++            .with_provider("openai.free14")
++            .with_terminal_cause(rate_limit_typed_429(30)),
++        )
++        .context("turn failed");
++        let plan = rate_limit_park_plan(&terminal, Some("anthropic.opus"), now).expect("parks");
++        assert_eq!(plan.provider, "openai.free14");
++        assert_eq!(plan.info.retry_after_secs, Some(30));
++        // Terminal kind without a typed status still parks, on the session's provider.
++        let untyped = anyhow::Error::new(ReliableProviderTerminalFailure::new(
++            ReliableProviderTerminalFailureKind::RateLimited,
++            None,
++            "provider error: kind=rate_limited".into(),
++        ));
++        let plan = rate_limit_park_plan(&untyped, Some("anthropic.opus"), now).expect("parks");
++        assert_eq!(plan.provider, "anthropic.opus");
++        assert_eq!(plan.resume_at, now + chrono::TimeDelta::minutes(5));
++    }
++
+     #[test]
+     fn compute_backoff_caps_at_30s() {
+         let model_provider = ReliableModelProvider::new("test", vec![], 0, 500);
+diff --git a/crates/zeroclaw-runtime/src/agent/mod.rs b/crates/zeroclaw-runtime/src/agent/mod.rs
+index 4a1eda5..7e18061 100644
+--- a/crates/zeroclaw-runtime/src/agent/mod.rs
++++ b/crates/zeroclaw-runtime/src/agent/mod.rs
+@@ -18,6 +18,7 @@ pub mod personality;
+ pub mod personality_templates;
+ pub mod pricing_catalog;
+ pub mod prompt;
++pub mod rate_limit_park;
+ pub mod sticky_context;
+ pub mod subagent_events;
+ pub mod system_prompt;
+diff --git a/crates/zeroclaw-runtime/src/agent/rate_limit_park.rs b/crates/zeroclaw-runtime/src/agent/rate_limit_park.rs
+new file mode 100644
+index 0000000..774c2fe
+--- /dev/null
++++ b/crates/zeroclaw-runtime/src/agent/rate_limit_park.rs
+@@ -0,0 +1,201 @@
++//! Turns that hit a provider rate limit wait for its reset instead of
++//! failing ("parking"). The decision is
++//! [`zeroclaw_providers::reliable::rate_limit_park_plan`]; this module notes
++//! the limit in the process registry (`zeroclaw_infra::rate_limits`, per
++//! provider) and parks the turn's journal (`zeroclaw_infra::turn_journal`),
++//! which keeps its finished rounds for the resume. The caller (gateway,
++//! channel orchestrator) runs the turn again at the park's `resume_at`.
++
++use chrono::{DateTime, Utc};
++use std::str::FromStr;
++use zeroclaw_infra::turn_journal::{self as store, MAX_RATE_LIMIT_PARKS, ParkInfo, ParkOutcome};
++
++use super::turn_journal::TurnJournal;
++
++/// A failed turn's rate-limit verdict.
++#[derive(Debug, Clone, PartialEq)]
++pub enum RateLimitPark {
++    /// Parked: run `pending` again at `info.resume_at()`.
++    Parked {
++        pending: store::PendingResume,
++        info: ParkInfo,
++    },
++    /// Rate limited again after its last allowed wait: fail it.
++    Exhausted { provider: String, parks: i64 },
++}
++
++/// The park of a rate-limit plan.
++pub fn park_info(plan: &zeroclaw_providers::reliable::RateLimitParkPlan) -> ParkInfo {
++    ParkInfo {
++        provider: plan.provider.clone(),
++        resume_at_ms: plan.resume_at.timestamp_millis(),
++        reset_at: plan
++            .info
++            .reset_at
++            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
++        retry_after_secs: plan.info.retry_after_secs,
++        window: plan.info.window.clone(),
++    }
++}
++
++/// Decide and act on a failed turn: `None` when it is no parkable rate
++/// limit or cannot park (no journal); the caller fails it as before.
++/// Every parkable limit is noted in the provider registry.
++pub fn park_rate_limited(
++    journal: Option<&TurnJournal>,
++    error: &anyhow::Error,
++    session_provider: Option<&str>,
++    now: DateTime<Utc>,
++) -> Option<RateLimitPark> {
++    let plan = zeroclaw_providers::reliable::rate_limit_park_plan(error, session_provider, now)?;
++    zeroclaw_infra::rate_limits::note(&plan.provider, plan.resume_at, plan.info.window.as_deref());
++    let info = park_info(&plan);
++    let Some(journal) = journal else {
++        ::zeroclaw_log::record!(
++            DEBUG,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
++                .with_attrs(::serde_json::json!({"provider": plan.provider})),
++            "rate-limited turn has no journal; not parked"
++        );
++        return None;
++    };
++    match journal.park(&info) {
++        ParkOutcome::Parked(pending) => Some(RateLimitPark::Parked { pending, info }),
++        ParkOutcome::Exhausted { parks } => Some(RateLimitPark::Exhausted {
++            provider: info.provider,
++            parks,
++        }),
++        ParkOutcome::Unavailable => None,
++    }
++}
++
++/// A parked turn's journaled part as history rows: its user message, then
++/// the rounds and steers it got through.
++pub fn journaled_turn_messages(rows: &[store::JournalRow]) -> Vec<zeroclaw_providers::ChatMessage> {
++    let mut messages: Vec<zeroclaw_providers::ChatMessage> = rows
++        .first()
++        .filter(|row| row.kind == store::RowKind::User)
++        .and_then(|row| row.payload["content"].as_str())
++        .map(|content| zeroclaw_providers::ChatMessage::user(content))
++        .into_iter()
++        .collect();
++    messages.extend(
++        super::turn_journal::build_seed(rows, super::turn_journal::DOWNTIME_UNKNOWN).messages,
++    );
++    messages
++}
++
++/// Failure text of a turn that used all its waits.
++pub fn exhausted_message(provider: &str) -> String {
++    format!("Rate limited on {provider}: still rate limited after {MAX_RATE_LIMIT_PARKS} waits")
++}
++
++/// The process's timezone: `TZ`, else `/etc/localtime`'s zone; UTC when
++/// neither names a known zone.
++pub fn local_timezone() -> chrono_tz::Tz {
++    let named = std::env::var("TZ")
++        .ok()
++        .map(|tz| tz.trim_start_matches(':').to_string())
++        .or_else(|| {
++            let link = std::fs::read_link("/etc/localtime").ok()?;
++            let link = link.to_string_lossy();
++            link.split_once("zoneinfo/")
++                .map(|(_, zone)| zone.to_string())
++        });
++    named
++        .and_then(|zone| chrono_tz::Tz::from_str(&zone).ok())
++        .unwrap_or(chrono_tz::UTC)
++}
++
++/// The channel message of a parked turn:
++/// `⏳ Rate limited on <provider> (<window>), continuing at <HH:MM> (<tz>)`.
++pub fn wait_notice(info: &ParkInfo, tz: chrono_tz::Tz) -> String {
++    let at = info.resume_at().with_timezone(&tz);
++    let window = info
++        .window
++        .as_deref()
++        .map(|window| format!(" ({window})"))
++        .unwrap_or_default();
++    let day = if at.date_naive() == Utc::now().with_timezone(&tz).date_naive() {
++        String::new()
++    } else {
++        format!("{} ", at.format("%a %d %b"))
++    };
++    format!(
++        "⏳ Rate limited on {}{window}, continuing at {day}{} ({})",
++        info.provider,
++        at.format("%H:%M"),
++        tz.name()
++    )
++}
++
++/// Sleep until a park's resume time (returns at once when it is past).
++pub async fn sleep_until_resume(info: &ParkInfo) {
++    let wait = (info.resume_at() - Utc::now()).to_std().unwrap_or_default();
++    tokio::time::sleep(wait).await;
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn rate_limit_park_notice_and_exhausted_text() {
++        let info = ParkInfo {
++            provider: "anthropic.opus".into(),
++            resume_at_ms: Utc::now().timestamp_millis(),
++            reset_at: None,
++            retry_after_secs: None,
++            window: Some("five_hour".into()),
++        };
++        let tz = chrono_tz::Europe::Amsterdam;
++        let at = info
++            .resume_at()
++            .with_timezone(&tz)
++            .format("%H:%M")
++            .to_string();
++        assert_eq!(
++            wait_notice(&info, tz),
++            format!(
++                "⏳ Rate limited on anthropic.opus (five_hour), continuing at {at} (Europe/Amsterdam)"
++            )
++        );
++        let later = ParkInfo {
++            window: None,
++            resume_at_ms: info.resume_at_ms + 3 * 86_400_000,
++            ..info
++        };
++        let notice = wait_notice(&later, chrono_tz::UTC);
++        assert!(notice.starts_with("⏳ Rate limited on anthropic.opus, continuing at "));
++        assert!(notice.ends_with(" (UTC)"));
++        assert_eq!(
++            exhausted_message("openai.free14"),
++            "Rate limited on openai.free14: still rate limited after 3 waits"
++        );
++    }
++
++    #[test]
++    fn rate_limit_park_not_for_other_errors_or_without_journal() {
++        let now = Utc::now();
++        assert_eq!(
++            park_rate_limited(None, &anyhow::anyhow!("boom"), Some("a.b"), now),
++            None
++        );
++        let terminal =
++            anyhow::Error::new(zeroclaw_providers::ReliableProviderTerminalFailure::new(
++                zeroclaw_providers::ReliableProviderTerminalFailureKind::RateLimited,
++                None,
++                "provider error: kind=rate_limited".into(),
++            ));
++        // Parkable, but no journal: fails as before, the limit is noted.
++        assert_eq!(
++            park_rate_limited(None, &terminal, Some("rate_limit_park.test"), now),
++            None
++        );
++        assert!(
++            zeroclaw_infra::rate_limits::active(now)
++                .iter()
++                .any(|limit| limit.provider == "rate_limit_park.test")
++        );
++    }
++}
+diff --git a/crates/zeroclaw-runtime/src/agent/turn_journal.rs b/crates/zeroclaw-runtime/src/agent/turn_journal.rs
+index 9d36491..4545c39 100644
+--- a/crates/zeroclaw-runtime/src/agent/turn_journal.rs
++++ b/crates/zeroclaw-runtime/src/agent/turn_journal.rs
+@@ -196,6 +196,10 @@ impl TurnJournal {
+     /// journal plus row 0's payload (the turn's input).
+     pub fn resume(pending: &PendingResume) -> Option<(Self, serde_json::Value)> {
+         let journal = store::store()?;
++        if pending.park.is_some() {
++            // Running again: a restart from here on cuts a running turn.
++            store::unpark(&pending.turn_id);
++        }
+         let rows = match journal.rows(&pending.turn_id) {
+             Ok(rows) => rows,
+             Err(error) => {
+@@ -248,6 +252,8 @@ impl TurnJournal {
+                     "turn_id": pending.turn_id,
+                     "session_key": pending.session_key,
+                     "attempt": pending.attempt,
++                    "parks": pending.parks,
++                    "after_rate_limit": pending.park.is_some(),
+                     "downtime": down,
+                     "downtime_ms": downtime_ms,
+                     "replayed_messages": seed.messages.len(),
+@@ -285,6 +291,18 @@ impl TurnJournal {
+         self.0.steers.lock().clone()
+     }
+ 
++    /// The turn hit a provider rate limit: park it (journal kept, counted,
++    /// registered pending) instead of finishing it. Anything but
++    /// [`store::ParkOutcome::Parked`] leaves the journal to [`Self::finish`].
++    pub fn park(&self, info: &store::ParkInfo) -> store::ParkOutcome {
++        let outcome = store::park_turn(&self.0.turn_id, info);
++        if matches!(outcome, store::ParkOutcome::Parked(_)) {
++            // Kept for the resume: dropping it must not delete the rows.
++            self.0.finished.store(true, Ordering::SeqCst);
++        }
++        outcome
++    }
++
+     /// The turn finished: drop its journal. Call right before the final
+     /// history write, so a death in between loses the turn (as without a
+     /// journal) instead of running it twice.
+diff --git a/crates/zeroclaw-runtime/src/cron/scheduler.rs b/crates/zeroclaw-runtime/src/cron/scheduler.rs
+index 8c488d5..bf7d801 100644
+--- a/crates/zeroclaw-runtime/src/cron/scheduler.rs
++++ b/crates/zeroclaw-runtime/src/cron/scheduler.rs
+@@ -923,6 +923,12 @@ async fn execute_job_with_retry(
+             return (false, last_output);
+         }
+ 
++        if matches!(job.job_type, JobType::Agent) && CRON_RATE_LIMITS.lock().contains_key(&job.id) {
++            // A provider rate limit: retrying in seconds does not help, the
++            // caller waits for its reset instead.
++            return (false, last_output);
++        }
++
+         if attempt < retries {
+             let jitter_ms = u64::from(Utc::now().timestamp_subsec_millis() % 250);
+             time::sleep(Duration::from_millis(backoff_ms + jitter_ms)).await;
+@@ -1104,6 +1110,25 @@ async fn execute_and_persist_job(
+     ))
+     .instrument(span)
+     .await;
++    if !success && let Some(plan) = take_cron_rate_limit(&job.id) {
++        // Wait for the reset and run the job again, without holding up the
++        // other jobs; it keeps its in-flight lock meanwhile.
++        let output = format!(
++            "rate limited on {}; the job runs again at {}",
++            plan.provider,
++            plan.resume_at.to_rfc3339()
++        );
++        zeroclaw_spawn::spawn!(Box::pin(rerun_rate_limited_cron_job(
++            effective_config,
++            security.clone(),
++            agent_alias.to_string(),
++            job.clone(),
++            execution_admission,
++            plan,
++            started_at,
++        )));
++        return (job.id.clone(), false, output);
++    }
+     let finished_at = Utc::now();
+     let success = Box::pin(persist_job_result(
+         &effective_config,
+@@ -1133,6 +1158,116 @@ async fn execute_and_persist_job(
+     (job.id.clone(), success, output)
+ }
+ 
++/// Agent jobs whose last run hit a provider rate limit worth waiting for,
++/// by job id (set by the run, taken by the scheduler). Waits are in memory:
++/// a restart drops them (the job runs at its next schedule).
++static CRON_RATE_LIMITS: std::sync::LazyLock<
++    parking_lot::Mutex<
++        std::collections::HashMap<String, zeroclaw_providers::reliable::RateLimitParkPlan>,
++    >,
++> = std::sync::LazyLock::new(Default::default);
++
++fn take_cron_rate_limit(job_id: &str) -> Option<zeroclaw_providers::reliable::RateLimitParkPlan> {
++    CRON_RATE_LIMITS.lock().remove(job_id)
++}
++
++/// A scheduled agent job that hit a rate limit: wait for the reset, run it
++/// again (it has no journal; rerunning the prompt is the resume), up to
++/// `MAX_RATE_LIMIT_PARKS` waits; then record the result and release the
++/// job's in-flight lock like a normal run.
++async fn rerun_rate_limited_cron_job(
++    config: Config,
++    security: SecurityPolicy,
++    agent_alias: String,
++    job: CronJob,
++    execution_admission: Option<AgentExecutionAdmission>,
++    mut plan: zeroclaw_providers::reliable::RateLimitParkPlan,
++    started_at: DateTime<Utc>,
++) {
++    use zeroclaw_infra::turn_journal::MAX_RATE_LIMIT_PARKS;
++    let mut parks: i64 = 0;
++    let (success, output) = loop {
++        parks += 1;
++        ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Defer)
++                .with_category(::zeroclaw_log::EventCategory::Cron)
++                .with_attrs(::serde_json::json!({
++                    "job_id": job.id,
++                    "provider": plan.provider,
++                    "resume_at": plan.resume_at.to_rfc3339(),
++                    "park": parks,
++                    "max_parks": MAX_RATE_LIMIT_PARKS,
++                })),
++            "cron agent job waits for the provider rate limit to reset"
++        );
++        let wait = (plan.resume_at - Utc::now()).to_std().unwrap_or_default();
++        time::sleep(wait).await;
++        ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Start)
++                .with_category(::zeroclaw_log::EventCategory::Cron)
++                .with_attrs(::serde_json::json!({"job_id": job.id, "park": parks})),
++            "cron agent job runs again after its rate limit reset"
++        );
++        let (success, output) = Box::pin(execute_job_with_retry(
++            &config,
++            &security,
++            &agent_alias,
++            &job,
++            None,
++            false,
++            None,
++            execution_admission.clone(),
++        ))
++        .await;
++        if success {
++            break (true, output);
++        }
++        match take_cron_rate_limit(&job.id) {
++            Some(next) if parks < MAX_RATE_LIMIT_PARKS => plan = next,
++            Some(next) => {
++                ::zeroclaw_log::record!(
++                    WARN,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
++                        .with_category(::zeroclaw_log::EventCategory::Cron)
++                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                        .with_attrs(::serde_json::json!({
++                            "job_id": job.id,
++                            "provider": next.provider,
++                            "parks": parks,
++                        })),
++                    "cron agent job still rate limited after its last wait; giving up"
++                );
++                break (
++                    false,
++                    crate::agent::rate_limit_park::exhausted_message(&next.provider),
++                );
++            }
++            None => break (false, output),
++        }
++    };
++    let _ = Box::pin(persist_job_result(
++        &config,
++        &job,
++        &agent_alias,
++        success,
++        &output,
++        started_at,
++        Utc::now(),
++    ))
++    .await;
++    if let Err(e) = release_job(&config, &job.id) {
++        ::zeroclaw_log::record!(
++            WARN,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
++                .with_attrs(::serde_json::json!({"job_id": job.id, "error": format!("{}", e)})),
++            "Cron job: failed to release in-flight lock after a rate-limited run"
++        );
++    }
++}
++
+ fn agent_job_error_message(error: &anyhow::Error) -> String {
+     crate::agent::terminal_completion_error_message(error, None)
+         .unwrap_or_else(|| crate::i18n::get_required_cli_string("cron-agent-job-failed"))
+@@ -1203,6 +1338,8 @@ async fn run_agent_job_inner(
+             "blocked by security policy: action budget exhausted".to_string(),
+         );
+     }
++    // A rate limit of an earlier run is that run's.
++    CRON_RATE_LIMITS.lock().remove(&job.id);
+     let name = job.name.clone().unwrap_or_else(|| "cron-job".to_string());
+     let prompt = job.prompt.clone().unwrap_or_default();
+ 
+@@ -1316,6 +1453,22 @@ async fn run_agent_job_inner(
+             },
+         ),
+         Err(e) => {
++            // Kept for the scheduler, which waits for the reset and reruns.
++            if let Some(plan) = zeroclaw_providers::reliable::rate_limit_park_plan(
++                &e,
++                config
++                    .agents
++                    .get(agent_alias)
++                    .map(|agent| agent.model_provider.as_str()),
++                Utc::now(),
++            ) {
++                zeroclaw_infra::rate_limits::note(
++                    &plan.provider,
++                    plan.resume_at,
++                    plan.info.window.as_deref(),
++                );
++                CRON_RATE_LIMITS.lock().insert(job.id.clone(), plan);
++            }
+             let mut error_attributes = ::serde_json::json!({
+                 "job_id": job.id,
+                 "agent_alias": agent_alias,
+-- 
+2.56.1
+

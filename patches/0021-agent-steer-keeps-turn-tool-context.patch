@@ -1,4 +1,4 @@
-From 962b5563066df88dbd8279238c0f92b8c1e369cc Mon Sep 17 00:00:00 2001
+From 5cbb2e8b1fef778e5ab1193392fb2e6eb470b7cf Mon Sep 17 00:00:00 2001
 From: x <a@b>
 Date: Sun, 6 Dec 2026 17:45:16 +0000
 Subject: [PATCH] fix(agent): steers keep the running turn's tool context
@@ -71,7 +71,7 @@ index d0b8b1f..bafd3e2 100644
                  crate::agent::turn::InitialIngressSubject::Original(user_message)
              } else {
 diff --git a/crates/zeroclaw-runtime/src/agent/history_trim.rs b/crates/zeroclaw-runtime/src/agent/history_trim.rs
-index 8602cd5..a3ee9ac 100644
+index 8602cd5..2407322 100644
 --- a/crates/zeroclaw-runtime/src/agent/history_trim.rs
 +++ b/crates/zeroclaw-runtime/src/agent/history_trim.rs
 @@ -515,21 +515,55 @@ fn count_tool_calls(rows: &[ChatMessage], known_tools: &HashSet<String>) -> usiz
@@ -188,12 +188,12 @@ index 8602cd5..a3ee9ac 100644
 +        let c = collapse_tool_context_older_than_in_turn(&h, 0, false, &known(), 2);
 +        assert!(rows(&c.messages).ends_with(&rows(&turn)));
 +        assert_eq!(c.collapsed_turns, 2, "prior turns still collapse");
-+        assert!(!c.messages.iter().any(|m| m.content.contains("result 1\"")));
-+        assert!(!c.messages.iter().any(|m| m.content.contains("result 2\"")));
++        assert!(!c.messages.iter().any(|m| m.content.contains(":\"result 1\"")));
++        assert!(!c.messages.iter().any(|m| m.content.contains(":\"result 2\"")));
 +        // keep_prior_turns still counts whole turns, not steers.
 +        let c1 = collapse_tool_context_older_than_in_turn(&h, 1, false, &known(), 2);
 +        assert_eq!(c1.collapsed_turns, 1);
-+        assert!(c1.messages.iter().any(|m| m.content.contains("result 2\"")));
++        assert!(c1.messages.iter().any(|m| m.content.contains(":\"result 2\"")));
 +        assert!(rows(&c1.messages).ends_with(&rows(&turn)));
 +    }
 +

@@ -1,4 +1,4 @@
-From 212884b967d9e7f27431af07e89948c69fb3ca48 Mon Sep 17 00:00:00 2001
+From 019f735b83abe3d9ad42120d561b98802a7abb07 Mon Sep 17 00:00:00 2001
 From: x <a@b>
 Date: Sun, 6 Dec 2026 13:38:21 +0000
 Subject: [PATCH] feat(agent): park rate-limited turns until the provider
@@ -19,13 +19,13 @@ Subject: [PATCH] feat(agent): park rate-limited turns until the provider
  crates/zeroclaw-runtime/src/agent/mod.rs      |   1 +
  .../src/agent/rate_limit_park.rs              | 201 +++++++
  .../src/agent/turn_journal.rs                 |  18 +
- crates/zeroclaw-runtime/src/cron/scheduler.rs | 153 +++++
- 15 files changed, 1837 insertions(+), 28 deletions(-)
+ crates/zeroclaw-runtime/src/cron/scheduler.rs | 178 ++++++
+ 15 files changed, 1862 insertions(+), 28 deletions(-)
  create mode 100644 crates/zeroclaw-infra/src/rate_limits.rs
  create mode 100644 crates/zeroclaw-runtime/src/agent/rate_limit_park.rs
 
 diff --git a/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs b/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs
-index 37ad08f..226ad5e 100644
+index 37ad08f..a9ef4ee 100644
 --- a/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs
 +++ b/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs
 @@ -57,8 +57,9 @@ pub trait ChannelTurnSink: Send + Sync {
@@ -58,7 +58,7 @@ index 37ad08f..226ad5e 100644
 +/// get `frame` (`rate_limit_wait`) as the terminal frame (carried as the
 +/// end marker of outcome `rate_limit_wait`).
 +pub(super) fn turn_parked(session_key: &str, frame: &serde_json::Value) {
-+    turn_ended(session_key, "rate_limit_wait", Some(&frame.to_string()));
++    turn_ended(session_key, "rate_limit_wait", Some(frame.to_string().as_str()));
 +}
 +
  /// The turn on `session_key` ended (called from `turn_resume::end_turn`).
@@ -831,7 +831,7 @@ index c74c108..665b883 100644
              if let Some(ref rate_limit) = rate_limit {
                  ::zeroclaw_log::record!(
 diff --git a/crates/zeroclaw-gateway/src/ws_channel.rs b/crates/zeroclaw-gateway/src/ws_channel.rs
-index feb8a62..dc4d69e 100644
+index feb8a62..e329b76 100644
 --- a/crates/zeroclaw-gateway/src/ws_channel.rs
 +++ b/crates/zeroclaw-gateway/src/ws_channel.rs
 @@ -510,6 +510,9 @@ fn terminal_frame(
@@ -861,7 +861,7 @@ index feb8a62..dc4d69e 100644
 +        let frame = zeroclaw_infra::turn_journal::rate_limit_wait_frame("t", &info, 1);
 +        let marker = frame.to_string();
 +        assert_eq!(
-+            terminal_frame("rate_limit_wait", None, Some(&marker), ""),
++            terminal_frame("rate_limit_wait", None, Some(marker.as_str()), ""),
 +            frame
 +        );
 +        assert_eq!(
@@ -2159,7 +2159,7 @@ index 9d36491..4545c39 100644
      /// history write, so a death in between loses the turn (as without a
      /// journal) instead of running it twice.
 diff --git a/crates/zeroclaw-runtime/src/cron/scheduler.rs b/crates/zeroclaw-runtime/src/cron/scheduler.rs
-index 8c488d5..bf7d801 100644
+index 8c488d5..9de9a6b 100644
 --- a/crates/zeroclaw-runtime/src/cron/scheduler.rs
 +++ b/crates/zeroclaw-runtime/src/cron/scheduler.rs
 @@ -923,6 +923,12 @@ async fn execute_job_with_retry(
@@ -2187,7 +2187,7 @@ index 8c488d5..bf7d801 100644
 +            plan.provider,
 +            plan.resume_at.to_rfc3339()
 +        );
-+        zeroclaw_spawn::spawn!(Box::pin(rerun_rate_limited_cron_job(
++        spawn_rate_limited_cron_rerun(
 +            effective_config,
 +            security.clone(),
 +            agent_alias.to_string(),
@@ -2195,13 +2195,13 @@ index 8c488d5..bf7d801 100644
 +            execution_admission,
 +            plan,
 +            started_at,
-+        )));
++        );
 +        return (job.id.clone(), false, output);
 +    }
      let finished_at = Utc::now();
      let success = Box::pin(persist_job_result(
          &effective_config,
-@@ -1133,6 +1158,116 @@ async fn execute_and_persist_job(
+@@ -1133,6 +1158,141 @@ async fn execute_and_persist_job(
      (job.id.clone(), success, output)
  }
  
@@ -2216,6 +2216,31 @@ index 8c488d5..bf7d801 100644
 +
 +fn take_cron_rate_limit(job_id: &str) -> Option<zeroclaw_providers::reliable::RateLimitParkPlan> {
 +    CRON_RATE_LIMITS.lock().remove(job_id)
++}
++
++/// Start [`rerun_rate_limited_cron_job`] on its own task. A plain fn with
++/// owned arguments and an erased future: spawned from inside the job's
++/// async fn, the borrowed job arguments would be required to be `'static`.
++fn spawn_rate_limited_cron_rerun(
++    config: Config,
++    security: SecurityPolicy,
++    agent_alias: String,
++    job: CronJob,
++    execution_admission: Option<AgentExecutionAdmission>,
++    plan: zeroclaw_providers::reliable::RateLimitParkPlan,
++    started_at: DateTime<Utc>,
++) {
++    let rerun: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
++        Box::pin(rerun_rate_limited_cron_job(
++            config,
++            security,
++            agent_alias,
++            job,
++            execution_admission,
++            plan,
++            started_at,
++        ));
++    zeroclaw_spawn::spawn!(rerun);
 +}
 +
 +/// A scheduled agent job that hit a rate limit: wait for the reset, run it
@@ -2318,7 +2343,7 @@ index 8c488d5..bf7d801 100644
  fn agent_job_error_message(error: &anyhow::Error) -> String {
      crate::agent::terminal_completion_error_message(error, None)
          .unwrap_or_else(|| crate::i18n::get_required_cli_string("cron-agent-job-failed"))
-@@ -1203,6 +1338,8 @@ async fn run_agent_job_inner(
+@@ -1203,6 +1363,8 @@ async fn run_agent_job_inner(
              "blocked by security policy: action budget exhausted".to_string(),
          );
      }
@@ -2327,7 +2352,7 @@ index 8c488d5..bf7d801 100644
      let name = job.name.clone().unwrap_or_else(|| "cron-job".to_string());
      let prompt = job.prompt.clone().unwrap_or_default();
  
-@@ -1316,6 +1453,22 @@ async fn run_agent_job_inner(
+@@ -1316,6 +1478,22 @@ async fn run_agent_job_inner(
              },
          ),
          Err(e) => {

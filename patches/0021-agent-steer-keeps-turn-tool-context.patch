@@ -1,0 +1,342 @@
+From 962b5563066df88dbd8279238c0f92b8c1e369cc Mon Sep 17 00:00:00 2001
+From: x <a@b>
+Date: Sun, 6 Dec 2026 17:45:16 +0000
+Subject: [PATCH] fix(agent): steers keep the running turn's tool context
+
+A steer folded into a running turn is a plain user row, so the
+tool-context collapse took it for a new turn and, with
+keep_tool_context_turns = 0, summarised the tool calls and results made
+earlier in the same turn. The model then ran those steps again.
+
+The turn now counts the user rows folded into it after its first one
+(steers drained by the loop, steers the Agent round loop feeds in, a
+resumed turn's journaled steers) and the collapse treats them as part
+of the running turn. Counted from the end, so trims ahead of the turn
+cannot shift it. Earlier turns collapse as before.
+---
+ crates/zeroclaw-runtime/src/agent/agent.rs    |  25 ++++
+ .../src/agent/history_trim.rs                 | 113 +++++++++++++++++-
+ .../zeroclaw-runtime/src/agent/turn/knobs.rs  |   6 +
+ crates/zeroclaw-runtime/src/agent/turn/mod.rs |  39 +++++-
+ 4 files changed, 178 insertions(+), 5 deletions(-)
+
+diff --git a/crates/zeroclaw-runtime/src/agent/agent.rs b/crates/zeroclaw-runtime/src/agent/agent.rs
+index d0b8b1f..bafd3e2 100644
+--- a/crates/zeroclaw-runtime/src/agent/agent.rs
++++ b/crates/zeroclaw-runtime/src/agent/agent.rs
+@@ -4591,6 +4591,7 @@ impl Agent {
+             draft_reasoning: zeroclaw_config::schema::StreamReasoningMode::Status,
+             provider_attempt_allowlist: attempt_allowlist.clone(),
+             yield_to_steering: false,
++            running_turn_steers: 0,
+         };
+ 
+         // Keep the loop call as a plain `.await` on this task. Caller-scoped
+@@ -5168,6 +5169,7 @@ impl Agent {
+             // This wrapper judges and writes steering itself; the loop only
+             // stops after a tool round when a message is waiting.
+             yield_to_steering: true,
++            running_turn_steers: 0,
+         };
+ 
+         let cost_context = self.tool_loop_cost_tracking_context();
+@@ -5248,6 +5250,29 @@ impl Agent {
+             };
+             crate::agent::turn_journal::record_agent_steers(&steering_messages);
+             round_added.extend(steering_messages);
++            // Every user row this turn adds after its first (steers, a resumed
++            // turn's journaled steers) stays part of the running turn, so the
++            // loop keeps the tool rows before it instead of collapsing them.
++            let openers = crate::agent::history_trim::retention_turn_openers(&round_added);
++            let folded = if round == 0 {
++                openers.saturating_sub(1)
++            } else {
++                openers
++            };
++            if folded > 0 {
++                knobs.running_turn_steers += folded;
++                ::zeroclaw_log::record!(
++                    DEBUG,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                        .with_category(::zeroclaw_log::EventCategory::Agent)
++                        .with_attrs(::serde_json::json!({
++                            "turn_id": turn_id,
++                            "round": round,
++                            "running_turn_steers": knobs.running_turn_steers,
++                        })),
++                    "steer folded into the running turn; its tool context stays whole"
++                );
++            }
+             let initial_ingress_subject = if round == 0 {
+                 crate::agent::turn::InitialIngressSubject::Original(user_message)
+             } else {
+diff --git a/crates/zeroclaw-runtime/src/agent/history_trim.rs b/crates/zeroclaw-runtime/src/agent/history_trim.rs
+index 8602cd5..a3ee9ac 100644
+--- a/crates/zeroclaw-runtime/src/agent/history_trim.rs
++++ b/crates/zeroclaw-runtime/src/agent/history_trim.rs
+@@ -515,21 +515,55 @@ fn count_tool_calls(rows: &[ChatMessage], known_tools: &HashSet<String>) -> usiz
+ /// the lower-cased names of the tools the loop can execute; it is how a call
+ /// row is told apart from an ordinary reply whose JSON merely contains a
+ /// `tool_calls` array (see [`is_tool_call_carrier`]).
++#[cfg(test)]
+ pub(crate) fn collapse_tool_context_older_than(
+     history: &[ChatMessage],
+     keep_prior_turns: usize,
+     crumb_present: bool,
+     known_tools: &HashSet<String>,
++) -> CollapsedToolContext {
++    collapse_tool_context_older_than_in_turn(
++        history,
++        keep_prior_turns,
++        crumb_present,
++        known_tools,
++        0,
++    )
++}
++
++/// How many rows of `rows` open a turn for tool-context retention. A steer
++/// folded into the running turn is such a row, so the turn's owners count
++/// them to tell [`collapse_tool_context_older_than_in_turn`] where the running
++/// turn really starts.
++pub(crate) fn retention_turn_openers(rows: &[ChatMessage]) -> usize {
++    rows.iter().filter(|m| opens_retention_turn(m)).count()
++}
++
++/// `collapse_tool_context_older_than` for a running turn into which
++/// `running_turn_steers` user rows were folded mid-turn (steering, a resumed
++/// turn's journaled steers). Those rows open no turn of their own: everything
++/// from the running turn's first user row onward is sent whole, so tool calls
++/// made before a steer stay visible and are not run again. Counted from the
++/// end, so a trim that drops or inserts rows ahead of the turn cannot shift it.
++pub(crate) fn collapse_tool_context_older_than_in_turn(
++    history: &[ChatMessage],
++    keep_prior_turns: usize,
++    crumb_present: bool,
++    known_tools: &HashSet<String>,
++    running_turn_steers: usize,
+ ) -> CollapsedToolContext {
+     let leading_system = history.iter().take_while(|m| is_system(m)).count();
+     let body_start = leading_system + usize::from(crumb_present);
+-    let boundaries: Vec<usize> = history
++    let mut boundaries: Vec<usize> = history
+         .iter()
+         .enumerate()
+         .skip(body_start)
+         .filter(|(_, m)| opens_retention_turn(m))
+         .map(|(i, _)| i)
+         .collect();
++    // The running turn's own first row always stays a boundary.
++    let steers = running_turn_steers.min(boundaries.len().saturating_sub(1));
++    boundaries.truncate(boundaries.len() - steers);
+     let protected = keep_prior_turns.saturating_add(1);
+     if boundaries.len() <= protected {
+         return CollapsedToolContext::identity(history);
+@@ -2163,6 +2197,83 @@ mod collapse_tests {
+         );
+     }
+ 
++    /// The running turn: request 9, a tool round, then `steers` steers, each
++    /// followed by its own tool round.
++    fn steered_running_turn(steers: usize) -> Vec<ChatMessage> {
++        let mut h = vec![
++            user("request 9"),
++            carrier(&["call_9"]),
++            tool("{\"tool_call_id\":\"call_9\",\"content\":\"slept 5\"}"),
++        ];
++        for n in 1..=steers {
++            h.push(user(&format!("steer {n}")));
++            h.push(carrier(&[&format!("call_s{n}")]));
++            h.push(tool(&format!(
++                "{{\"tool_call_id\":\"call_s{n}\",\"content\":\"steer result {n}\"}}"
++            )));
++        }
++        h
++    }
++
++    #[test]
++    fn steer_tool_context_kept_after_steer() {
++        let mut h = native_turn(1);
++        let turn = steered_running_turn(1);
++        h.extend(turn.clone());
++        // Without the steer count the steer opens a "turn" and the tool round
++        // before it collapses: the model would run `call_9` again.
++        let unaware = collapse_tool_context_older_than_in_turn(&h, 0, false, &known(), 0);
++        assert!(!rows(&unaware.messages).ends_with(&rows(&turn)));
++        let c = collapse_tool_context_older_than_in_turn(&h, 0, false, &known(), 1);
++        let mut expected = vec![
++            ("user".to_string(), "request 1".to_string()),
++            ("assistant".to_string(), "answer 1".to_string()),
++        ];
++        expected.extend(rows(&turn));
++        assert_eq!(rows(&c.messages), expected);
++        assert_eq!(c.collapsed_turns, 1);
++        assert!(
++            c.messages
++                .iter()
++                .any(|m| m.content.contains("\"call_9\"") && m.role == "assistant")
++        );
++        assert!(c.messages.iter().any(|m| m.content.contains("slept 5")));
++    }
++
++    #[test]
++    fn steer_tool_context_two_steers_keep_every_round() {
++        let mut h = vec![sys("s")];
++        h.extend(native_turn(1));
++        h.extend(native_turn(2));
++        let turn = steered_running_turn(2);
++        h.extend(turn.clone());
++        let c = collapse_tool_context_older_than_in_turn(&h, 0, false, &known(), 2);
++        assert!(rows(&c.messages).ends_with(&rows(&turn)));
++        assert_eq!(c.collapsed_turns, 2, "prior turns still collapse");
++        assert!(!c.messages.iter().any(|m| m.content.contains("result 1\"")));
++        assert!(!c.messages.iter().any(|m| m.content.contains("result 2\"")));
++        // keep_prior_turns still counts whole turns, not steers.
++        let c1 = collapse_tool_context_older_than_in_turn(&h, 1, false, &known(), 2);
++        assert_eq!(c1.collapsed_turns, 1);
++        assert!(c1.messages.iter().any(|m| m.content.contains("result 2\"")));
++        assert!(rows(&c1.messages).ends_with(&rows(&turn)));
++    }
++
++    #[test]
++    fn steer_tool_context_count_is_bounded_and_prior_turns_collapse() {
++        let h = steered_running_turn(1);
++        let c = collapse_tool_context_older_than_in_turn(&h, 0, false, &known(), 7);
++        assert_identity(&c, &h);
++        let mut h2 = native_turn(1);
++        h2.extend(native_turn(2));
++        // No steers: previous turns collapse exactly as before.
++        let c2 = collapse_tool_context_older_than_in_turn(&h2, 0, false, &known(), 0);
++        let old = collapse_tool_context_older_than(&h2, 0, false, &known());
++        assert_eq!(rows(&c2.messages), rows(&old.messages));
++        assert_eq!(c2.collapsed_turns, 1);
++        assert_eq!(retention_turn_openers(&h2), 2);
++    }
++
+     #[test]
+     fn text_only_turns_and_small_histories_pass_through_unchanged() {
+         let mut h = vec![
+diff --git a/crates/zeroclaw-runtime/src/agent/turn/knobs.rs b/crates/zeroclaw-runtime/src/agent/turn/knobs.rs
+index 4433af3..bed111d 100644
+--- a/crates/zeroclaw-runtime/src/agent/turn/knobs.rs
++++ b/crates/zeroclaw-runtime/src/agent/turn/knobs.rs
+@@ -35,6 +35,11 @@ pub struct LoopKnobs {
+     /// `SteeringPending` instead of draining, so the message reaches
+     /// the model at the next step rather than after the final answer.
+     pub yield_to_steering: bool,
++    /// User rows the caller already folded into the running turn after its
++    /// first one (steers of earlier rounds, a resumed turn's journaled
++    /// steers). Tool-context collapse treats them as part of the running
++    /// turn instead of as newer turns. The loop adds the steers it drains.
++    pub running_turn_steers: usize,
+ }
+ 
+ impl Default for LoopKnobs {
+@@ -46,6 +51,7 @@ impl Default for LoopKnobs {
+             draft_reasoning: StreamReasoningMode::Status,
+             provider_attempt_allowlist: None,
+             yield_to_steering: false,
++            running_turn_steers: 0,
+         }
+     }
+ }
+diff --git a/crates/zeroclaw-runtime/src/agent/turn/mod.rs b/crates/zeroclaw-runtime/src/agent/turn/mod.rs
+index 460de80..27ea650 100644
+--- a/crates/zeroclaw-runtime/src/agent/turn/mod.rs
++++ b/crates/zeroclaw-runtime/src/agent/turn/mod.rs
+@@ -1510,6 +1510,10 @@ struct TurnState<'a> {
+     /// depends on the active locale or on a user turn colliding with the
+     /// breadcrumb string.
+     crumb_present: bool,
++    /// User rows folded into the running turn after its first one (steers,
++    /// a resumed turn's journaled steers). They open no turn of their own, so
++    /// the request keeps every tool row of the running turn.
++    running_turn_steers: usize,
+ }
+ 
+ impl<'a> TurnState<'a> {
+@@ -1517,15 +1521,25 @@ impl<'a> TurnState<'a> {
+         history: &'a mut Vec<ChatMessage>,
+         canonical: Option<&'a mut Vec<ChatMessage>>,
+         crumb_present: bool,
++        running_turn_steers: usize,
+     ) -> Self {
+         Self {
+             history,
+             canonical,
+             synced: 0,
+             crumb_present,
++            running_turn_steers,
+         }
+     }
+ 
++    /// Push a row that continues the running turn (steer, resume seed) and
++    /// count it when it would otherwise read as a new turn.
++    fn push_running_turn_row(&mut self, msg: ChatMessage) {
++        self.running_turn_steers +=
++            crate::agent::history_trim::retention_turn_openers(std::slice::from_ref(&msg));
++        self.push_dual(msg);
++    }
++
+     /// Clone-and-append: sync pending canonical messages into history.
+     fn sync_pending(&mut self) {
+         if let Some(ref canonical) = self.canonical {
+@@ -1752,7 +1766,12 @@ async fn run_tool_call_loop_impl<'a>(
+         })
+         .unwrap_or(0);
+ 
+-    let mut turn_state = TurnState::new(raw_history, raw_canonical, *history_has_trim_breadcrumb);
++    let mut turn_state = TurnState::new(
++        raw_history,
++        raw_canonical,
++        *history_has_trim_breadcrumb,
++        knobs.running_turn_steers,
++    );
+ 
+     turn_state.sync_pending();
+     // Durable steps for resuming after a daemon restart; only the outermost
+@@ -1854,7 +1873,7 @@ async fn run_tool_call_loop_impl<'a>(
+ 
+     // A resumed turn continues after the killed run's steps.
+     for message in loop_journal.take_seed() {
+-        turn_state.push_dual(message);
++        turn_state.push_running_turn_row(message);
+     }
+ 
+     let max_iterations = if max_tool_iterations == 0 {
+@@ -2037,7 +2056,17 @@ async fn run_tool_call_loop_impl<'a>(
+                 let msg = ChatMessage::user(steering_input.into_text());
+                 has_new_user_input |= !msg.content.trim_start().starts_with("[Tool results]");
+                 loop_journal.record_steer(&msg.content);
+-                turn_state.push_dual(msg);
++                turn_state.push_running_turn_row(msg);
++                ::zeroclaw_log::record!(
++                    DEBUG,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                        .with_category(::zeroclaw_log::EventCategory::Agent)
++                        .with_attrs(::serde_json::json!({
++                            "turn_id": turn_id,
++                            "running_turn_steers": turn_state.running_turn_steers,
++                        })),
++                    "steer folded into the running turn; its tool context stays whole"
++                );
+             }
+         }
+ 
+@@ -2191,11 +2220,13 @@ async fn run_tool_call_loop_impl<'a>(
+         // the newest `keep_tool_context_turns + 1` have lost their tool rows.
+         // The working history itself is untouched, so owners that persist it
+         // (channel cache, ACP transcript, CLI session file) keep every row.
+-        let mut collapsed = crate::agent::history_trim::collapse_tool_context_older_than(
++        // Steers folded into the running turn belong to it, not to a newer one.
++        let mut collapsed = crate::agent::history_trim::collapse_tool_context_older_than_in_turn(
+             turn_state.history,
+             keep_tool_context_turns,
+             turn_state.crumb_present,
+             &known_tool_names,
++            turn_state.running_turn_steers,
+         );
+         // Pinned sticky context goes into the request copy only.
+         crate::agent::sticky_context::render_into(&mut collapsed.messages);
+-- 
+2.56.1
+

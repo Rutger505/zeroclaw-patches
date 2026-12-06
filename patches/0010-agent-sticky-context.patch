@@ -1,7 +1,7 @@
-From 9f4e9df6459a06e1e4d3cef4e0ea90d2e47e3e9b Mon Sep 17 00:00:00 2001
+From 5b5ad235423bd17ddc5d6fe0bebed9296d02399a Mon Sep 17 00:00:00 2001
 From: Rocky <rocky@zeroclaw>
 Date: Sat, 28 Nov 2026 23:43:51 +0000
-Subject: [PATCH 10/10] feat(agent): sticky context: pinned skills and repo
+Subject: [PATCH 10/19] feat(agent): sticky context: pinned skills and repo
  docs across turns
 
 Skills delivered by read_skill (plus their repo_docs) and the AGENTS.md of
@@ -26,13 +26,13 @@ the provider-bound copy only (never history, transcript or system prompt).
  crates/zeroclaw-infra/src/session_backend.rs  |   11 +
  crates/zeroclaw-infra/src/session_sqlite.rs   |   55 +-
  crates/zeroclaw-runtime/src/agent/mod.rs      |    1 +
- .../src/agent/sticky_context.rs               | 1591 +++++++++++++++++
+ .../src/agent/sticky_context.rs               | 1821 +++++++++++++++++
  .../src/agent/tool_execution.rs               |   19 +-
  crates/zeroclaw-runtime/src/agent/turn/mod.rs |    5 +-
  crates/zeroclaw-runtime/src/skills/mod.rs     |    5 +
  .../zeroclaw-runtime/src/tools/read_skill.rs  |   16 +-
  .../src/tools/spawn_subagent.rs               |    9 +-
- 13 files changed, 1874 insertions(+), 26 deletions(-)
+ 13 files changed, 2104 insertions(+), 26 deletions(-)
  create mode 100644 crates/zeroclaw-runtime/src/agent/sticky_context.rs
 
 diff --git a/crates/zeroclaw-channels/src/orchestrator/mod.rs b/crates/zeroclaw-channels/src/orchestrator/mod.rs
@@ -461,10 +461,10 @@ index e4ba6ae..5f39b95 100644
  pub mod thinking;
 diff --git a/crates/zeroclaw-runtime/src/agent/sticky_context.rs b/crates/zeroclaw-runtime/src/agent/sticky_context.rs
 new file mode 100644
-index 0000000..184457e
+index 0000000..0468511
 --- /dev/null
 +++ b/crates/zeroclaw-runtime/src/agent/sticky_context.rs
-@@ -0,0 +1,1591 @@
+@@ -0,0 +1,1821 @@
 +//! Sticky context: pinned blocks that stay in the model context across the
 +//! turns of a session.
 +//!
@@ -613,6 +613,73 @@ index 0000000..184457e
 +    format!("doc:{}", canonical.display())
 +}
 +
++/// Which repo file a doc is, independent of the checkout it was read from:
++/// the main checkout and every linked worktree share `common_dir` (what
++/// `git rev-parse --git-common-dir` prints) and `rel`.
++#[derive(Debug, Clone, PartialEq, Eq)]
++struct DocIdentity {
++    common_dir: PathBuf,
++    /// Path of the doc relative to its checkout's top level.
++    rel: PathBuf,
++    /// Read from a linked worktree (`.git` file with a `commondir`).
++    linked: bool,
++}
++
++impl DocIdentity {
++    fn same_file(&self, other: &DocIdentity) -> bool {
++        self.common_dir == other.common_dir && self.rel == other.rel
++    }
++}
++
++/// Resolve the git identity of the canonical doc path `canonical` from the
++/// filesystem (no `git` process: runs on every new doc touch). `None` when
++/// it is not inside a git checkout.
++fn doc_identity(canonical: &Path) -> Option<DocIdentity> {
++    for dir in canonical.ancestors().skip(1) {
++        let dot_git = dir.join(".git");
++        let Ok(meta) = std::fs::metadata(&dot_git) else {
++            continue;
++        };
++        let rel = canonical.strip_prefix(dir).ok()?.to_path_buf();
++        if meta.is_dir() {
++            return Some(DocIdentity {
++                common_dir: std::fs::canonicalize(&dot_git).ok()?,
++                rel,
++                linked: false,
++            });
++        }
++        // `.git` file: `gitdir: <path>` (linked worktree or submodule).
++        let text = std::fs::read_to_string(&dot_git).ok()?;
++        let gitdir = text.lines().find_map(|line| line.strip_prefix("gitdir:"))?;
++        let gitdir = std::fs::canonicalize(dir.join(gitdir.trim())).ok()?;
++        return Some(match std::fs::read_to_string(gitdir.join("commondir")) {
++            Ok(common) => DocIdentity {
++                common_dir: std::fs::canonicalize(gitdir.join(common.trim())).ok()?,
++                rel,
++                linked: true,
++            },
++            // Submodule: its own repo.
++            Err(_) => DocIdentity {
++                common_dir: gitdir,
++                rel,
++                linked: false,
++            },
++        });
++    }
++    None
++}
++
++/// Outcome of [`PinSet::resolve_doc_twin`].
++#[derive(Debug, PartialEq, Eq)]
++enum DocTwin {
++    /// No other checkout of this repo file is pinned.
++    None,
++    /// The pinned twin (a worktree) wins; it was touched, skip the new doc.
++    Kept { path: PathBuf },
++    /// The pinned twin was removed; pin the new doc.
++    Replaced,
++}
++
 +fn short_sha(content: &str) -> String {
 +    let digest = Sha256::digest(content.as_bytes());
 +    hex::encode(digest)[..12].to_string()
@@ -684,6 +751,55 @@ index 0000000..184457e
 +            None => self.pins.push(pin),
 +        }
 +        block
++    }
++
++    /// One pinned doc per repo file across checkouts: before pinning the doc
++    /// at `canonical`, look for the same file of the same repo pinned from
++    /// another checkout (main checkout vs worktree). A linked worktree's copy
++    /// (the branch being worked on) beats the main checkout's; between two
++    /// worktrees the newer touch wins. `reason` = tool or skill, for the log.
++    fn resolve_doc_twin(&mut self, canonical: &Path, reason: &str) -> DocTwin {
++        let Some(new_id) = doc_identity(canonical) else {
++            return DocTwin::None;
++        };
++        let twin = self.pins.iter().position(|pin| {
++            pin.kind == PinKind::Doc
++                && pin.source_path.as_deref().is_some_and(|path| {
++                    path != canonical && doc_identity(path).is_some_and(|id| id.same_file(&new_id))
++                })
++        });
++        let Some(idx) = twin else {
++            return DocTwin::None;
++        };
++        let existing_path = self.pins[idx].source_path.clone().unwrap_or_default();
++        let existing_linked = doc_identity(&existing_path).is_some_and(|id| id.linked);
++        let attrs = ::serde_json::json!({
++            "repo": new_id.common_dir.display().to_string(),
++            "pinned": existing_path.display().to_string(),
++            "new": canonical.display().to_string(),
++            "reason": reason,
++        });
++        if existing_linked && !new_id.linked {
++            let key = self.pins[idx].key.clone();
++            self.touch(&key);
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
++                    .with_attrs(attrs),
++                "sticky context doc skipped: worktree copy of this repo already pinned"
++            );
++            return DocTwin::Kept {
++                path: existing_path,
++            };
++        }
++        self.pins.remove(idx);
++        ::zeroclaw_log::record!(
++            DEBUG,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Delete)
++                .with_attrs(attrs),
++            "sticky context doc replaced by another checkout of the same repo"
++        );
++        DocTwin::Replaced
 +    }
 +
 +    pub fn total_chars(&self) -> usize {
@@ -1246,6 +1362,11 @@ index 0000000..184457e
 +                }
 +                match std::fs::read_to_string(&canonical) {
 +                    Ok(text) => {
++                        if let DocTwin::Kept { .. } =
++                            state.set.resolve_doc_twin(&canonical, tool_name)
++                        {
++                            continue;
++                        }
 +                        let pin = Pin::doc(&canonical, &text, state.anchor.clone());
 +                        log_loaded(&pin.key, &pin.sha, pin.content.chars().count(), tool_name);
 +                        loaded.blocks.push(state.set.upsert(pin));
@@ -1314,6 +1435,16 @@ index 0000000..184457e
 +                    "sticky context skill repo doc already loaded"
 +                );
 +                out.push_str(&format!("\n\nrepo docs: {path} (already loaded)"));
++                continue;
++            }
++            if let DocTwin::Kept { path: pinned } = state
++                .set
++                .resolve_doc_twin(&canonical, &format!("skill:{name}"))
++            {
++                out.push_str(&format!(
++                    "\n\nrepo docs: {path} (already loaded from {})",
++                    pinned.display()
++                ));
 +                continue;
 +            }
 +            log_loaded(&pin.key, &pin.sha, pin.content.chars().count(), "repo_docs");
@@ -2031,6 +2162,105 @@ index 0000000..184457e
 +        let parent_set = parent.snapshot();
 +        assert_eq!(parent_set.pins.len(), 1);
 +        assert!(parent_set.get("skill:child-skill").is_none());
++    }
++
++    /// Main checkout `<root>/app` + linked worktree `<root>/app-wt`, laid out
++    /// like `git worktree add` does, plus a plain repo `<root>/other`.
++    struct Checkouts {
++        _tmp: TempDir,
++        root: PathBuf,
++        main: PathBuf,
++        worktree: PathBuf,
++    }
++
++    fn checkouts() -> Checkouts {
++        let tmp = TempDir::new().unwrap();
++        let root = std::fs::canonicalize(tmp.path()).unwrap();
++        let main = root.join("app");
++        let worktree = root.join("app-wt");
++        let admin = main.join(".git/worktrees/app-wt");
++        std::fs::create_dir_all(&admin).unwrap();
++        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
++        std::fs::create_dir_all(&worktree).unwrap();
++        std::fs::write(
++            worktree.join(".git"),
++            format!("gitdir: {}\n", admin.display()),
++        )
++        .unwrap();
++        std::fs::write(main.join("AGENTS.md"), "main rules").unwrap();
++        std::fs::write(worktree.join("AGENTS.md"), "branch rules").unwrap();
++        let other = root.join("other");
++        std::fs::create_dir_all(other.join(".git")).unwrap();
++        std::fs::write(other.join("AGENTS.md"), "other rules").unwrap();
++        Checkouts {
++            _tmp: tmp,
++            root,
++            main,
++            worktree,
++        }
++    }
++
++    #[test]
++    fn sticky_doc_identity_shares_repo_across_worktrees() {
++        let c = checkouts();
++        let main = doc_identity(&c.main.join("AGENTS.md")).expect("main checkout");
++        let wt = doc_identity(&c.worktree.join("AGENTS.md")).expect("worktree");
++        assert!(!main.linked);
++        assert!(wt.linked);
++        assert_eq!(main.common_dir, c.main.join(".git"));
++        assert!(main.same_file(&wt));
++        let other = doc_identity(&c.root.join("other/AGENTS.md")).expect("other repo");
++        assert!(!other.same_file(&main));
++        assert!(doc_identity(&c.root.join("AGENTS.md")).is_none());
++    }
++
++    #[tokio::test]
++    async fn sticky_worktree_doc_replaces_main_checkout_doc() {
++        let c = checkouts();
++        let scope = scope_for(&c.root);
++        let main_doc = c.main.join("AGENTS.md");
++        with_session_pins(Some(scope.clone()), async {
++            let out = deliver_skill("app", None, "body", &[main_doc.display().to_string()])
++                .expect("scoped");
++            assert!(out.contains("main rules"));
++            let args = json!({ "path": c.worktree.join("src/x.rs").display().to_string() });
++            let loaded = before_tool_call("file_read", &args).expect("worktree doc loaded");
++            let mut output = String::new();
++            loaded.append_to(&mut output);
++            assert!(output.contains("branch rules"));
++            // The other repo still pins on its own.
++            let other = json!({ "path": c.root.join("other/x").display().to_string() });
++            assert!(before_tool_call("file_read", &other).is_some());
++        })
++        .await;
++        let set = scope.snapshot();
++        assert!(set.get(&doc_key(&main_doc)).is_none());
++        assert!(set.get(&doc_key(&c.worktree.join("AGENTS.md"))).is_some());
++        assert_eq!(set.pins.len(), 3);
++    }
++
++    #[tokio::test]
++    async fn sticky_main_checkout_doc_skipped_when_worktree_pinned() {
++        let c = checkouts();
++        let scope = scope_for(&c.root);
++        let main_doc = c.main.join("AGENTS.md").display().to_string();
++        let wt_doc = c.worktree.join("AGENTS.md");
++        with_session_pins(Some(scope.clone()), async {
++            let wt = json!({ "path": c.worktree.join("x").display().to_string() });
++            assert!(before_tool_call("file_read", &wt).is_some());
++            let main = json!({ "command": format!("cd {} && git log", c.main.display()) });
++            assert!(before_tool_call("shell", &main).is_none());
++            let out = deliver_skill("app", None, "body", &[main_doc.clone()]).expect("scoped");
++            assert!(out.contains(&format!(
++                "repo docs: {main_doc} (already loaded from {})",
++                wt_doc.display()
++            )));
++            assert_eq!(out.matches("<pinned-context").count(), 1);
++        })
++        .await;
++        let set = scope.snapshot();
++        assert_eq!(set.pins.len(), 2);
++        assert!(set.get(&doc_key(&wt_doc)).is_some());
 +    }
 +
 +    #[test]

@@ -19,3 +19,5 @@
 0018-gateway-ws-cache-writes.patch
 0019-gateway-channel-steer-frames.patch
 0020-agent-rate-limit-park.patch
+0021-agent-steer-keeps-turn-tool-context.patch
+0022-channels-session-reset-keeps-routing.patch

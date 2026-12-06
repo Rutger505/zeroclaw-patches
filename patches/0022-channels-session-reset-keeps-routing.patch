@@ -1,0 +1,136 @@
+From fd4eb2e1d77f874ddaacbb265b2b3dd36b916c1e Mon Sep 17 00:00:00 2001
+From: x <a@b>
+Date: Sun, 6 Dec 2026 17:46:09 +0000
+Subject: [PATCH] fix(channels): /new and /clear keep the session's routing
+
+The reset deleted the whole session, session_metadata included, so the
+conversation's channel_id/room_id/sender_id were gone and /ws/chat
+refused its key with CHANNEL_SESSION_UNKNOWN until the next inbound
+message stamped them again. The reset now re-stamps the routing right
+after the delete: messages are cleared, the conversation stays known.
+---
+ .../zeroclaw-channels/src/orchestrator/mod.rs | 60 +++++++++++++++++++
+ crates/zeroclaw-gateway/src/ws_channel.rs     | 29 +++++++++
+ 2 files changed, 89 insertions(+)
+
+diff --git a/crates/zeroclaw-channels/src/orchestrator/mod.rs b/crates/zeroclaw-channels/src/orchestrator/mod.rs
+index db5b1cb..df1048b 100644
+--- a/crates/zeroclaw-channels/src/orchestrator/mod.rs
++++ b/crates/zeroclaw-channels/src/orchestrator/mod.rs
+@@ -5618,6 +5618,20 @@ async fn handle_runtime_command_for_delivery(
+                     "Failed to delete persisted session for"
+                 );
+             }
++            // The delete took the conversation's routing with it; without it
++            // `/ws/chat` refuses the key until the next inbound message.
++            if ctx.session_store.is_some() {
++                stamp_session_routing_context(ctx, msg, &sender_key);
++                ::zeroclaw_log::record!(
++                    INFO,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                        .with_attrs(::serde_json::json!({
++                            "sender_key": sender_key,
++                            "channel": msg.channel,
++                        })),
++                    "Re-stamped session routing after session reset"
++                );
++            }
+             mark_sender_for_new_session(ctx, &sender_key);
+             channel_runtime_cli_string("channel-runtime-new-session")
+         }
+@@ -23572,6 +23586,52 @@ temperature = 0.3
+         }
+     }
+ 
++    #[tokio::test]
++    async fn session_reset_routing_survives_new_and_clear() {
++        for command in ["/new", "/clear"] {
++            let tmp = tempfile::TempDir::new().unwrap();
++            let session_store: Arc<dyn SessionBackend> =
++                Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
++            let ctx = ChannelRuntimeContext {
++                session_store: Some(Arc::clone(&session_store)),
++                security: Arc::new(SecurityPolicy::default()),
++                ..(*router_test_ctx()).clone()
++            };
++            let mut msg = ChannelMessage {
++                id: "msg-1".into(),
++                sender: "alice".into(),
++                reply_target: "room-42".into(),
++                content: "hi".into(),
++                channel: "discord".into(),
++                channel_alias: Some("main".into()),
++                timestamp: 0,
++                ..Default::default()
++            };
++            let key = runtime_conversation_history_key(&ctx, &msg);
++            stamp_session_routing_context(&ctx, &msg, &key);
++            session_store
++                .append(&key, &ChatMessage::user("hi"))
++                .unwrap();
++
++            msg.content = command.into();
++            let target: Arc<dyn Channel> = Arc::new(NamedMockChannel { name: "discord" });
++            assert!(handle_runtime_command_if_needed(&ctx, &msg, Some(&target)).await);
++
++            assert!(
++                session_store.load(&key).is_empty(),
++                "{command} clears the messages"
++            );
++            // What `/ws/chat` resolves a channel key from (gateway ws_channel).
++            let metadata = session_store
++                .get_session_metadata(&key)
++                .expect("{command} keeps the session known");
++            assert_eq!(metadata.channel_id.as_deref(), Some("discord.main"));
++            assert_eq!(metadata.room_id.as_deref(), Some("room-42"));
++            assert_eq!(metadata.sender_id.as_deref(), Some("alice"));
++            assert_eq!(metadata.message_count, 0);
++        }
++    }
++
+     #[tokio::test]
+     async fn resolve_classifier_route_returns_none_for_empty_ref() {
+         let ctx = router_test_ctx();
+diff --git a/crates/zeroclaw-gateway/src/ws_channel.rs b/crates/zeroclaw-gateway/src/ws_channel.rs
+index e329b76..22d88b9 100644
+--- a/crates/zeroclaw-gateway/src/ws_channel.rs
++++ b/crates/zeroclaw-gateway/src/ws_channel.rs
+@@ -900,6 +900,35 @@ mod tests {
+         assert!(cross_channel::web_message(&target.route(), "x").is_ok());
+     }
+ 
++    #[test]
++    fn session_reset_routing_restamp_keeps_the_key_resolvable() {
++        let tmp = tempfile::TempDir::new().unwrap();
++        let backend = backend(&tmp);
++        // `/new` deletes the session, routing included ...
++        assert!(backend.delete_session(KEY).unwrap());
++        assert_eq!(
++            code(resolve_with(&config(), &backend, "rocky", KEY)),
++            "CHANNEL_SESSION_UNKNOWN"
++        );
++        // ... and re-stamps the routing right after (channels orchestrator).
++        backend
++            .set_session_context(
++                KEY,
++                SessionContext {
++                    channel_id: Some("whatsapp.default"),
++                    room_id: Some("153532212707558@lid"),
++                    sender_id: Some("+31646548485"),
++                },
++            )
++            .unwrap();
++        let Target::Channel(target) = resolve_with(&config(), &backend, "rocky", KEY) else {
++            panic!("expected the channel conversation after a reset");
++        };
++        assert_eq!(target.key, KEY);
++        assert_eq!(target.room_id, "153532212707558@lid");
++        assert!(backend.load(KEY).is_empty());
++    }
++
+     #[test]
+     fn cross_channel_other_agent_and_unknown_channel_keys_are_refused() {
+         let tmp = tempfile::TempDir::new().unwrap();
+-- 
+2.56.1
+

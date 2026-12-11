@@ -1,0 +1,768 @@
+From 31f5ef36069e0339d714fbb7deef03d967ab39dc Mon Sep 17 00:00:00 2001
+From: Rocky <rocky@zeroclaw>
+Date: Fri, 11 Dec 2026 21:16:03 +0000
+Subject: [PATCH] feat(gateway): full-text message search via GET
+ /api/sessions/search
+
+Every-term, case-insensitive substring match over user and assistant
+messages of all sessions, newest first, with each hit's position in
+GET /api/sessions/{id}/messages, full content and a one-line snippet.
+LIKE prefilter (escaped) for ASCII terms, final match in Rust. 501 for
+non-sqlite backends.
+---
+ crates/zeroclaw-gateway/src/api.rs            | 274 +++++++++++++++++
+ crates/zeroclaw-gateway/src/dashboard_core.rs |  20 ++
+ crates/zeroclaw-gateway/src/lib.rs            |   1 +
+ crates/zeroclaw-infra/src/session_backend.rs  |  95 ++++++
+ crates/zeroclaw-infra/src/session_sqlite.rs   | 280 ++++++++++++++++++
+ 5 files changed, 670 insertions(+)
+
+diff --git a/crates/zeroclaw-gateway/src/api.rs b/crates/zeroclaw-gateway/src/api.rs
+index af9da8d..97754b5 100644
+--- a/crates/zeroclaw-gateway/src/api.rs
++++ b/crates/zeroclaw-gateway/src/api.rs
+@@ -2346,6 +2346,125 @@ pub async fn handle_api_session_truncate(
+     }
+ }
+ 
++/// Default `limit` of `GET /api/sessions/search`.
++pub const SESSION_SEARCH_DEFAULT_LIMIT: usize = 500;
++/// Largest `limit` `GET /api/sessions/search` accepts; higher is clamped.
++pub const SESSION_SEARCH_MAX_LIMIT: usize = 2000;
++
++/// Query of `GET /api/sessions/search`.
++#[derive(Debug, Deserialize)]
++pub struct SessionSearchQuery {
++    /// Whitespace-separated terms; a message matches when it contains every
++    /// term (case-insensitive substring).
++    #[serde(default)]
++    pub q: String,
++    #[serde(default)]
++    pub limit: Option<usize>,
++}
++
++/// GET /api/sessions/search?q=&limit= — full-text search over the user and
++/// assistant messages of every session, newest first. `index` is the
++/// message's position in `GET /api/sessions/{id}/messages`.
++pub async fn handle_api_session_search(
++    State(state): State<AppState>,
++    headers: HeaderMap,
++    Query(query): Query<SessionSearchQuery>,
++) -> impl IntoResponse {
++    if let Err(e) = require_auth(&state, &headers) {
++        return e.into_response();
++    }
++
++    let terms = zeroclaw_infra::session_backend::message_search_terms(&query.q);
++    if terms.is_empty() {
++        return (
++            StatusCode::BAD_REQUEST,
++            Json(serde_json::json!({"error": "q must contain at least one search term"})),
++        )
++            .into_response();
++    }
++
++    let Some(backend) = state.session_backend.clone() else {
++        return (
++            StatusCode::NOT_FOUND,
++            Json(serde_json::json!({"error": "Session persistence is disabled"})),
++        )
++            .into_response();
++    };
++
++    let limit = query
++        .limit
++        .unwrap_or(SESSION_SEARCH_DEFAULT_LIMIT)
++        .clamp(1, SESSION_SEARCH_MAX_LIMIT);
++    let term_count = terms.len();
++    let started = std::time::Instant::now();
++    let result = tokio::task::spawn_blocking(move || backend.search_messages(&terms, limit))
++        .await
++        .unwrap_or_else(|e| Err(std::io::Error::other(format!("search task failed: {e}"))));
++    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
++
++    match result {
++        Ok(page) => {
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                    .with_attrs(::serde_json::json!({
++                        "terms": term_count,
++                        "hits": page.hits.len(),
++                        "truncated": page.truncated,
++                        "limit": limit,
++                        "elapsed_ms": elapsed_ms,
++                    })),
++                "session search done"
++            );
++            let results: Vec<serde_json::Value> = page
++                .hits
++                .into_iter()
++                .map(|hit| {
++                    serde_json::json!({
++                        // Same display id as `GET /api/sessions`.
++                        "session_id": gateway_display_session_id(&hit.session_key),
++                        "index": hit.index,
++                        "role": hit.role,
++                        "content": hit.content,
++                        "snippet": hit.snippet,
++                    })
++                })
++                .collect();
++            Json(serde_json::json!({
++                "results": results,
++                "truncated": page.truncated,
++            }))
++            .into_response()
++        }
++        Err(e) => {
++            let (status, error) = match e.kind() {
++                std::io::ErrorKind::InvalidInput => (StatusCode::BAD_REQUEST, e.to_string()),
++                std::io::ErrorKind::Unsupported => (
++                    StatusCode::NOT_IMPLEMENTED,
++                    "Session backend does not support search".to_string(),
++                ),
++                _ => (
++                    StatusCode::INTERNAL_SERVER_ERROR,
++                    format!("Failed to search sessions: {e}"),
++                ),
++            };
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                    .with_attrs(::serde_json::json!({
++                        "terms": term_count,
++                        "limit": limit,
++                        "elapsed_ms": elapsed_ms,
++                        "status": status.as_u16(),
++                        "err": e.to_string(),
++                    })),
++                "session search failed"
++            );
++            (status, Json(serde_json::json!({"error": error}))).into_response()
++        }
++    }
++}
++
+ /// PUT /api/sessions/{id} — rename a gateway session
+ pub async fn handle_api_session_rename(
+     State(state): State<AppState>,
+@@ -4575,6 +4694,161 @@ pub(crate) mod tests {
+         assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+     }
+ 
++    async fn session_search_call(
++        state: AppState,
++        q: &str,
++        limit: Option<usize>,
++    ) -> axum::response::Response {
++        handle_api_session_search(
++            State(state),
++            HeaderMap::new(),
++            Query(SessionSearchQuery {
++                q: q.to_string(),
++                limit,
++            }),
++        )
++        .await
++        .into_response()
++    }
++
++    fn session_search_backend(tmp: &tempfile::TempDir) -> Arc<dyn SessionBackend> {
++        use zeroclaw_providers::ChatMessage;
++        let backend: Arc<dyn SessionBackend> =
++            Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
++        let rows = [
++            (
++                "gw_operator-1",
++                ChatMessage::system("Blinds firmware system"),
++            ),
++            (
++                "gw_operator-1",
++                ChatMessage::user("flash the BLINDS firmware?"),
++            ),
++            (
++                "gw_operator-1",
++                ChatMessage::tool("blinds firmware tool output"),
++            ),
++            ("whatsapp_rutger", ChatMessage::user("blinds only")),
++            (
++                "gw_operator-1",
++                ChatMessage::assistant("Firmware\nfor the blinds is flashed"),
++            ),
++            ("whatsapp_rutger", ChatMessage::user("firmware: Blinds")),
++        ];
++        for (key, message) in rows {
++            backend.append(key, &message).unwrap();
++        }
++        backend
++    }
++
++    #[tokio::test]
++    async fn session_search_route_matches_every_term_case_insensitive() {
++        let tmp = tempfile::TempDir::new().unwrap();
++        let backend = session_search_backend(&tmp);
++        let state = truncate_route_state(&tmp, backend);
++
++        let response = session_search_call(state.clone(), "blinds FIRMWARE", None).await;
++        assert_eq!(response.status(), StatusCode::OK);
++        let body = response_json(response).await;
++        assert_eq!(body["truncated"], false);
++        let results = body["results"].as_array().unwrap();
++        // Newest first; system/tool rows and "blinds only" excluded.
++        assert_eq!(
++            serde_json::Value::Array(results.clone()),
++            serde_json::json!([
++                {
++                    "session_id": "whatsapp_rutger",
++                    "index": 1,
++                    "role": "user",
++                    "content": "firmware: Blinds",
++                    "snippet": "firmware: Blinds",
++                },
++                {
++                    "session_id": "operator-1",
++                    "index": 3,
++                    "role": "assistant",
++                    "content": "Firmware\nfor the blinds is flashed",
++                    "snippet": "Firmware for the blinds is flashed",
++                },
++                {
++                    "session_id": "operator-1",
++                    "index": 1,
++                    "role": "user",
++                    "content": "flash the BLINDS firmware?",
++                    "snippet": "flash the BLINDS firmware?",
++                },
++            ])
++        );
++    }
++
++    #[tokio::test]
++    async fn session_search_route_index_matches_messages_route() {
++        let tmp = tempfile::TempDir::new().unwrap();
++        let backend = session_search_backend(&tmp);
++        let state = truncate_route_state(&tmp, backend);
++
++        let body = response_json(session_search_call(state.clone(), "firmware", None).await).await;
++        let results = body["results"].as_array().unwrap();
++        assert_eq!(results.len(), 3);
++        for hit in results {
++            let messages = handle_api_session_messages(
++                State(state.clone()),
++                HeaderMap::new(),
++                Path(hit["session_id"].as_str().unwrap().to_string()),
++            )
++            .await
++            .into_response();
++            let messages = response_json(messages).await;
++            let message = &messages["messages"][hit["index"].as_u64().unwrap() as usize];
++            assert_eq!(message["content"], hit["content"]);
++            assert_eq!(message["role"], hit["role"]);
++        }
++    }
++
++    #[tokio::test]
++    async fn session_search_route_limit_sets_truncated() {
++        let tmp = tempfile::TempDir::new().unwrap();
++        let backend = session_search_backend(&tmp);
++        let state = truncate_route_state(&tmp, backend);
++
++        let body =
++            response_json(session_search_call(state.clone(), "firmware", Some(2)).await).await;
++        assert_eq!(body["results"].as_array().unwrap().len(), 2);
++        assert_eq!(body["truncated"], true);
++
++        let body = response_json(session_search_call(state, "firmware", Some(3)).await).await;
++        assert_eq!(body["results"].as_array().unwrap().len(), 3);
++        assert_eq!(body["truncated"], false);
++    }
++
++    #[tokio::test]
++    async fn session_search_route_empty_query_is_bad_request() {
++        let tmp = tempfile::TempDir::new().unwrap();
++        let backend = session_search_backend(&tmp);
++        let state = truncate_route_state(&tmp, backend);
++
++        for q in ["", "   \t "] {
++            let response = session_search_call(state.clone(), q, None).await;
++            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
++        }
++    }
++
++    #[tokio::test]
++    async fn session_search_route_unsupported_backend_is_not_implemented() {
++        let tmp = tempfile::TempDir::new().unwrap();
++        let backend: Arc<dyn SessionBackend> = Arc::new(SessionStore::new(tmp.path()).unwrap());
++        backend
++            .append(
++                "gw_operator-1",
++                &zeroclaw_providers::ChatMessage::user("needle"),
++            )
++            .unwrap();
++        let state = truncate_route_state(&tmp, backend);
++
++        let response = session_search_call(state, "needle", None).await;
++        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
++    }
++
+     #[tokio::test]
+     async fn session_message_post_accepts_full_session_key() {
+         let tmp = tempfile::TempDir::new().unwrap();
+diff --git a/crates/zeroclaw-gateway/src/dashboard_core.rs b/crates/zeroclaw-gateway/src/dashboard_core.rs
+index 9e50709..468c607 100644
+--- a/crates/zeroclaw-gateway/src/dashboard_core.rs
++++ b/crates/zeroclaw-gateway/src/dashboard_core.rs
+@@ -1783,6 +1783,26 @@ pub async fn session_truncate(
+     }
+ }
+ 
++/// `GET /api/sessions/search`. Searches every session, so not offered to a
++/// scoped session's chats.
++pub async fn session_search(
++    State(state): State<AppState>,
++    core: Option<Extension<CoreRpc>>,
++    dashboard: Option<Extension<Arc<DashboardAuth>>>,
++    headers: HeaderMap,
++    Query(query): Query<crate::api::SessionSearchQuery>,
++) -> Response {
++    match core_caller(&state, &headers, core, dashboard, Reach::ScopedOnly) {
++        Some(_) => {
++            CoreFailure::Forbidden("session search is not available to a scoped session".into())
++                .into_response()
++        }
++        None => crate::api::handle_api_session_search(State(state), headers, Query(query))
++            .await
++            .into_response(),
++    }
++}
++
+ /// `POST /api/sessions/{id}/steer`.
+ pub async fn session_steer(
+     State(state): State<AppState>,
+diff --git a/crates/zeroclaw-gateway/src/lib.rs b/crates/zeroclaw-gateway/src/lib.rs
+index 6ec353a..636b46b 100644
+--- a/crates/zeroclaw-gateway/src/lib.rs
++++ b/crates/zeroclaw-gateway/src/lib.rs
+@@ -2738,6 +2738,7 @@ pub async fn run_gateway_with_plugin_webhooks(
+         .route("/api/tuis", get(api::handle_api_tuis))
+         .route("/api/sessions", get(dashboard_core::sessions_list))
+         .route("/api/sessions/running", get(api::handle_api_sessions_running))
++        .route("/api/sessions/search", get(dashboard_core::session_search))
+         .route("/api/rate-limits", get(api::handle_api_rate_limits))
+         .route(
+             "/api/sessions/{id}/messages",
+diff --git a/crates/zeroclaw-infra/src/session_backend.rs b/crates/zeroclaw-infra/src/session_backend.rs
+index 7d201d2..ed6ad7e 100644
+--- a/crates/zeroclaw-infra/src/session_backend.rs
++++ b/crates/zeroclaw-infra/src/session_backend.rs
+@@ -100,6 +100,86 @@ impl std::fmt::Display for HistoryChanged {
+ 
+ impl std::error::Error for HistoryChanged {}
+ 
++/// Context kept before the first term in [`message_search_snippet`].
++const SNIPPET_LEAD_CHARS: usize = 40;
++/// Length of a [`message_search_snippet`] window, without the `…` marks.
++const SNIPPET_CHARS: usize = 140;
++
++/// One message found by [`SessionBackend::search_messages`].
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct MessageSearchHit {
++    pub session_key: String,
++    /// 0-based position in the session's transcript, as `load` returns it.
++    pub index: usize,
++    pub role: String,
++    pub content: String,
++    pub snippet: String,
++}
++
++/// Result of [`SessionBackend::search_messages`], newest message first.
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub struct MessageSearchPage {
++    pub hits: Vec<MessageSearchHit>,
++    /// More messages matched than the limit allowed.
++    pub truncated: bool,
++}
++
++/// Search terms of a message query: split on whitespace, lowercased.
++pub fn message_search_terms(query: &str) -> Vec<String> {
++    query.split_whitespace().map(str::to_lowercase).collect()
++}
++
++/// Whether `content` contains every term as a substring, case-insensitive.
++/// `terms` come from [`message_search_terms`].
++pub fn message_matches_terms(content: &str, terms: &[String]) -> bool {
++    let lower = content.to_lowercase();
++    terms.iter().all(|term| lower.contains(term.as_str()))
++}
++
++/// Single-line excerpt of about [`SNIPPET_CHARS`] chars around the first
++/// match of the first term, `…` where the text is cut.
++pub fn message_search_snippet(content: &str, terms: &[String]) -> String {
++    let flat: Vec<char> = content
++        .split_whitespace()
++        .collect::<Vec<_>>()
++        .join(" ")
++        .chars()
++        .collect();
++
++    // Lowercasing can change a char's length; map lowered byte offsets back
++    // to char positions in `flat`.
++    let mut lower = String::new();
++    let mut char_starts = Vec::with_capacity(flat.len());
++    for c in &flat {
++        char_starts.push(lower.len());
++        lower.extend(c.to_lowercase());
++    }
++    let hit = terms
++        .first()
++        .and_then(|term| lower.find(term.as_str()))
++        .map_or(0, |byte| {
++            char_starts
++                .partition_point(|&start| start <= byte)
++                .saturating_sub(1)
++        });
++
++    let len = flat.len();
++    let mut start = hit.saturating_sub(SNIPPET_LEAD_CHARS);
++    let end = (start + SNIPPET_CHARS).min(len);
++    start = start.min(end.saturating_sub(SNIPPET_CHARS));
++
++    let mut snippet = String::new();
++    if start > 0 {
++        snippet.push('…');
++    }
++    let window: String = flat[start..end].iter().collect();
++    snippet.push_str(window.trim());
++    if end < len {
++        snippet.push('…');
++    }
++    snippet
++}
++
+ /// A caller-owned, synchronous authority hold. Storage knows no runtime policy.
+ pub trait SessionEffectGuard {}
+ impl<T> SessionEffectGuard for T {}
+@@ -285,6 +365,21 @@ pub trait SessionBackend: Send + Sync {
+         ))
+     }
+ 
++    /// Messages of every session whose content contains all `terms`
++    /// ([`message_search_terms`]) as case-insensitive substrings; roles
++    /// `user` and `assistant` only, newest first, at most `limit`.
++    /// `InvalidInput` without terms. Unsupported stores fail closed.
++    fn search_messages(
++        &self,
++        _terms: &[String],
++        _limit: usize,
++    ) -> std::io::Result<MessageSearchPage> {
++        Err(std::io::Error::new(
++            std::io::ErrorKind::Unsupported,
++            "session backend does not support message search",
++        ))
++    }
++
+     /// Delete all messages for a session. Returns `true` if the session existed.
+     fn delete_session(&self, _session_key: &str) -> std::io::Result<bool> {
+         Ok(false)
+diff --git a/crates/zeroclaw-infra/src/session_sqlite.rs b/crates/zeroclaw-infra/src/session_sqlite.rs
+index 7807d46..a8864f8 100644
+--- a/crates/zeroclaw-infra/src/session_sqlite.rs
++++ b/crates/zeroclaw-infra/src/session_sqlite.rs
+@@ -1393,6 +1393,98 @@ impl SessionBackend for SqliteSessionBackend {
+         Ok(deleted)
+     }
+ 
++    fn search_messages(
++        &self,
++        terms: &[String],
++        limit: usize,
++    ) -> std::io::Result<crate::session_backend::MessageSearchPage> {
++        use crate::session_backend::{
++            MessageSearchHit, MessageSearchPage, message_matches_terms, message_search_snippet,
++        };
++
++        if terms.is_empty() {
++            return Err(std::io::Error::new(
++                std::io::ErrorKind::InvalidInput,
++                "search needs at least one term",
++            ));
++        }
++
++        // LIKE prefilter, final match in Rust. LIKE folds ASCII case only, so
++        // only all-ASCII terms prefilter; others are checked in Rust alone.
++        let patterns: Vec<String> = terms
++            .iter()
++            .filter(|term| term.is_ascii())
++            .map(|term| {
++                let mut pattern = String::with_capacity(term.len() + 2);
++                pattern.push('%');
++                for c in term.chars() {
++                    if matches!(c, '\\' | '%' | '_') {
++                        pattern.push('\\');
++                    }
++                    pattern.push(c);
++                }
++                pattern.push('%');
++                pattern
++            })
++            .collect();
++        let mut sql = String::from(
++            "SELECT id, session_key, role, content FROM sessions WHERE role IN ('user', 'assistant')",
++        );
++        for n in 1..=patterns.len() {
++            sql.push_str(&format!(" AND content LIKE ?{n} ESCAPE '\\'"));
++        }
++        sql.push_str(" ORDER BY id DESC");
++
++        let conn = self.conn.lock();
++        let mut matched: Vec<(i64, String, String, String)> = Vec::new();
++        let mut truncated = false;
++        {
++            let mut stmt = conn.prepare(&sql).map_err(std::io::Error::other)?;
++            let mut rows = stmt
++                .query(rusqlite::params_from_iter(patterns.iter()))
++                .map_err(std::io::Error::other)?;
++            while let Some(row) = rows.next().map_err(std::io::Error::other)? {
++                let content: String = row.get(3).map_err(std::io::Error::other)?;
++                if !message_matches_terms(&content, terms) {
++                    continue;
++                }
++                if matched.len() >= limit {
++                    truncated = true;
++                    break;
++                }
++                matched.push((
++                    row.get(0).map_err(std::io::Error::other)?,
++                    row.get(1).map_err(std::io::Error::other)?,
++                    row.get(2).map_err(std::io::Error::other)?,
++                    content,
++                ));
++            }
++        }
++
++        // Position in the transcript = earlier rows of the session, the same
++        // id order `load`/`load_with_timestamps` use (all roles count).
++        let mut position = conn
++            .prepare("SELECT COUNT(*) FROM sessions WHERE session_key = ?1 AND id < ?2")
++            .map_err(std::io::Error::other)?;
++        let mut hits = Vec::with_capacity(matched.len());
++        for (id, session_key, role, content) in matched {
++            let index: i64 = position
++                .query_row(params![session_key, id], |row| row.get(0))
++                .map_err(std::io::Error::other)?;
++            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
++            let index = index as usize;
++            let snippet = message_search_snippet(&content, terms);
++            hits.push(MessageSearchHit {
++                session_key,
++                index,
++                role,
++                content,
++                snippet,
++            });
++        }
++        Ok(MessageSearchPage { hits, truncated })
++    }
++
+     fn delete_session(&self, session_key: &str) -> std::io::Result<bool> {
+         let conn = self.conn.lock();
+ 
+@@ -2344,6 +2436,194 @@ mod tests {
+         assert_eq!(backend.get_session_pins("s1").unwrap(), None);
+     }
+ 
++    fn session_search(
++        backend: &dyn SessionBackend,
++        query: &str,
++        limit: usize,
++    ) -> crate::session_backend::MessageSearchPage {
++        let terms = crate::session_backend::message_search_terms(query);
++        backend.search_messages(&terms, limit).unwrap()
++    }
++
++    #[test]
++    fn session_search_matches_every_term_case_insensitive() {
++        let tmp = TempDir::new().unwrap();
++        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
++        backend
++            .append("s1", &ChatMessage::user("Deploy the Blinds firmware"))
++            .unwrap();
++        backend
++            .append("s1", &ChatMessage::assistant("blinds only"))
++            .unwrap();
++        backend
++            .append("s2", &ChatMessage::user("firmware for BLINDSIDE remote"))
++            .unwrap();
++
++        let page = session_search(&backend, "  FIRMWARE\tblinds ", 10);
++        let found: Vec<(&str, &str)> = page
++            .hits
++            .iter()
++            .map(|h| (h.session_key.as_str(), h.content.as_str()))
++            .collect();
++        // Newest first; substring match ("blindside"), not FTS tokens.
++        assert_eq!(
++            found,
++            vec![
++                ("s2", "firmware for BLINDSIDE remote"),
++                ("s1", "Deploy the Blinds firmware"),
++            ]
++        );
++        assert!(!page.truncated);
++    }
++
++    #[test]
++    fn session_search_non_ascii_term_case_insensitive() {
++        let tmp = TempDir::new().unwrap();
++        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
++        backend
++            .append("s1", &ChatMessage::user("ÉÉN Ölfilter"))
++            .unwrap();
++
++        let page = session_search(&backend, "één ölf", 10);
++        assert_eq!(page.hits.len(), 1);
++        assert_eq!(page.hits[0].content, "ÉÉN Ölfilter");
++    }
++
++    #[test]
++    fn session_search_skips_tool_and_system_roles() {
++        let tmp = TempDir::new().unwrap();
++        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
++        backend
++            .append("s1", &ChatMessage::system("needle"))
++            .unwrap();
++        backend.append("s1", &ChatMessage::tool("needle")).unwrap();
++        backend
++            .append("s1", &ChatMessage::user("needle u"))
++            .unwrap();
++        backend
++            .append("s1", &ChatMessage::assistant("needle a"))
++            .unwrap();
++
++        let roles: Vec<String> = session_search(&backend, "needle", 10)
++            .hits
++            .into_iter()
++            .map(|h| h.role)
++            .collect();
++        assert_eq!(roles, vec!["assistant", "user"]);
++    }
++
++    #[test]
++    fn session_search_index_matches_load_position() {
++        let tmp = TempDir::new().unwrap();
++        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
++        backend.append("s1", &ChatMessage::system("sys")).unwrap();
++        backend.append("s2", &ChatMessage::user("other")).unwrap();
++        backend.append("s1", &ChatMessage::user("first")).unwrap();
++        backend
++            .append("s1", &ChatMessage::tool("tool out"))
++            .unwrap();
++        backend
++            .append("s2", &ChatMessage::user("needle s2"))
++            .unwrap();
++        backend
++            .append("s1", &ChatMessage::assistant("needle s1"))
++            .unwrap();
++
++        let page = session_search(&backend, "needle", 10);
++        assert_eq!(page.hits.len(), 2);
++        for hit in &page.hits {
++            let loaded = backend.load_with_timestamps(&hit.session_key);
++            assert_eq!(loaded[hit.index].message.content, hit.content);
++        }
++        assert_eq!(
++            (page.hits[0].session_key.as_str(), page.hits[0].index),
++            ("s1", 3)
++        );
++        assert_eq!(
++            (page.hits[1].session_key.as_str(), page.hits[1].index),
++            ("s2", 1)
++        );
++    }
++
++    #[test]
++    fn session_search_escapes_like_metachars() {
++        let tmp = TempDir::new().unwrap();
++        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
++        for text in ["100% done", "100x done", "a_b", "axb", "c:\\temp", "c:temp"] {
++            backend.append("s1", &ChatMessage::user(text)).unwrap();
++        }
++
++        let contents = |query: &str| -> Vec<String> {
++            session_search(&backend, query, 10)
++                .hits
++                .into_iter()
++                .map(|h| h.content)
++                .collect()
++        };
++        assert_eq!(contents("100%"), vec!["100% done"]);
++        assert_eq!(contents("a_b"), vec!["a_b"]);
++        assert_eq!(contents(":\\t"), vec!["c:\\temp"]);
++    }
++
++    #[test]
++    fn session_search_limit_sets_truncated() {
++        let tmp = TempDir::new().unwrap();
++        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
++        for i in 0..5 {
++            backend
++                .append("s1", &ChatMessage::user(format!("hit {i}")))
++                .unwrap();
++        }
++
++        let page = session_search(&backend, "hit", 3);
++        let contents: Vec<&str> = page.hits.iter().map(|h| h.content.as_str()).collect();
++        assert_eq!(contents, vec!["hit 4", "hit 3", "hit 2"]);
++        assert!(page.truncated);
++
++        let page = session_search(&backend, "hit", 5);
++        assert_eq!(page.hits.len(), 5);
++        assert!(!page.truncated);
++    }
++
++    #[test]
++    fn session_search_without_terms_is_invalid_input() {
++        let tmp = TempDir::new().unwrap();
++        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
++        let err = backend.search_messages(&[], 10).unwrap_err();
++        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
++    }
++
++    #[test]
++    fn session_search_unsupported_store_fails_closed() {
++        let tmp = TempDir::new().unwrap();
++        let store = SessionStore::new(tmp.path()).unwrap();
++        let err = store.search_messages(&["x".to_string()], 10).unwrap_err();
++        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
++    }
++
++    #[test]
++    fn session_search_snippet_is_one_line_around_first_term() {
++        use crate::session_backend::{message_search_snippet, message_search_terms};
++
++        let short =
++            message_search_snippet("line one\n\n  NEEDLE two", &message_search_terms("needle"));
++        assert_eq!(short, "line one NEEDLE two");
++
++        let long = format!("{}İ needle {}", "a".repeat(300), "b".repeat(300));
++        let snippet = message_search_snippet(&long, &message_search_terms("needle"));
++        assert!(snippet.starts_with('…') && snippet.ends_with('…'));
++        assert!(snippet.contains("İ needle"));
++        assert_eq!(snippet.chars().filter(|&c| c != '…').count(), 140);
++        let before_needle = snippet.find("needle").unwrap();
++        assert_eq!(snippet[..before_needle].chars().count(), 1 + 40);
++
++        let tail = format!("{}needle", "a".repeat(300));
++        let snippet = message_search_snippet(&tail, &message_search_terms("needle"));
++        assert!(snippet.starts_with('…') && !snippet.ends_with('…'));
++        assert!(snippet.ends_with("needle"));
++        assert_eq!(snippet.chars().count(), 1 + 140);
++    }
++
+     fn truncate_fixture(n: usize) -> (TempDir, SqliteSessionBackend) {
+         let tmp = TempDir::new().unwrap();
+         let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+-- 
+2.56.1
+

@@ -1,4 +1,4 @@
-From 695c161781b2986f6acb21ee304ad5e3e82358bd Mon Sep 17 00:00:00 2001
+From 6572c6f7fba467b9a1b08a19ca3ef29720d97e7a Mon Sep 17 00:00:00 2001
 From: Rutger Pronk <rutger.pronk11@gmail.com>
 Date: Fri, 11 Dec 2026 22:03:07 +0000
 Subject: [PATCH] feat(agent): session outbox, one turn per queued/scheduled
@@ -23,7 +23,7 @@ instead of spawned turns; a parked turn takes its late steers back.
  .../zeroclaw-channels/src/orchestrator/mod.rs |   29 +-
  .../src/orchestrator/turn_resume.rs           |    3 +
  crates/zeroclaw-gateway/src/api.rs            |   21 +-
- crates/zeroclaw-gateway/src/api_outbox.rs     |  788 +++++++++++++
+ crates/zeroclaw-gateway/src/api_outbox.rs     |  789 +++++++++++++
  crates/zeroclaw-gateway/src/dashboard_core.rs |   97 +-
  crates/zeroclaw-gateway/src/lib.rs            |   22 +-
  .../zeroclaw-gateway/src/outbox_dispatch.rs   | 1027 ++++++++++++++++
@@ -35,7 +35,7 @@ instead of spawned turns; a parked turn takes its late steers back.
  crates/zeroclaw-infra/src/session_outbox.rs   | 1032 +++++++++++++++++
  crates/zeroclaw-infra/src/session_sqlite.rs   |   90 +-
  crates/zeroclaw-infra/src/turn_journal.rs     |    2 +
- 17 files changed, 3663 insertions(+), 176 deletions(-)
+ 17 files changed, 3664 insertions(+), 176 deletions(-)
  create mode 100644 crates/zeroclaw-gateway/src/api_outbox.rs
  create mode 100644 crates/zeroclaw-gateway/src/outbox_dispatch.rs
  create mode 100644 crates/zeroclaw-infra/src/session_outbox.rs
@@ -242,10 +242,10 @@ index 97754b5..d2f384b 100644
  
 diff --git a/crates/zeroclaw-gateway/src/api_outbox.rs b/crates/zeroclaw-gateway/src/api_outbox.rs
 new file mode 100644
-index 0000000..78be7ab
+index 0000000..26e4b7c
 --- /dev/null
 +++ b/crates/zeroclaw-gateway/src/api_outbox.rs
-@@ -0,0 +1,788 @@
+@@ -0,0 +1,789 @@
 +//! Session outbox REST routes (`zeroclaw_infra::session_outbox`): show and
 +//! edit the messages a session sends later, one turn per message, once it
 +//! is free (`outbox_dispatch` sends them).
@@ -755,7 +755,7 @@ index 0000000..78be7ab
 +    use http_body_util::BodyExt;
 +    use std::sync::Arc;
 +    use zeroclaw_infra::session_backend::SessionBackend;
-+    use zeroclaw_infra::session_store::SessionStore;
++    use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
 +    use zeroclaw_providers::ChatMessage;
 +
 +    const WS_KEY: &str = "gw_operator-1";
@@ -775,7 +775,8 @@ index 0000000..78be7ab
 +            ..zeroclaw_config::schema::Config::default()
 +        };
 +        std::fs::create_dir_all(&config.data_dir).unwrap();
-+        let backend: Arc<dyn SessionBackend> = Arc::new(SessionStore::new(tmp.path()).unwrap());
++        let backend: Arc<dyn SessionBackend> =
++            Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
 +        for key in [WS_KEY, CHANNEL_KEY] {
 +            backend.append(key, &ChatMessage::user("hello")).unwrap();
 +        }

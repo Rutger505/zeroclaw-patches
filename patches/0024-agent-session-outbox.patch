@@ -1,0 +1,4424 @@
+From 695c161781b2986f6acb21ee304ad5e3e82358bd Mon Sep 17 00:00:00 2001
+From: Rutger Pronk <rutger.pronk11@gmail.com>
+Date: Fri, 11 Dec 2026 22:03:07 +0000
+Subject: [PATCH] feat(agent): session outbox, one turn per queued/scheduled
+ message
+
+Per-session queue of messages (sessions.db session_outbox +
+session_outbox_state, cascade on session delete, orphan purge in TTL
+cleanup). A gateway dispatcher (outbox_dispatch.rs) runs one item per
+turn once the session is idle (no running turn, journal pending or park)
+and the provider isn't rate limited, ordered by send_at/created_at, seq.
+WS sessions get a headless turn, channel sessions a synthetic inbound
+zcweb-outbox-<id> (never steered, debounced or interrupting). Failures,
+timeouts and aborts pause the queue.
+
+REST: GET/POST /api/sessions/{id}/outbox, PATCH/DELETE .../{item},
+POST .../outbox/resume, GET /api/outbox. Frames: outbox, outbox_sent.
+Late steers (0013 steer_queued next_turn) are enqueued as source steer
+instead of spawned turns; a parked turn takes its late steers back.
+---
+ Cargo.lock                                    |    1 +
+ .../src/orchestrator/cross_channel.rs         |   35 +
+ .../zeroclaw-channels/src/orchestrator/mod.rs |   29 +-
+ .../src/orchestrator/turn_resume.rs           |    3 +
+ crates/zeroclaw-gateway/src/api.rs            |   21 +-
+ crates/zeroclaw-gateway/src/api_outbox.rs     |  788 +++++++++++++
+ crates/zeroclaw-gateway/src/dashboard_core.rs |   97 +-
+ crates/zeroclaw-gateway/src/lib.rs            |   22 +-
+ .../zeroclaw-gateway/src/outbox_dispatch.rs   | 1027 ++++++++++++++++
+ crates/zeroclaw-gateway/src/ws.rs             |  598 +++++++---
+ crates/zeroclaw-gateway/src/ws_channel.rs     |   70 +-
+ crates/zeroclaw-gateway/src/ws_turn_watch.rs  |   22 +-
+ crates/zeroclaw-infra/Cargo.toml              |    1 +
+ crates/zeroclaw-infra/src/lib.rs              |    1 +
+ crates/zeroclaw-infra/src/session_outbox.rs   | 1032 +++++++++++++++++
+ crates/zeroclaw-infra/src/session_sqlite.rs   |   90 +-
+ crates/zeroclaw-infra/src/turn_journal.rs     |    2 +
+ 17 files changed, 3663 insertions(+), 176 deletions(-)
+ create mode 100644 crates/zeroclaw-gateway/src/api_outbox.rs
+ create mode 100644 crates/zeroclaw-gateway/src/outbox_dispatch.rs
+ create mode 100644 crates/zeroclaw-infra/src/session_outbox.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 140cbbe..c171efe 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -14248,6 +14248,7 @@ dependencies = [
+  "tempfile",
+  "tokio",
+  "url",
++ "uuid",
+  "zeroclaw-api",
+  "zeroclaw-log",
+  "zeroclaw-spawn",
+diff --git a/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs b/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs
+index a9ef4ee..8e47d08 100644
+--- a/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs
++++ b/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs
+@@ -29,10 +29,21 @@ pub const WEB_MESSAGE_ID_PREFIX: &str = "zcweb-";
+ /// Event queue of one channel turn's view (drained into its sink).
+ const VIEW_EVENT_CAPACITY: usize = 256;
+ 
++/// Ids of web messages a session outbox sends start with this (a
++/// [`WEB_MESSAGE_ID_PREFIX`] id). Such a message always runs as a turn of
++/// its own: never debounced with other messages, offered to a running turn
++/// as steering, or interrupting one. It waits in its conversation lane.
++pub const OUTBOX_MESSAGE_ID_PREFIX: &str = "zcweb-outbox-";
++
+ pub fn is_web_message(msg: &ChannelMessage) -> bool {
+     msg.id.starts_with(WEB_MESSAGE_ID_PREFIX)
+ }
+ 
++/// A session outbox's message ([`OUTBOX_MESSAGE_ID_PREFIX`]).
++pub fn is_outbox_message_id(id: &str) -> bool {
++    id.starts_with(OUTBOX_MESSAGE_ID_PREFIX)
++}
++
+ /// A channel turn starting, as the gateway sees it.
+ pub struct ChannelTurnStart {
+     /// Persisted session key (= conversation history key).
+@@ -41,6 +52,9 @@ pub struct ChannelTurnStart {
+     pub turn_id: String,
+     /// Started by a web message (replies to the web, not the channel).
+     pub web: bool,
++    /// Id of the inbound message that started it (`zcweb-` for web; kept
++    /// across resumes).
++    pub message_id: String,
+     /// 0 for a fresh turn, n for the n-th resume of a killed one.
+     pub attempt: i64,
+     /// `<type>.<alias>` of the conversation's channel.
+@@ -197,6 +211,26 @@ pub fn inject(route: &SessionRoute<'_>, content: &str) -> Result<String, InjectE
+     inject_into(&tx, msg, route.session_key)
+ }
+ 
++/// Like [`inject`], with the message id given (must start with
++/// [`WEB_MESSAGE_ID_PREFIX`] so it stays a web message), so the caller can
++/// recognize the turn it starts (see `ChannelTurnStart::message_id`). An
++/// [`OUTBOX_MESSAGE_ID_PREFIX`] id makes it a turn of its own, never joined
++/// with another.
++pub fn inject_as(
++    route: &SessionRoute<'_>,
++    content: &str,
++    message_id: &str,
++) -> Result<String, InjectError> {
++    debug_assert!(message_id.starts_with(WEB_MESSAGE_ID_PREFIX));
++    let mut msg = web_message(route, content)?;
++    msg.id = message_id.to_string();
++    let tx = lock(&INBOUND)
++        .as_ref()
++        .and_then(mpsc::WeakSender::upgrade)
++        .ok_or(InjectError::ChannelsNotRunning)?;
++    inject_into(&tx, msg, route.session_key)
++}
++
+ fn inject_into(
+     tx: &mpsc::Sender<ChannelMessage>,
+     msg: ChannelMessage,
+@@ -317,6 +351,7 @@ fn open_view(
+         session_key: session_key.to_string(),
+         turn_id: turn_id.clone(),
+         web,
++        message_id: msg.id.clone(),
+         attempt: journal.map_or(0, |journal| journal.attempt()),
+         channel_id,
+         cancel: cancel.clone(),
+diff --git a/crates/zeroclaw-channels/src/orchestrator/mod.rs b/crates/zeroclaw-channels/src/orchestrator/mod.rs
+index df1048b..df6acf0 100644
+--- a/crates/zeroclaw-channels/src/orchestrator/mod.rs
++++ b/crates/zeroclaw-channels/src/orchestrator/mod.rs
+@@ -11771,7 +11771,10 @@ async fn register_inbound_turn(
+         return None;
+     }
+ 
+-    let interrupt_enabled = interrupt_on_new_message_enabled(ctx, msg);
++    // A session outbox message waits for the running turn; it never
++    // supersedes it.
++    let interrupt_enabled =
++        interrupt_on_new_message_enabled(ctx, msg) && !cross_channel::is_outbox_message_id(&msg.id);
+     let scope_key = interruption_scope_key(msg);
+     // The payload this turn is waiting with lives in its debounce bucket until
+     // the window fires. Recording the key here is what lets `/stop` reach that
+@@ -12823,8 +12826,10 @@ async fn run_message_dispatch_loop_until_cancelled(
+         // existing debounce semantics, including any already pending.
+         // A passive observation starts no turn, so letting it into the
+         // debouncer would let it merge into or replace a waiting batch.
++        // A session outbox message is one turn of its own: never batched.
+         let msg = if msg.channel != "cli"
+             && !msg.passive_context
++            && !cross_channel::is_outbox_message_id(&msg.id)
+             && parse_runtime_command(&msg.channel, &msg.content).is_none()
+         {
+             let debounce_key =
+@@ -58842,6 +58847,28 @@ Done."#;
+         // Taken: its queued copy does not run as a turn of its own.
+         assert!(turn_resume::take_steered(&lane, &web.id));
+     }
++
++    #[tokio::test]
++    async fn outbox_channel_message_is_never_steered_into_a_running_turn() {
++        let ctx = router_test_ctx();
++        let route = cross_channel::SessionRoute {
++            session_key: "whatsapp_default_1_lid__31600000001",
++            channel_id: "whatsapp.default",
++            room_id: "1@lid",
++            sender_id: "+31600000001",
++        };
++        let first = cross_channel::web_message(&route, "start").unwrap();
++        let lane = conversation_history_key(&first);
++        let (_registration, mut steering) =
++            turn_resume::register_steering(ctx.as_ref(), &first, &lane);
++        let mut item = cross_channel::web_message(&route, "queued item").unwrap();
++        item.id = format!("{}item-1", cross_channel::OUTBOX_MESSAGE_ID_PREFIX);
++        assert!(cross_channel::is_web_message(&item));
++        turn_resume::offer_steer(ctx.as_ref(), &item, &lane, &item.id);
++        // Not offered: it waits in the lane and runs as its own turn.
++        assert!(steering.try_recv().is_err());
++        assert!(!turn_resume::take_steered(&lane, &item.id));
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs b/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
+index 1d80c80..e90f04c 100644
+--- a/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
++++ b/crates/zeroclaw-channels/src/orchestrator/turn_resume.rs
+@@ -97,7 +97,10 @@ pub(super) fn offer_steer(
+ ) {
+     // Commands, media (transcribed only when its own turn runs) and passive
+     // context keep their own turn.
++    // A session outbox message is a turn of its own, never steering.
+     if msg.passive_context
++        || super::cross_channel::is_outbox_message_id(&msg.id)
++        || super::cross_channel::is_outbox_message_id(delivery_id)
+         || msg.channel == "cli"
+         || !msg.attachments.is_empty()
+         || msg.content.trim().is_empty()
+diff --git a/crates/zeroclaw-gateway/src/api.rs b/crates/zeroclaw-gateway/src/api.rs
+index 97754b5..d2f384b 100644
+--- a/crates/zeroclaw-gateway/src/api.rs
++++ b/crates/zeroclaw-gateway/src/api.rs
+@@ -1868,7 +1868,7 @@ pub async fn handle_api_sessions_list(
+ /// 3. the canonical sanitized gateway key
+ /// 4. namespace fallback: keep a `gw_`-prefixed id as-is; otherwise use the
+ ///    canonical sanitized gateway key
+-fn resolve_gateway_session_key(id: &str, exists: impl Fn(&str) -> bool) -> String {
++pub(crate) fn resolve_gateway_session_key(id: &str, exists: impl Fn(&str) -> bool) -> String {
+     if exists(id) {
+         return id.to_string();
+     }
+@@ -2126,10 +2126,11 @@ pub struct SessionSteerBody {
+ 
+ /// POST /api/sessions/{id}/steer — hand a message to a gateway session
+ /// without a socket: it steers the running turn, waits in the journal of a
+-/// killed turn about to resume, or else runs as the session's next turn
+-/// (server-side, visible through `attach`). Returns `{outcome}`:
+-/// `steered` | `queued`; 429 `steering_queue_full`, 409 `no_agent` when no
+-/// turn runs and the session has no agent to run one.
++/// killed turn about to resume, or else goes to the session outbox as a
++/// `steer` item: a turn of its own, run server-side once the session is free
++/// (visible through `attach`). Returns `{outcome}`: `steered` | `queued`;
++/// 429 `steering_queue_full` / `outbox_full`, 503 `outbox_unavailable`,
++/// 409 `no_agent` when no turn runs and the session has no agent to run one.
+ pub async fn handle_api_session_steer(
+     State(state): State<AppState>,
+     headers: HeaderMap,
+@@ -2206,6 +2207,16 @@ fn steer_response(delivery: crate::ws::SteerDelivery) -> axum::response::Respons
+             Json(serde_json::json!({"error": "steering_queue_full"})),
+         )
+             .into_response(),
++        crate::ws::SteerDelivery::OutboxFull => (
++            StatusCode::TOO_MANY_REQUESTS,
++            Json(serde_json::json!({"error": "outbox_full"})),
++        )
++            .into_response(),
++        crate::ws::SteerDelivery::Unavailable => (
++            StatusCode::SERVICE_UNAVAILABLE,
++            Json(serde_json::json!({"error": "outbox_unavailable"})),
++        )
++            .into_response(),
+     }
+ }
+ 
+diff --git a/crates/zeroclaw-gateway/src/api_outbox.rs b/crates/zeroclaw-gateway/src/api_outbox.rs
+new file mode 100644
+index 0000000..78be7ab
+--- /dev/null
++++ b/crates/zeroclaw-gateway/src/api_outbox.rs
+@@ -0,0 +1,788 @@
++//! Session outbox REST routes (`zeroclaw_infra::session_outbox`): show and
++//! edit the messages a session sends later, one turn per message, once it
++//! is free (`outbox_dispatch` sends them).
++//!
++//! - `GET    /api/sessions/{id}/outbox` → outbox JSON
++//! - `POST   /api/sessions/{id}/outbox` `{content, send_at?}` → 201 item
++//! - `PATCH  /api/sessions/{id}/outbox/{item}` `{content?, send_at?}` → item
++//!   (`send_at: null` = send when free; absent = unchanged)
++//! - `DELETE /api/sessions/{id}/outbox/{item}` → 204
++//! - `POST   /api/sessions/{id}/outbox/resume` → outbox JSON (unpaused)
++//! - `GET    /api/outbox` → `{sessions: [summary]}`
++//!
++//! Item: `{id, content, send_at, source, created_at}`; outbox: `{session_id,
++//! paused, paused_error, paused_at, items}` (see `outbox_dispatch`). Every
++//! change is published to the session's sockets as an `outbox` frame and
++//! kicks the dispatcher.
++
++use crate::AppState;
++use crate::api::{require_auth, resolve_gateway_session_key};
++use crate::outbox_dispatch::{item_json, outbox_json, public_session_id, publish_outbox_from};
++use axum::{
++    extract::{Path, State},
++    http::{HeaderMap, StatusCode},
++    response::{IntoResponse, Json, Response},
++};
++use serde::{Deserialize, Deserializer};
++use serde_json::{Value, json};
++use zeroclaw_infra::session_outbox::{self, ItemUpdate, OutboxError, OutboxStore, Source};
++
++/// Longest item content: the gateway's request body limit, like a chat
++/// message sent over REST.
++pub const MAX_OUTBOX_CONTENT_BYTES: usize = crate::MAX_BODY_SIZE;
++
++/// Body of `POST /api/sessions/{id}/outbox`.
++#[derive(Debug, Deserialize)]
++pub struct OutboxPostBody {
++    pub content: String,
++    /// Unix seconds; absent or null = send when the session is free.
++    #[serde(default)]
++    pub send_at: Option<i64>,
++}
++
++/// Body of `PATCH /api/sessions/{id}/outbox/{item}`.
++#[derive(Debug, Default, Deserialize)]
++pub struct OutboxPatchBody {
++    #[serde(default)]
++    pub content: Option<String>,
++    /// Absent: unchanged; `null`: send when free; a number: then.
++    #[serde(default, deserialize_with = "present")]
++    pub send_at: Option<Option<i64>>,
++}
++
++/// A field that is present (even as `null`) becomes `Some(..)`.
++fn present<'de, D>(deserializer: D) -> Result<Option<Option<i64>>, D::Error>
++where
++    D: Deserializer<'de>,
++{
++    Option::<i64>::deserialize(deserializer).map(Some)
++}
++
++macro_rules! log {
++    ($level:ident, $action:ident, $attrs:expr, $msg:expr) => {
++        ::zeroclaw_log::record!(
++            $level,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::$action)
++                .with_attrs($attrs),
++            $msg
++        )
++    };
++}
++
++/// A refused request: logged (reason, never content) and answered
++/// `{"error": code}` plus `extra` fields.
++fn reject(
++    route: &str,
++    session_key: Option<&str>,
++    status: StatusCode,
++    code: &str,
++    extra: Value,
++) -> Response {
++    log!(
++        WARN,
++        Reject,
++        json!({
++            "route": route,
++            "session_key": session_key,
++            "status": status.as_u16(),
++            "reason": code,
++        }),
++        "session outbox request refused"
++    );
++    let mut body = json!({ "error": code });
++    if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
++        body.extend(extra.clone());
++    }
++    (status, Json(body)).into_response()
++}
++
++/// The session behind `id` (404 like the other session routes).
++fn lookup(state: &AppState, route: &str, id: &str) -> Result<String, Response> {
++    let Some(backend) = state.session_backend.as_ref() else {
++        return Err(reject(
++            route,
++            None,
++            StatusCode::NOT_FOUND,
++            "Session persistence is disabled",
++            Value::Null,
++        ));
++    };
++    let session_key = resolve_gateway_session_key(id, |key| backend.session_exists(key));
++    if !backend.session_exists(&session_key) {
++        return Err(reject(
++            route,
++            Some(&session_key),
++            StatusCode::NOT_FOUND,
++            "Session not found",
++            Value::Null,
++        ));
++    }
++    Ok(session_key)
++}
++
++fn outbox_store(route: &str, session_key: Option<&str>) -> Result<&'static OutboxStore, Response> {
++    session_outbox::store().ok_or_else(|| {
++        reject(
++            route,
++            session_key,
++            StatusCode::SERVICE_UNAVAILABLE,
++            "outbox_unavailable",
++            Value::Null,
++        )
++    })
++}
++
++fn db_failure(route: &str, session_key: &str) -> Response {
++    // The store logged the error itself.
++    reject(
++        route,
++        Some(session_key),
++        StatusCode::SERVICE_UNAVAILABLE,
++        "outbox_unavailable",
++        Value::Null,
++    )
++}
++
++fn is_channel_session(session_key: &str) -> bool {
++    !session_key.starts_with(crate::GW_SESSION_PREFIX)
++}
++
++/// Content rules for POST and PATCH: not empty, not over the limit, and on
++/// a channel session not a `/command` (the channel would run it as a
++/// command, not a turn).
++fn check_content(route: &str, session_key: &str, content: &str) -> Result<(), Response> {
++    let code = if content.trim().is_empty() {
++        "empty_content"
++    } else if content.len() > MAX_OUTBOX_CONTENT_BYTES {
++        "content_too_large"
++    } else if is_channel_session(session_key) && content.trim_start().starts_with('/') {
++        "outbox_command"
++    } else {
++        return Ok(());
++    };
++    Err(reject(
++        route,
++        Some(session_key),
++        StatusCode::BAD_REQUEST,
++        code,
++        Value::Null,
++    ))
++}
++
++fn changed(state: &AppState, store: &OutboxStore, session_key: &str) {
++    publish_outbox_from(&state.event_tx, store, session_key);
++    session_outbox::kick(session_key);
++}
++
++fn outbox_response(route: &str, store: &OutboxStore, session_key: &str) -> Response {
++    match outbox_json(store, session_key) {
++        Ok(outbox) => Json(outbox).into_response(),
++        Err(_) => db_failure(route, session_key),
++    }
++}
++
++// ── GET /api/sessions/{id}/outbox ─────────────────────────────────────
++
++pub async fn handle_outbox_get(
++    State(state): State<AppState>,
++    headers: HeaderMap,
++    Path(id): Path<String>,
++) -> Response {
++    const ROUTE: &str = "outbox_get";
++    if let Err(e) = require_auth(&state, &headers) {
++        return e.into_response();
++    }
++    let session_key = match lookup(&state, ROUTE, &id) {
++        Ok(key) => key,
++        Err(response) => return response,
++    };
++    match outbox_store(ROUTE, Some(&session_key)) {
++        Ok(store) => outbox_response(ROUTE, store, &session_key),
++        Err(response) => response,
++    }
++}
++
++// ── POST /api/sessions/{id}/outbox ────────────────────────────────────
++
++pub async fn handle_outbox_post(
++    State(state): State<AppState>,
++    headers: HeaderMap,
++    Path(id): Path<String>,
++    Json(body): Json<OutboxPostBody>,
++) -> Response {
++    const ROUTE: &str = "outbox_post";
++    if let Err(e) = require_auth(&state, &headers) {
++        return e.into_response();
++    }
++    let session_key = match lookup(&state, ROUTE, &id) {
++        Ok(key) => key,
++        Err(response) => return response,
++    };
++    match outbox_store(ROUTE, Some(&session_key)) {
++        Ok(store) => outbox_post(&state, store, &session_key, body),
++        Err(response) => response,
++    }
++}
++
++fn outbox_post(
++    state: &AppState,
++    store: &OutboxStore,
++    session_key: &str,
++    body: OutboxPostBody,
++) -> Response {
++    const ROUTE: &str = "outbox_post";
++    if let Err(response) = check_content(ROUTE, session_key, &body.content) {
++        return response;
++    }
++    if is_channel_session(session_key) {
++        if !crate::ws_channel::is_routable(state, session_key) {
++            return reject(
++                ROUTE,
++                Some(session_key),
++                StatusCode::CONFLICT,
++                "CHANNEL_SESSION_UNROUTABLE",
++                json!({
++                    "message": "the channel conversation has no recorded room/sender to write to, or no enabled agent owns its channel",
++                }),
++            );
++        }
++    } else {
++        let has_agent = state
++            .session_backend
++            .as_ref()
++            .and_then(|backend| backend.get_session_agent_alias(session_key).ok().flatten())
++            .is_some_and(|alias| !alias.is_empty());
++        if !has_agent {
++            return reject(
++                ROUTE,
++                Some(session_key),
++                StatusCode::CONFLICT,
++                "no_agent",
++                Value::Null,
++            );
++        }
++    }
++    let source = if body.send_at.is_some() {
++        Source::Scheduled
++    } else {
++        Source::Queued
++    };
++    let now = chrono::Utc::now().timestamp();
++    let item = match store.enqueue(session_key, &body.content, body.send_at, source, None, now) {
++        Ok(item) => item,
++        Err(OutboxError::Full) => {
++            return reject(
++                ROUTE,
++                Some(session_key),
++                StatusCode::TOO_MANY_REQUESTS,
++                "outbox_full",
++                json!({ "max_items": session_outbox::MAX_ITEMS_PER_SESSION }),
++            );
++        }
++        Err(OutboxError::Db(_)) => return db_failure(ROUTE, session_key),
++    };
++    log!(
++        INFO,
++        Write,
++        json!({
++            "session_key": session_key,
++            "item_id": item.id,
++            "source": item.source.as_str(),
++            "send_at": item.send_at,
++            "count": store.count(session_key).ok(),
++        }),
++        "session outbox: item queued"
++    );
++    changed(state, store, session_key);
++    (StatusCode::CREATED, Json(item_json(&item))).into_response()
++}
++
++// ── PATCH /api/sessions/{id}/outbox/{item} ────────────────────────────
++
++pub async fn handle_outbox_patch(
++    State(state): State<AppState>,
++    headers: HeaderMap,
++    Path((id, item_id)): Path<(String, String)>,
++    Json(body): Json<OutboxPatchBody>,
++) -> Response {
++    const ROUTE: &str = "outbox_patch";
++    if let Err(e) = require_auth(&state, &headers) {
++        return e.into_response();
++    }
++    let session_key = match lookup(&state, ROUTE, &id) {
++        Ok(key) => key,
++        Err(response) => return response,
++    };
++    match outbox_store(ROUTE, Some(&session_key)) {
++        Ok(store) => outbox_patch(&state, store, &session_key, &item_id, body),
++        Err(response) => response,
++    }
++}
++
++fn outbox_patch(
++    state: &AppState,
++    store: &OutboxStore,
++    session_key: &str,
++    item_id: &str,
++    body: OutboxPatchBody,
++) -> Response {
++    const ROUTE: &str = "outbox_patch";
++    if let Some(content) = body.content.as_deref()
++        && let Err(response) = check_content(ROUTE, session_key, content)
++    {
++        return response;
++    }
++    let update = ItemUpdate {
++        content: body.content,
++        send_at: body.send_at,
++    };
++    let item = match store.update(session_key, item_id, &update) {
++        Ok(Some(item)) => item,
++        Ok(None) => return item_not_found(ROUTE, session_key, item_id),
++        Err(OutboxError::Db(_) | OutboxError::Full) => return db_failure(ROUTE, session_key),
++    };
++    log!(
++        INFO,
++        Write,
++        json!({
++            "session_key": session_key,
++            "item_id": item.id,
++            "content_changed": update.content.is_some(),
++            "send_at_changed": update.send_at.is_some(),
++            "send_at": item.send_at,
++        }),
++        "session outbox: item updated"
++    );
++    changed(state, store, session_key);
++    Json(item_json(&item)).into_response()
++}
++
++fn item_not_found(route: &str, session_key: &str, item_id: &str) -> Response {
++    // An item already being sent is no longer in the outbox either.
++    log!(
++        DEBUG,
++        Resolve,
++        json!({"session_key": session_key, "item_id": item_id}),
++        "session outbox: item not found"
++    );
++    reject(
++        route,
++        Some(session_key),
++        StatusCode::NOT_FOUND,
++        "outbox_item_not_found",
++        Value::Null,
++    )
++}
++
++// ── DELETE /api/sessions/{id}/outbox/{item} ───────────────────────────
++
++pub async fn handle_outbox_delete(
++    State(state): State<AppState>,
++    headers: HeaderMap,
++    Path((id, item_id)): Path<(String, String)>,
++) -> Response {
++    const ROUTE: &str = "outbox_delete";
++    if let Err(e) = require_auth(&state, &headers) {
++        return e.into_response();
++    }
++    let session_key = match lookup(&state, ROUTE, &id) {
++        Ok(key) => key,
++        Err(response) => return response,
++    };
++    match outbox_store(ROUTE, Some(&session_key)) {
++        Ok(store) => outbox_delete(&state, store, &session_key, &item_id),
++        Err(response) => response,
++    }
++}
++
++fn outbox_delete(
++    state: &AppState,
++    store: &OutboxStore,
++    session_key: &str,
++    item_id: &str,
++) -> Response {
++    const ROUTE: &str = "outbox_delete";
++    match store.delete(session_key, item_id) {
++        Ok(true) => {}
++        Ok(false) => return item_not_found(ROUTE, session_key, item_id),
++        Err(_) => return db_failure(ROUTE, session_key),
++    }
++    log!(
++        INFO,
++        Delete,
++        json!({
++            "session_key": session_key,
++            "item_id": item_id,
++            "count": store.count(session_key).ok(),
++        }),
++        "session outbox: item deleted"
++    );
++    changed(state, store, session_key);
++    StatusCode::NO_CONTENT.into_response()
++}
++
++// ── POST /api/sessions/{id}/outbox/resume ─────────────────────────────
++
++pub async fn handle_outbox_resume(
++    State(state): State<AppState>,
++    headers: HeaderMap,
++    Path(id): Path<String>,
++) -> Response {
++    const ROUTE: &str = "outbox_resume";
++    if let Err(e) = require_auth(&state, &headers) {
++        return e.into_response();
++    }
++    let session_key = match lookup(&state, ROUTE, &id) {
++        Ok(key) => key,
++        Err(response) => return response,
++    };
++    match outbox_store(ROUTE, Some(&session_key)) {
++        Ok(store) => outbox_resume(&state, store, &session_key),
++        Err(response) => response,
++    }
++}
++
++fn outbox_resume(state: &AppState, store: &OutboxStore, session_key: &str) -> Response {
++    const ROUTE: &str = "outbox_resume";
++    let was_paused = match store.unpause(session_key) {
++        Ok(was_paused) => was_paused,
++        Err(_) => return db_failure(ROUTE, session_key),
++    };
++    log!(
++        INFO,
++        Start,
++        json!({
++            "session_key": session_key,
++            "was_paused": was_paused,
++            "count": store.count(session_key).ok(),
++        }),
++        "session outbox: resumed"
++    );
++    changed(state, store, session_key);
++    outbox_response(ROUTE, store, session_key)
++}
++
++// ── GET /api/outbox ───────────────────────────────────────────────────
++
++pub async fn handle_outbox_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
++    if let Err(e) = require_auth(&state, &headers) {
++        return e.into_response();
++    }
++    // No outbox: nothing waits anywhere.
++    let Some(store) = session_outbox::store() else {
++        return Json(json!({ "sessions": [] })).into_response();
++    };
++    outbox_list(store)
++}
++
++fn outbox_list(store: &OutboxStore) -> Response {
++    let Ok(sessions) = store.sessions_with_outbox() else {
++        return reject(
++            "outbox_list",
++            None,
++            StatusCode::SERVICE_UNAVAILABLE,
++            "outbox_unavailable",
++            Value::Null,
++        );
++    };
++    let sessions: Vec<Value> = sessions
++        .iter()
++        .map(|summary| {
++            json!({
++                "session_id": public_session_id(&summary.session_key),
++                "paused": summary.paused,
++                "paused_error": summary.paused_error,
++                "paused_at": summary.paused_at,
++                "count": summary.count,
++                "next_send_at": summary.next_send_at,
++            })
++        })
++        .collect();
++    Json(json!({ "sessions": sessions })).into_response()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use http_body_util::BodyExt;
++    use std::sync::Arc;
++    use zeroclaw_infra::session_backend::SessionBackend;
++    use zeroclaw_infra::session_store::SessionStore;
++    use zeroclaw_providers::ChatMessage;
++
++    const WS_KEY: &str = "gw_operator-1";
++    const CHANNEL_KEY: &str = "whatsapp_default_1_lid__31600000000";
++
++    struct Fixture {
++        _tmp: tempfile::TempDir,
++        state: AppState,
++        store: OutboxStore,
++    }
++
++    fn fixture() -> Fixture {
++        let tmp = tempfile::TempDir::new().unwrap();
++        let config = zeroclaw_config::schema::Config {
++            data_dir: tmp.path().join("workspace"),
++            config_path: tmp.path().join("config.toml"),
++            ..zeroclaw_config::schema::Config::default()
++        };
++        std::fs::create_dir_all(&config.data_dir).unwrap();
++        let backend: Arc<dyn SessionBackend> = Arc::new(SessionStore::new(tmp.path()).unwrap());
++        for key in [WS_KEY, CHANNEL_KEY] {
++            backend.append(key, &ChatMessage::user("hello")).unwrap();
++        }
++        backend.set_session_agent_alias(WS_KEY, "default").unwrap();
++        let mut state = crate::api::tests::test_state(config);
++        state.session_backend = Some(backend);
++        Fixture {
++            _tmp: tmp,
++            state,
++            store: OutboxStore::open_in_memory().unwrap(),
++        }
++    }
++
++    async fn json_of(response: Response) -> (StatusCode, Value) {
++        let status = response.status();
++        let body = response.into_body().collect().await.unwrap().to_bytes();
++        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
++    }
++
++    fn post(content: &str, send_at: Option<i64>) -> OutboxPostBody {
++        OutboxPostBody {
++            content: content.to_string(),
++            send_at,
++        }
++    }
++
++    #[tokio::test]
++    async fn outbox_post_validates_content() {
++        let f = fixture();
++        let (status, body) =
++            json_of(outbox_post(&f.state, &f.store, WS_KEY, post("  ", None))).await;
++        assert_eq!(status, StatusCode::BAD_REQUEST);
++        assert_eq!(body["error"], "empty_content");
++
++        let huge = "x".repeat(MAX_OUTBOX_CONTENT_BYTES + 1);
++        let (status, body) =
++            json_of(outbox_post(&f.state, &f.store, WS_KEY, post(&huge, None))).await;
++        assert_eq!(status, StatusCode::BAD_REQUEST);
++        assert_eq!(body["error"], "content_too_large");
++
++        // A `/command` is fine on a gateway session (a turn's message)...
++        let (status, _) =
++            json_of(outbox_post(&f.state, &f.store, WS_KEY, post("/help", None))).await;
++        assert_eq!(status, StatusCode::CREATED);
++        // ...but on a channel session it would run as a channel command.
++        let (status, body) = json_of(outbox_post(
++            &f.state,
++            &f.store,
++            CHANNEL_KEY,
++            post(" /new", None),
++        ))
++        .await;
++        assert_eq!(status, StatusCode::BAD_REQUEST);
++        assert_eq!(body["error"], "outbox_command");
++        assert_eq!(f.store.count(CHANNEL_KEY).unwrap(), 0);
++    }
++
++    #[tokio::test]
++    async fn outbox_post_channel_session_without_route_is_unroutable() {
++        let f = fixture();
++        let (status, body) = json_of(outbox_post(
++            &f.state,
++            &f.store,
++            CHANNEL_KEY,
++            post("later", None),
++        ))
++        .await;
++        assert_eq!(status, StatusCode::CONFLICT);
++        assert_eq!(body["error"], "CHANNEL_SESSION_UNROUTABLE");
++        assert_eq!(f.store.count(CHANNEL_KEY).unwrap(), 0);
++    }
++
++    #[tokio::test]
++    async fn outbox_post_sets_source_and_shape() {
++        let f = fixture();
++        let (status, queued) =
++            json_of(outbox_post(&f.state, &f.store, WS_KEY, post("first", None))).await;
++        assert_eq!(status, StatusCode::CREATED);
++        assert_eq!(queued["source"], "queued");
++        assert_eq!(queued["send_at"], Value::Null);
++        assert_eq!(queued["content"], "first");
++        assert!(queued["id"].as_str().is_some_and(|id| !id.is_empty()));
++        assert!(queued["created_at"].as_i64().is_some());
++        let keys: Vec<&str> = queued
++            .as_object()
++            .unwrap()
++            .keys()
++            .map(String::as_str)
++            .collect();
++        assert_eq!(keys.len(), 5, "item fields: {keys:?}");
++
++        let (_, scheduled) = json_of(outbox_post(
++            &f.state,
++            &f.store,
++            WS_KEY,
++            post("later", Some(4_000_000_000)),
++        ))
++        .await;
++        assert_eq!(scheduled["source"], "scheduled");
++        assert_eq!(scheduled["send_at"], 4_000_000_000_i64);
++    }
++
++    #[tokio::test]
++    async fn outbox_post_full_is_429() {
++        let f = fixture();
++        for n in 0..session_outbox::MAX_ITEMS_PER_SESSION {
++            f.store
++                .enqueue(WS_KEY, &format!("m{n}"), None, Source::Queued, None, 1)
++                .unwrap();
++        }
++        let (status, body) = json_of(outbox_post(
++            &f.state,
++            &f.store,
++            WS_KEY,
++            post("one more", None),
++        ))
++        .await;
++        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
++        assert_eq!(body["error"], "outbox_full");
++    }
++
++    #[tokio::test]
++    async fn outbox_patch_null_vs_absent_send_at() {
++        let f = fixture();
++        let item = f
++            .store
++            .enqueue(
++                WS_KEY,
++                "msg",
++                Some(4_000_000_000),
++                Source::Scheduled,
++                None,
++                1,
++            )
++            .unwrap();
++        // Absent: unchanged.
++        let absent: OutboxPatchBody = serde_json::from_value(json!({"content": "edited"})).unwrap();
++        assert_eq!(absent.send_at, None);
++        let (status, body) =
++            json_of(outbox_patch(&f.state, &f.store, WS_KEY, &item.id, absent)).await;
++        assert_eq!(status, StatusCode::OK);
++        assert_eq!(body["content"], "edited");
++        assert_eq!(body["send_at"], 4_000_000_000_i64);
++        // null: send when free.
++        let null: OutboxPatchBody = serde_json::from_value(json!({"send_at": null})).unwrap();
++        assert_eq!(null.send_at, Some(None));
++        let (status, body) =
++            json_of(outbox_patch(&f.state, &f.store, WS_KEY, &item.id, null)).await;
++        assert_eq!(status, StatusCode::OK);
++        assert_eq!(body["send_at"], Value::Null);
++        assert_eq!(body["content"], "edited");
++        // A time again.
++        let at: OutboxPatchBody =
++            serde_json::from_value(json!({"send_at": 4_100_000_000_i64})).unwrap();
++        let (_, body) = json_of(outbox_patch(&f.state, &f.store, WS_KEY, &item.id, at)).await;
++        assert_eq!(body["send_at"], 4_100_000_000_i64);
++    }
++
++    #[tokio::test]
++    async fn outbox_patch_and_delete_unknown_item_404() {
++        let f = fixture();
++        let (status, body) = json_of(outbox_patch(
++            &f.state,
++            &f.store,
++            WS_KEY,
++            "nope",
++            OutboxPatchBody::default(),
++        ))
++        .await;
++        assert_eq!(status, StatusCode::NOT_FOUND);
++        assert_eq!(body["error"], "outbox_item_not_found");
++        let (status, body) = json_of(outbox_delete(&f.state, &f.store, WS_KEY, "nope")).await;
++        assert_eq!(status, StatusCode::NOT_FOUND);
++        assert_eq!(body["error"], "outbox_item_not_found");
++        // Content rules hold for edits too.
++        let item = f
++            .store
++            .enqueue(WS_KEY, "msg", None, Source::Queued, None, 1)
++            .unwrap();
++        let empty: OutboxPatchBody = serde_json::from_value(json!({"content": ""})).unwrap();
++        let (status, body) =
++            json_of(outbox_patch(&f.state, &f.store, WS_KEY, &item.id, empty)).await;
++        assert_eq!(status, StatusCode::BAD_REQUEST);
++        assert_eq!(body["error"], "empty_content");
++        let response = outbox_delete(&f.state, &f.store, WS_KEY, &item.id);
++        assert_eq!(response.status(), StatusCode::NO_CONTENT);
++        assert_eq!(f.store.count(WS_KEY).unwrap(), 0);
++    }
++
++    #[tokio::test]
++    async fn outbox_unknown_session_404() {
++        let f = fixture();
++        let response = lookup(&f.state, "outbox_get", "ghost").unwrap_err();
++        let (status, body) = json_of(response).await;
++        assert_eq!(status, StatusCode::NOT_FOUND);
++        assert_eq!(body["error"], "Session not found");
++        // Display id and full key both find a gateway session.
++        assert_eq!(
++            lookup(&f.state, "outbox_get", "operator-1").unwrap(),
++            WS_KEY
++        );
++        assert_eq!(lookup(&f.state, "outbox_get", WS_KEY).unwrap(), WS_KEY);
++        assert_eq!(
++            lookup(&f.state, "outbox_get", CHANNEL_KEY).unwrap(),
++            CHANNEL_KEY
++        );
++    }
++
++    #[tokio::test]
++    async fn outbox_json_frame_and_resume_shape() {
++        let f = fixture();
++        let mut bus = f.state.event_tx.subscribe();
++        let (_, item) = json_of(outbox_post(&f.state, &f.store, WS_KEY, post("first", None))).await;
++        // Every change reaches the session's sockets as a whole outbox.
++        let frame = bus.try_recv().expect("outbox frame published");
++        assert_eq!(frame["type"], "outbox");
++        assert_eq!(frame["session_id"], "operator-1");
++        assert_eq!(frame["paused"], false);
++        assert_eq!(frame["paused_error"], Value::Null);
++        assert_eq!(frame["paused_at"], Value::Null);
++        assert_eq!(frame["items"][0], item);
++
++        f.store.pause(WS_KEY, "aborted", 1_700_000_000).unwrap();
++        let (status, outbox) = json_of(outbox_response("outbox_get", &f.store, WS_KEY)).await;
++        assert_eq!(status, StatusCode::OK);
++        assert_eq!(outbox["paused"], true);
++        assert_eq!(outbox["paused_error"], "aborted");
++        assert_eq!(outbox["paused_at"], 1_700_000_000_i64);
++        let keys: Vec<&str> = outbox
++            .as_object()
++            .unwrap()
++            .keys()
++            .map(String::as_str)
++            .collect();
++        assert_eq!(keys.len(), 5, "outbox fields: {keys:?}");
++
++        let (status, resumed) = json_of(outbox_resume(&f.state, &f.store, WS_KEY)).await;
++        assert_eq!(status, StatusCode::OK);
++        assert_eq!(resumed["paused"], false);
++        assert_eq!(resumed["items"].as_array().unwrap().len(), 1);
++
++        let (_, list) = json_of(outbox_list(&f.store)).await;
++        assert_eq!(list["sessions"][0]["session_id"], "operator-1");
++        assert_eq!(list["sessions"][0]["count"], 1);
++        assert_eq!(list["sessions"][0]["paused"], false);
++        assert_eq!(list["sessions"][0]["next_send_at"], Value::Null);
++    }
++
++    #[tokio::test]
++    async fn outbox_empty_known_session_has_no_items() {
++        let f = fixture();
++        let (status, outbox) = json_of(outbox_response("outbox_get", &f.store, CHANNEL_KEY)).await;
++        assert_eq!(status, StatusCode::OK);
++        assert_eq!(outbox["session_id"], CHANNEL_KEY);
++        assert_eq!(outbox["items"], json!([]));
++        assert_eq!(outbox["paused"], false);
++    }
++}
+diff --git a/crates/zeroclaw-gateway/src/dashboard_core.rs b/crates/zeroclaw-gateway/src/dashboard_core.rs
+index 468c607..754e646 100644
+--- a/crates/zeroclaw-gateway/src/dashboard_core.rs
++++ b/crates/zeroclaw-gateway/src/dashboard_core.rs
+@@ -1811,17 +1811,110 @@ pub async fn session_steer(
+     headers: HeaderMap,
+     Path(id): Path<String>,
+     Json(body): Json<crate::api::SessionSteerBody>,
++) -> Response {
++    match core_caller(&state, &headers, core, dashboard, Reach::ScopedOnly) {
++        Some(_) => CoreFailure::NotFound.into_response(),
++        None => crate::api::handle_api_session_steer(State(state), headers, Path(id), Json(body))
++            .await
++            .into_response(),
++    }
++}
++
++/// `GET /api/outbox`. Lists every session, so not offered to a scoped
++/// session's chats (like search).
++pub async fn outbox_list(
++    State(state): State<AppState>,
++    core: Option<Extension<CoreRpc>>,
++    dashboard: Option<Extension<Arc<DashboardAuth>>>,
++    headers: HeaderMap,
++) -> Response {
++    match core_caller(&state, &headers, core, dashboard, Reach::ScopedOnly) {
++        Some(_) => {
++            CoreFailure::Forbidden("the outbox list is not available to a scoped session".into())
++                .into_response()
++        }
++        None => crate::api_outbox::handle_outbox_list(State(state), headers).await,
++    }
++}
++
++/// `GET /api/sessions/{id}/outbox`. Not offered for a scoped session's
++/// chats, like steer.
++pub async fn session_outbox_get(
++    State(state): State<AppState>,
++    core: Option<Extension<CoreRpc>>,
++    dashboard: Option<Extension<Arc<DashboardAuth>>>,
++    headers: HeaderMap,
++    Path(id): Path<String>,
++) -> Response {
++    match core_caller(&state, &headers, core, dashboard, Reach::ScopedOnly) {
++        Some(_) => CoreFailure::NotFound.into_response(),
++        None => crate::api_outbox::handle_outbox_get(State(state), headers, Path(id)).await,
++    }
++}
++
++/// `POST /api/sessions/{id}/outbox`.
++pub async fn session_outbox_post(
++    State(state): State<AppState>,
++    core: Option<Extension<CoreRpc>>,
++    dashboard: Option<Extension<Arc<DashboardAuth>>>,
++    headers: HeaderMap,
++    Path(id): Path<String>,
++    Json(body): Json<crate::api_outbox::OutboxPostBody>,
++) -> Response {
++    match core_caller(&state, &headers, core, dashboard, Reach::ScopedOnly) {
++        Some(_) => CoreFailure::NotFound.into_response(),
++        None => {
++            crate::api_outbox::handle_outbox_post(State(state), headers, Path(id), Json(body)).await
++        }
++    }
++}
++
++/// `PATCH /api/sessions/{id}/outbox/{item}`.
++pub async fn session_outbox_patch(
++    State(state): State<AppState>,
++    core: Option<Extension<CoreRpc>>,
++    dashboard: Option<Extension<Arc<DashboardAuth>>>,
++    headers: HeaderMap,
++    Path(path): Path<(String, String)>,
++    Json(body): Json<crate::api_outbox::OutboxPatchBody>,
+ ) -> Response {
+     match core_caller(&state, &headers, core, dashboard, Reach::ScopedOnly) {
+         Some(_) => CoreFailure::NotFound.into_response(),
+         None => {
+-            crate::api::handle_api_session_steer(State(state), headers, Path(id), Json(body))
++            crate::api_outbox::handle_outbox_patch(State(state), headers, Path(path), Json(body))
+                 .await
+-                .into_response()
+         }
+     }
+ }
+ 
++/// `DELETE /api/sessions/{id}/outbox/{item}`.
++pub async fn session_outbox_delete(
++    State(state): State<AppState>,
++    core: Option<Extension<CoreRpc>>,
++    dashboard: Option<Extension<Arc<DashboardAuth>>>,
++    headers: HeaderMap,
++    Path(path): Path<(String, String)>,
++) -> Response {
++    match core_caller(&state, &headers, core, dashboard, Reach::ScopedOnly) {
++        Some(_) => CoreFailure::NotFound.into_response(),
++        None => crate::api_outbox::handle_outbox_delete(State(state), headers, Path(path)).await,
++    }
++}
++
++/// `POST /api/sessions/{id}/outbox/resume`.
++pub async fn session_outbox_resume(
++    State(state): State<AppState>,
++    core: Option<Extension<CoreRpc>>,
++    dashboard: Option<Extension<Arc<DashboardAuth>>>,
++    headers: HeaderMap,
++    Path(id): Path<String>,
++) -> Response {
++    match core_caller(&state, &headers, core, dashboard, Reach::ScopedOnly) {
++        Some(_) => CoreFailure::NotFound.into_response(),
++        None => crate::api_outbox::handle_outbox_resume(State(state), headers, Path(id)).await,
++    }
++}
++
+ /// `POST /api/sessions/{id}/abort`.
+ pub async fn session_abort(
+     State(state): State<AppState>,
+diff --git a/crates/zeroclaw-gateway/src/lib.rs b/crates/zeroclaw-gateway/src/lib.rs
+index 636b46b..63880fc 100644
+--- a/crates/zeroclaw-gateway/src/lib.rs
++++ b/crates/zeroclaw-gateway/src/lib.rs
+@@ -10,6 +10,7 @@ pub mod acp;
+ pub mod agent_owned_state;
+ pub mod api;
+ pub mod api_browse;
++pub mod api_outbox;
+ pub mod api_config;
+ pub mod api_logs;
+ pub mod api_oidc;
+@@ -62,6 +63,7 @@ pub mod voice_duplex;
+ mod webhook_ingress;
+ pub mod ws;
+ pub mod ws_approval;
++mod outbox_dispatch;
+ mod ws_channel;
+ pub mod ws_sop_runs;
+ pub mod ws_turn_watch;
+@@ -88,7 +90,7 @@ use axum::{
+         IntoResponse, Json, Response,
+         sse::{Event as SseWireEvent, KeepAlive as SseKeepAlive, Sse as SseBody},
+     },
+-    routing::{delete, get, post, put},
++    routing::{delete, get, patch, post, put},
+ };
+ use parking_lot::Mutex;
+ use std::collections::HashMap;
+@@ -2752,6 +2754,19 @@ pub async fn run_gateway_with_plugin_webhooks(
+             post(dashboard_core::session_truncate),
+         )
+         .route("/api/sessions/{id}/steer", post(dashboard_core::session_steer))
++        .route("/api/outbox", get(dashboard_core::outbox_list))
++        .route(
++            "/api/sessions/{id}/outbox",
++            get(dashboard_core::session_outbox_get).post(dashboard_core::session_outbox_post),
++        )
++        .route(
++            "/api/sessions/{id}/outbox/resume",
++            post(dashboard_core::session_outbox_resume),
++        )
++        .route(
++            "/api/sessions/{id}/outbox/{item}",
++            patch(dashboard_core::session_outbox_patch).delete(dashboard_core::session_outbox_delete),
++        )
+         .route("/api/agents/available", get(dashboard_core::agents_available))
+         // ── Pairing + Device management API ──
+         .route(
+@@ -2973,10 +2988,13 @@ pub async fn run_gateway_with_plugin_webhooks(
+         &resume_state.event_tx,
+     );
+     ws::resume_killed_ws_turns(&resume_state);
+-    drop(resume_state);
+     // Channel turns stream to /ws/chat sockets on their session while this
+     // gateway serves (see `ws_channel`).
+     let _cross_channel_hooks = ws_channel::install();
++    // Session outboxes send once killed and parked turns are registered
++    // (above, and at boot), so those go first (see `outbox_dispatch`).
++    let _outbox_dispatcher = outbox_dispatch::start(resume_state.clone());
++    drop(resume_state);
+ 
+     // One accept loop for plain and TLS connections. Every connection
+     // watches this gateway's stop and serves through `admission`, so after
+diff --git a/crates/zeroclaw-gateway/src/outbox_dispatch.rs b/crates/zeroclaw-gateway/src/outbox_dispatch.rs
+new file mode 100644
+index 0000000..8de164e
+--- /dev/null
++++ b/crates/zeroclaw-gateway/src/outbox_dispatch.rs
+@@ -0,0 +1,1027 @@
++//! Session outbox dispatcher: sends each session's queued and scheduled
++//! messages (`zeroclaw_infra::session_outbox`) one turn per message, never
++//! joined, once the session is free.
++//!
++//! One task per gateway generation ([`start`]), started after killed and
++//! parked turns are registered so those go first. It looks at every session
++//! with an outbox on a kick (`session_outbox::kick` / `kick_all`: enqueue,
++//! update, unpause, any turn ending), at the next send time or rate-limit
++//! reset it computed, and every [`BACKSTOP`] at most.
++//!
++//! Per session, [`decide`] (pure) says what to do. Sending takes the front
++//! due item and starts its turn: WS sessions run it headless like a resumed
++//! turn (`attach` follows it); channel sessions get it as a web message in
++//! their channel lane (replies to the web only). The item stays "in flight"
++//! until its turn ends: the session counts as busy, and the turn's terminal
++//! frame ([`outcome_action`], pure) decides: done → next item; rate-limit
++//! park → still busy; failure or abort → the session's outbox pauses. A
++//! turn that cannot start puts the item back where it was.
++
++use crate::{AppState, GW_SESSION_PREFIX};
++use parking_lot::Mutex;
++use serde_json::{Value, json};
++use std::collections::HashMap;
++use std::sync::LazyLock;
++use std::time::{Duration, Instant};
++use zeroclaw_infra::session_outbox::{self, OutboxItem, OutboxStore, SessionSummary};
++
++/// Longest the dispatcher sleeps without a kick (a missed kick costs this).
++const BACKSTOP: Duration = Duration::from_secs(60);
++/// Retry after a transient start failure (channels not running, queue full).
++const TRANSIENT_RETRY_SECS: i64 = 15;
++/// A channel item injected this long ago that started no turn (and nothing
++/// runs on its session) is given up on: the channel consumed it otherwise.
++const UNBOUND_GRACE: Duration = Duration::from_secs(120);
++/// Message ids of channel turns the outbox starts: `zcweb-outbox-<item id>`
++/// (a web message, recognizable after a restart too). The orchestrator runs
++/// such a message as a turn of its own: never steered into a running turn,
++/// debounced, or interrupting one; it waits in the conversation lane.
++const OUTBOX_MESSAGE_PREFIX: &str =
++    zeroclaw_channels::orchestrator::cross_channel::OUTBOX_MESSAGE_ID_PREFIX;
++/// Longest pause reason kept.
++const MAX_PAUSE_REASON: usize = 300;
++
++macro_rules! log {
++    ($level:ident, $action:ident, $attrs:expr, $msg:expr) => {
++        ::zeroclaw_log::record!(
++            $level,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::$action)
++                .with_attrs($attrs),
++            $msg
++        )
++    };
++}
++
++// ── decisions (pure) ──────────────────────────────────────────────────
++
++/// Why a session cannot take an item now.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum Busy {
++    /// An outbox item of this session is still in flight.
++    Dispatching,
++    /// A turn runs on it.
++    Running,
++    /// A turn waits to resume (killed by a restart, or rate-limit parked).
++    Pending,
++}
++
++impl Busy {
++    fn as_str(self) -> &'static str {
++        match self {
++            Self::Dispatching => "dispatching",
++            Self::Running => "running",
++            Self::Pending => "pending",
++        }
++    }
++}
++
++/// What the dispatcher knows about one session.
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub(crate) struct SessionView {
++    pub paused: bool,
++    pub count: usize,
++    /// The front item's send time (`None`: send when free).
++    pub front_send_at: Option<i64>,
++    pub busy: Option<Busy>,
++    /// The session's provider is rate limited until then (unix seconds).
++    pub limited_until: Option<i64>,
++    /// A transient start failure: not before then (unix seconds).
++    pub retry_at: Option<i64>,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum Decision {
++    Empty,
++    Paused,
++    Busy(Busy),
++    NotDue { at: i64 },
++    Backoff { until: i64 },
++    Limited { until: i64 },
++    Send,
++}
++
++impl Decision {
++    /// When to look at this session again without a kick.
++    pub(crate) fn wake_at(self) -> Option<i64> {
++        match self {
++            Self::NotDue { at } => Some(at),
++            Self::Backoff { until } | Self::Limited { until } => Some(until),
++            Self::Empty | Self::Paused | Self::Busy(_) | Self::Send => None,
++        }
++    }
++}
++
++/// What to do with a session now. Busy and paused sessions wait for a kick;
++/// a rate limit is checked before an item is taken.
++pub(crate) fn decide(view: &SessionView, now: i64) -> Decision {
++    if view.paused {
++        return Decision::Paused;
++    }
++    if view.count == 0 {
++        return Decision::Empty;
++    }
++    if let Some(busy) = view.busy {
++        return Decision::Busy(busy);
++    }
++    if let Some(at) = view.front_send_at.filter(|at| *at > now) {
++        return Decision::NotDue { at };
++    }
++    if let Some(until) = view.retry_at.filter(|until| *until > now) {
++        return Decision::Backoff { until };
++    }
++    if let Some(until) = view.limited_until.filter(|until| *until > now) {
++        return Decision::Limited { until };
++    }
++    Decision::Send
++}
++
++/// What an outbox turn's end means for its session's outbox.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) enum OutcomeAction {
++    /// Done: send the next item.
++    Next,
++    /// Rate-limit parked: the turn continues later, session stays busy.
++    Parked,
++    /// Ended without an outcome while the daemon stops: it resumes later.
++    Interrupted,
++    /// Failed or aborted: pause the outbox with this reason.
++    Pause(String),
++}
++
++pub(crate) fn is_terminal_frame(frame: &Value) -> bool {
++    matches!(
++        frame["type"].as_str(),
++        Some("done" | "error" | "aborted" | "rate_limit_wait")
++    )
++}
++
++/// Map a turn's last terminal frame to what the outbox does.
++pub(crate) fn outcome_action(terminal: Option<&Value>, stopping: bool) -> OutcomeAction {
++    let Some(frame) = terminal else {
++        return if stopping {
++            OutcomeAction::Interrupted
++        } else {
++            OutcomeAction::Pause("TURN_ENDED: the turn ended without an outcome".into())
++        };
++    };
++    match frame["type"].as_str() {
++        Some("done") => OutcomeAction::Next,
++        Some("rate_limit_wait") => OutcomeAction::Parked,
++        Some("aborted") => OutcomeAction::Pause("aborted".into()),
++        _ => {
++            let code = frame["code"].as_str().unwrap_or("error");
++            OutcomeAction::Pause(match frame["message"].as_str() {
++                Some(message) if !message.is_empty() => pause_reason(&format!("{code}: {message}")),
++                _ => code.to_string(),
++            })
++        }
++    }
++}
++
++fn pause_reason(reason: &str) -> String {
++    match reason.char_indices().nth(MAX_PAUSE_REASON) {
++        Some((cut, _)) => format!("{}…", &reason[..cut]),
++        None => reason.to_string(),
++    }
++}
++
++/// The outbox item a channel message id belongs to.
++pub(crate) fn item_of_message(message_id: &str) -> Option<&str> {
++    message_id
++        .strip_prefix(OUTBOX_MESSAGE_PREFIX)
++        .filter(|id| !id.is_empty())
++}
++
++/// The outbox item a journaled turn target (WS or channel) belongs to.
++fn item_of_target(target: &Value) -> Option<&str> {
++    target["outbox_item"]
++        .as_str()
++        .or_else(|| target["id"].as_str().and_then(item_of_message))
++}
++
++// ── items in flight ───────────────────────────────────────────────────
++
++struct InFlight {
++    item_id: String,
++    /// The taken item, to put back when its turn cannot start (absent for
++    /// a turn bound after a restart).
++    item: Option<OutboxItem>,
++    /// The turn running it, once it started.
++    turn_id: Option<String>,
++    since: Instant,
++    channel: bool,
++}
++
++static IN_FLIGHT: LazyLock<Mutex<HashMap<String, InFlight>>> = LazyLock::new(Default::default);
++/// Sessions whose start failed transiently: not before then (unix seconds).
++static RETRY_AT: LazyLock<Mutex<HashMap<String, i64>>> = LazyLock::new(Default::default);
++
++fn now_secs() -> i64 {
++    chrono::Utc::now().timestamp()
++}
++
++/// A turn of `session_key` runs outbox item `item_id` (fresh or resumed).
++/// Idempotent.
++pub(crate) fn bind_turn(session_key: &str, item_id: &str, turn_id: &str) {
++    let mut in_flight = IN_FLIGHT.lock();
++    match in_flight.get_mut(session_key) {
++        Some(entry) if entry.item_id == item_id => {
++            if entry.turn_id.as_deref() != Some(turn_id) {
++                entry.turn_id = Some(turn_id.to_string());
++            }
++        }
++        other => {
++            if let Some(stale) = other {
++                log!(
++                    WARN,
++                    Resolve,
++                    json!({
++                        "session_key": session_key,
++                        "item_id": item_id,
++                        "stale_item_id": stale.item_id,
++                    }),
++                    "session outbox: turn bound over another in-flight item"
++                );
++            }
++            in_flight.insert(
++                session_key.to_string(),
++                InFlight {
++                    item_id: item_id.to_string(),
++                    item: None,
++                    turn_id: Some(turn_id.to_string()),
++                    since: Instant::now(),
++                    channel: !session_key.starts_with(GW_SESSION_PREFIX),
++                },
++            );
++        }
++    }
++    drop(in_flight);
++    log!(
++        DEBUG,
++        Register,
++        json!({"session_key": session_key, "item_id": item_id, "trace_id": turn_id}),
++        "session outbox: item's turn started"
++    );
++}
++
++/// Every WS and channel turn ends here (`ws_turn_watch`), with its last
++/// terminal frame. Settles the session's in-flight item when this turn ran
++/// it; always kicks the dispatcher.
++pub(crate) fn turn_ended(session_key: &str, turn_id: &str, terminal: Option<&Value>) {
++    let settled = {
++        let mut in_flight = IN_FLIGHT.lock();
++        let ours = in_flight
++            .get(session_key)
++            .is_some_and(|entry| entry.turn_id.as_deref() == Some(turn_id));
++        if ours {
++            let action = outcome_action(terminal, zeroclaw_infra::turn_journal::process_stopping());
++            match action {
++                OutcomeAction::Parked | OutcomeAction::Interrupted => {
++                    let item_id = in_flight[session_key].item_id.clone();
++                    Some((item_id, action))
++                }
++                _ => in_flight
++                    .remove(session_key)
++                    .map(|entry| (entry.item_id, action)),
++            }
++        } else {
++            None
++        }
++    };
++    if let Some((item_id, action)) = settled {
++        match action {
++            OutcomeAction::Next => log!(
++                DEBUG,
++                Complete,
++                json!({"session_key": session_key, "item_id": item_id, "trace_id": turn_id}),
++                "session outbox: item's turn done"
++            ),
++            OutcomeAction::Parked => log!(
++                DEBUG,
++                Defer,
++                json!({"session_key": session_key, "item_id": item_id, "trace_id": turn_id}),
++                "session outbox: item's turn parked on a rate limit; session stays busy"
++            ),
++            OutcomeAction::Interrupted => log!(
++                DEBUG,
++                Defer,
++                json!({"session_key": session_key, "item_id": item_id, "trace_id": turn_id}),
++                "session outbox: item's turn interrupted by the daemon stopping"
++            ),
++            OutcomeAction::Pause(reason) => pause(session_key, &item_id, Some(turn_id), &reason),
++        }
++    }
++    session_outbox::kick(session_key);
++}
++
++/// A turn that ran an outbox item failed outside a recorded turn (its
++/// resume could not start: `RESUME_FAILED`).
++pub(crate) fn turn_failed(session_key: &str, item_id: &str, turn_id: &str, reason: &str) {
++    clear_in_flight(session_key, item_id);
++    pause(session_key, item_id, Some(turn_id), &pause_reason(reason));
++    session_outbox::kick(session_key);
++}
++
++/// A rate-limit wait was aborted (`POST /api/sessions/{id}/abort`): pause
++/// when the parked turn ran an outbox item. `target` is its journaled turn
++/// target (finds the item after a restart too).
++pub(crate) fn parked_turn_aborted(session_key: &str, turn_id: &str, target: &Value) {
++    let bound = {
++        let mut in_flight = IN_FLIGHT.lock();
++        if in_flight
++            .get(session_key)
++            .is_some_and(|entry| entry.turn_id.as_deref() == Some(turn_id))
++        {
++            in_flight.remove(session_key).map(|entry| entry.item_id)
++        } else {
++            None
++        }
++    };
++    if let Some(item_id) = bound.or_else(|| item_of_target(target).map(str::to_string)) {
++        pause(session_key, &item_id, Some(turn_id), "aborted");
++    }
++    session_outbox::kick(session_key);
++}
++
++/// The item's turn could not start: put the item back where it was and
++/// pause the session's outbox (the reason says why).
++pub(crate) fn start_failed(session_key: &str, item_id: &str, reason: &str) {
++    let item = clear_in_flight(session_key, item_id).and_then(|entry| entry.item);
++    log!(
++        WARN,
++        Fail,
++        json!({
++            "session_key": session_key,
++            "item_id": item_id,
++            "reason": reason,
++            "requeued": item.is_some(),
++        }),
++        "session outbox: item's turn could not start"
++    );
++    if let (Some(store), Some(item)) = (session_outbox::store(), item.as_ref()) {
++        let _ = store.requeue(item);
++    }
++    pause(session_key, item_id, None, &pause_reason(reason));
++    session_outbox::kick(session_key);
++}
++
++/// A headless WS outbox run finished its item's `process_chat_message`.
++/// Still unbound: the turn never started (e.g. the session's history could
++/// not be restored).
++pub(crate) fn ws_turn_returned(session_key: &str, item_id: &str) {
++    let unbound = IN_FLIGHT
++        .lock()
++        .get(session_key)
++        .is_some_and(|entry| entry.item_id == item_id && entry.turn_id.is_none());
++    if unbound {
++        start_failed(
++            session_key,
++            item_id,
++            "TURN_NOT_STARTED: the turn ended before it started",
++        );
++    }
++}
++
++fn clear_in_flight(session_key: &str, item_id: &str) -> Option<InFlight> {
++    let mut in_flight = IN_FLIGHT.lock();
++    if in_flight
++        .get(session_key)
++        .is_some_and(|entry| entry.item_id == item_id)
++    {
++        in_flight.remove(session_key)
++    } else {
++        None
++    }
++}
++
++fn pause(session_key: &str, item_id: &str, turn_id: Option<&str>, reason: &str) {
++    let Some(store) = session_outbox::store() else {
++        return;
++    };
++    if store.pause(session_key, reason, now_secs()).is_ok() {
++        publish_outbox_now(session_key);
++        log!(
++            INFO,
++            Defer,
++            json!({
++                "session_key": session_key,
++                "item_id": item_id,
++                "trace_id": turn_id,
++                "reason": reason,
++            }),
++            "session outbox: paused after its item's turn"
++        );
++    }
++}
++
++/// Tell the session's sockets an outbox item is being sent, right before
++/// its turn's frames: `{type:"outbox_sent", session_id, item_id}`. WS
++/// sessions: the gateway event bus (sockets forward events of their
++/// session); channel sessions: the session's notice stream.
++pub(crate) fn announce_sent(state: &AppState, session_key: &str, item_id: &str) {
++    match session_key.strip_prefix(GW_SESSION_PREFIX) {
++        Some(session_id) => {
++            let _ = state.event_tx.send(json!({
++                "type": "outbox_sent",
++                "session_id": session_id,
++                "item_id": item_id,
++            }));
++        }
++        None => crate::ws_channel::publish_notice(
++            session_key,
++            json!({
++                "type": "outbox_sent",
++                "session_id": session_key,
++                "item_id": item_id,
++            }),
++        ),
++    }
++}
++
++/// The id clients know a session by: a gateway session without its
++/// `gw_` prefix, a channel session by its full key (like `announce_sent`).
++pub(crate) fn public_session_id(session_key: &str) -> &str {
++    session_key
++        .strip_prefix(GW_SESSION_PREFIX)
++        .unwrap_or(session_key)
++}
++
++/// One item as clients see it.
++pub(crate) fn item_json(item: &OutboxItem) -> Value {
++    json!({
++        "id": item.id,
++        "content": item.content,
++        "send_at": item.send_at,
++        "source": item.source.as_str(),
++        "created_at": item.created_at,
++    })
++}
++
++/// A session's outbox as clients see it: `{session_id, paused,
++/// paused_error, paused_at, items}`, items in dispatch order. An item in
++/// flight (its turn starting or running) is no longer listed.
++pub(crate) fn outbox_json(
++    store: &OutboxStore,
++    session_key: &str,
++) -> Result<Value, session_outbox::OutboxError> {
++    let items = store.list(session_key)?;
++    let pause = store.pause_state(session_key)?;
++    Ok(json!({
++        "session_id": public_session_id(session_key),
++        "paused": pause.is_some(),
++        "paused_error": pause.as_ref().map(|pause| pause.error.as_str()),
++        "paused_at": pause.as_ref().map(|pause| pause.paused_at),
++        "items": items.iter().map(item_json).collect::<Vec<_>>(),
++    }))
++}
++
++/// The `{type:"outbox", ...}` frame for a socket opening or attaching to
++/// the session: only when it has items or is paused.
++pub(crate) fn outbox_frame_for_connect(session_key: &str) -> Option<Value> {
++    let store = session_outbox::store()?;
++    let mut frame = outbox_json(store, session_key).ok()?;
++    let empty = frame["items"].as_array().is_none_or(Vec::is_empty);
++    if empty && frame["paused"] != Value::Bool(true) {
++        return None;
++    }
++    frame["type"] = Value::from("outbox");
++    Some(frame)
++}
++
++/// The event bus of the running gateway generation, for changes made where
++/// no `AppState` is at hand (a turn ending, a failed start).
++static BUS: LazyLock<Mutex<Option<tokio::sync::broadcast::Sender<Value>>>> =
++    LazyLock::new(Default::default);
++
++/// Tell the session's sockets its outbox changed: `{type:"outbox",
++/// ...outbox JSON}` (the whole outbox, not a diff). Same delivery as
++/// [`announce_sent`]. Call after every change: enqueue, update, delete,
++/// pause, unpause, an item taken or put back.
++pub(crate) fn publish_outbox(state: &AppState, session_key: &str) {
++    if let Some(store) = session_outbox::store() {
++        publish_outbox_from(&state.event_tx, store, session_key);
++    }
++}
++
++fn publish_outbox_now(session_key: &str) {
++    let bus = BUS.lock().clone();
++    if let (Some(bus), Some(store)) = (bus, session_outbox::store()) {
++        publish_outbox_from(&bus, store, session_key);
++    }
++}
++
++pub(crate) fn publish_outbox_from(
++    bus: &tokio::sync::broadcast::Sender<Value>,
++    store: &OutboxStore,
++    session_key: &str,
++) {
++    let Ok(mut frame) = outbox_json(store, session_key) else {
++        return; // logged by the store
++    };
++    frame["type"] = Value::from("outbox");
++    log!(
++        DEBUG,
++        Send,
++        json!({
++            "session_key": session_key,
++            "count": frame["items"].as_array().map_or(0, Vec::len),
++            "paused": frame["paused"],
++        }),
++        "session outbox: change published to the session's sockets"
++    );
++    if session_key.starts_with(GW_SESSION_PREFIX) {
++        let _ = bus.send(frame);
++    } else {
++        crate::ws_channel::publish_notice(session_key, frame);
++    }
++}
++
++// ── the dispatcher ────────────────────────────────────────────────────
++
++/// Stops this generation's dispatcher when dropped.
++pub(crate) struct DispatcherGuard(tokio::task::AbortHandle);
++
++impl Drop for DispatcherGuard {
++    fn drop(&mut self) {
++        self.0.abort();
++        *BUS.lock() = None;
++    }
++}
++
++/// Start the dispatcher for this gateway generation. `None` without an
++/// outbox (no session store).
++pub(crate) fn start(state: AppState) -> Option<DispatcherGuard> {
++    let Some(store) = session_outbox::store() else {
++        log!(
++            INFO,
++            Skip,
++            json!({}),
++            "session outbox unavailable; dispatcher not started"
++        );
++        return None;
++    };
++    *BUS.lock() = Some(state.event_tx.clone());
++    log!(INFO, Start, json!({}), "session outbox dispatcher started");
++    let handle = zeroclaw_spawn::spawn!(async move {
++        loop {
++            let now = now_secs();
++            let wake = dispatch_pass(&state, store, now);
++            let sleep = wake
++                .map(|at| Duration::from_secs(u64::try_from(at - now).unwrap_or(0).max(1)))
++                .map_or(BACKSTOP, |sleep| sleep.min(BACKSTOP));
++            log!(
++                DEBUG,
++                Schedule,
++                json!({"next_wake": wake, "sleep_secs": sleep.as_secs()}),
++                "session outbox: dispatcher waits"
++            );
++            tokio::select! {
++                () = session_outbox::kicked() => {}
++                () = tokio::time::sleep(sleep) => {}
++            }
++        }
++    });
++    Some(DispatcherGuard(handle.abort_handle()))
++}
++
++/// Look at every session with an outbox once; send what may go. Returns
++/// the earliest time to look again.
++fn dispatch_pass(state: &AppState, store: &OutboxStore, now: i64) -> Option<i64> {
++    let sessions = match store.sessions_with_outbox() {
++        Ok(sessions) => sessions,
++        Err(_) => return Some(now + TRANSIENT_RETRY_SECS), // logged by the store
++    };
++    RETRY_AT.lock().retain(|_, until| *until > now);
++    let mut wake: Option<i64> = None;
++    for summary in sessions {
++        let key = summary.session_key.clone();
++        let view = view_of(state, store, &summary, now);
++        let decision = decide(&view, now);
++        log!(
++            DEBUG,
++            Resolve,
++            json!({
++                "session_key": key,
++                "decision": decision_label(decision),
++                "busy": view.busy.map(Busy::as_str),
++                "count": view.count,
++                "until": decision.wake_at(),
++            }),
++            "session outbox: dispatch decision"
++        );
++        if let Some(at) = decision.wake_at() {
++            wake = Some(wake.map_or(at, |wake| wake.min(at)));
++        }
++        if decision == Decision::Send {
++            send_front(state, store, &key, now);
++        }
++    }
++    wake
++}
++
++fn decision_label(decision: Decision) -> &'static str {
++    match decision {
++        Decision::Empty => "empty",
++        Decision::Paused => "paused",
++        Decision::Busy(_) => "busy",
++        Decision::NotDue { .. } => "not_due",
++        Decision::Backoff { .. } => "backoff",
++        Decision::Limited { .. } => "limited",
++        Decision::Send => "send",
++    }
++}
++
++fn view_of(
++    state: &AppState,
++    store: &OutboxStore,
++    summary: &SessionSummary,
++    now: i64,
++) -> SessionView {
++    let key = summary.session_key.as_str();
++    let mut view = SessionView {
++        paused: summary.paused,
++        count: summary.count,
++        front_send_at: summary.next_send_at,
++        busy: busy(key),
++        limited_until: None,
++        retry_at: RETRY_AT.lock().get(key).copied(),
++    };
++    if view.busy == Some(Busy::Dispatching) && give_up_unbound_channel_item(key) {
++        view.busy = busy(key);
++    }
++    // Only what could be sent needs the provider check.
++    if !view.paused
++        && view.count > 0
++        && view.busy.is_none()
++        && view.front_send_at.is_none_or(|at| at <= now)
++    {
++        view.limited_until = limited_until(state, store, key, now);
++    }
++    view
++}
++
++/// The authoritative "is the session busy": an outbox item of ours in
++/// flight, a running WS or channel turn (both record in `ws_turn_watch`),
++/// or a turn waiting to resume (killed by a restart, or rate-limit parked:
++/// `turn_journal` pending, any origin).
++fn busy(session_key: &str) -> Option<Busy> {
++    if IN_FLIGHT.lock().contains_key(session_key) {
++        Some(Busy::Dispatching)
++    } else if crate::ws_turn_watch::is_running(session_key) {
++        Some(Busy::Running)
++    } else if zeroclaw_infra::turn_journal::pending(session_key).is_some() {
++        Some(Busy::Pending)
++    } else {
++        None
++    }
++}
++
++/// A channel item injected long ago that never started a turn while
++/// nothing runs on the session (e.g. the orchestrator took it as a command):
++/// stop waiting for it. True when it was dropped.
++fn give_up_unbound_channel_item(session_key: &str) -> bool {
++    if crate::ws_turn_watch::is_running(session_key)
++        || zeroclaw_infra::turn_journal::pending(session_key).is_some()
++    {
++        return false;
++    }
++    let mut in_flight = IN_FLIGHT.lock();
++    let stale = in_flight.get(session_key).is_some_and(|entry| {
++        entry.channel && entry.turn_id.is_none() && entry.since.elapsed() > UNBOUND_GRACE
++    });
++    if !stale {
++        return false;
++    }
++    let entry = in_flight.remove(session_key);
++    drop(in_flight);
++    log!(
++        WARN,
++        Timeout,
++        json!({
++            "session_key": session_key,
++            "item_id": entry.map(|entry| entry.item_id),
++            "grace_secs": UNBOUND_GRACE.as_secs(),
++        }),
++        "session outbox: channel item started no turn; no longer waiting for it"
++    );
++    true
++}
++
++/// When the session's model provider is rate limited (0020 registry), until
++/// when (unix seconds).
++fn limited_until(
++    state: &AppState,
++    store: &OutboxStore,
++    session_key: &str,
++    now: i64,
++) -> Option<i64> {
++    let front = store.list(session_key).ok()?.into_iter().next();
++    let provider = session_provider(state, session_key, front.as_ref())?;
++    let now = chrono::DateTime::from_timestamp(now, 0)?;
++    zeroclaw_infra::rate_limits::active(now)
++        .into_iter()
++        .find(|limit| limit.provider == provider)
++        .map(|limit| limit.resume_at.timestamp())
++}
++
++/// The model provider (`<type>.<alias>`) a turn of the session would use:
++/// WS: the item's target's pinned model, else its (or the session's)
++/// agent's; channel: the channel's agent's (channel `/model` overrides are
++/// not seen here).
++fn session_provider(
++    state: &AppState,
++    session_key: &str,
++    front: Option<&OutboxItem>,
++) -> Option<String> {
++    let alias = if session_key.starts_with(GW_SESSION_PREFIX) {
++        let target = front
++            .and_then(|item| item.target.as_deref())
++            .and_then(|raw| serde_json::from_str::<crate::ws::WsTurnTarget>(raw).ok());
++        if let Some(provider) = target.as_ref().and_then(|t| t.model_provider()) {
++            return Some(provider.to_string());
++        }
++        match target {
++            Some(target) => target.agent_alias().to_string(),
++            None => state
++                .session_backend
++                .as_ref()?
++                .get_session_agent_alias(session_key)
++                .ok()
++                .flatten()?,
++        }
++    } else {
++        crate::ws_channel::session_agent(state, session_key)?
++    };
++    let config = state.config.read();
++    let provider = config.agents.get(&alias)?.model_provider.as_str();
++    (!provider.is_empty()).then(|| provider.to_string())
++}
++
++/// Take the session's front due item and start its turn.
++fn send_front(state: &AppState, store: &OutboxStore, session_key: &str, now: i64) {
++    let item = match store.take_next_due(session_key, now) {
++        Ok(Some(item)) => item,
++        // Changed since the look (deleted, paused, rescheduled): next pass.
++        Ok(None) | Err(_) => return,
++    };
++    let remaining = store.count(session_key).ok();
++    publish_outbox_from(&state.event_tx, store, session_key);
++    IN_FLIGHT.lock().insert(
++        session_key.to_string(),
++        InFlight {
++            item_id: item.id.clone(),
++            item: Some(item.clone()),
++            turn_id: None,
++            since: Instant::now(),
++            channel: !session_key.starts_with(GW_SESSION_PREFIX),
++        },
++    );
++    if session_key.starts_with(GW_SESSION_PREFIX) {
++        let target = match crate::ws::outbox_ws_target(state, session_key, item.target.as_deref()) {
++            Ok(target) => target,
++            Err(reason) => {
++                start_failed(session_key, &item.id, &reason);
++                return;
++            }
++        };
++        log_sent(session_key, &item, remaining, "ws");
++        announce_sent(state, session_key, &item.id);
++        crate::ws::spawn_outbox_ws_turn(state, target, &item.id, item.content);
++        return;
++    }
++    let message_id = format!("{OUTBOX_MESSAGE_PREFIX}{}", item.id);
++    match crate::ws_channel::outbox_inject(state, session_key, &message_id, &item.content) {
++        Ok(_) => {
++            log_sent(session_key, &item, remaining, "channel");
++            announce_sent(state, session_key, &item.id);
++        }
++        Err(crate::ws_channel::OutboxInjectError::Transient(code)) => {
++            clear_in_flight(session_key, &item.id);
++            let _ = store.requeue(&item);
++            publish_outbox_from(&state.event_tx, store, session_key);
++            let until = now + TRANSIENT_RETRY_SECS;
++            RETRY_AT.lock().insert(session_key.to_string(), until);
++            log!(
++                WARN,
++                Retry,
++                json!({
++                    "session_key": session_key,
++                    "item_id": item.id,
++                    "code": code,
++                    "retry_at": until,
++                }),
++                "session outbox: channel item not injected; retrying"
++            );
++        }
++        Err(crate::ws_channel::OutboxInjectError::Permanent(code)) => {
++            start_failed(session_key, &item.id, code);
++        }
++    }
++}
++
++fn log_sent(session_key: &str, item: &OutboxItem, remaining: Option<usize>, lane: &str) {
++    log!(
++        INFO,
++        Dispatch,
++        json!({
++            "session_key": session_key,
++            "item_id": item.id,
++            "source": item.source.as_str(),
++            "remaining": remaining,
++            "lane": lane,
++        }),
++        "session outbox: item sent as a turn"
++    );
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn view() -> SessionView {
++        SessionView {
++            count: 2,
++            ..SessionView::default()
++        }
++    }
++
++    #[test]
++    fn outbox_decide_order() {
++        let now = 1_000;
++        assert_eq!(decide(&view(), now), Decision::Send);
++        assert_eq!(
++            decide(&SessionView { count: 0, ..view() }, now),
++            Decision::Empty
++        );
++        // Paused wins over everything, even an empty outbox.
++        assert_eq!(
++            decide(
++                &SessionView {
++                    paused: true,
++                    count: 0,
++                    busy: Some(Busy::Running),
++                    ..view()
++                },
++                now
++            ),
++            Decision::Paused
++        );
++        assert_eq!(
++            decide(
++                &SessionView {
++                    busy: Some(Busy::Pending),
++                    limited_until: Some(now + 60),
++                    ..view()
++                },
++                now
++            ),
++            Decision::Busy(Busy::Pending)
++        );
++        assert_eq!(
++            decide(
++                &SessionView {
++                    front_send_at: Some(now + 30),
++                    limited_until: Some(now + 60),
++                    ..view()
++                },
++                now
++            ),
++            Decision::NotDue { at: now + 30 }
++        );
++        assert_eq!(
++            decide(
++                &SessionView {
++                    front_send_at: Some(now),
++                    limited_until: Some(now + 60),
++                    ..view()
++                },
++                now
++            ),
++            Decision::Limited { until: now + 60 }
++        );
++        assert_eq!(
++            decide(
++                &SessionView {
++                    retry_at: Some(now + 15),
++                    ..view()
++                },
++                now
++            ),
++            Decision::Backoff { until: now + 15 }
++        );
++        // Expired limits and backoffs no longer hold anything back.
++        assert_eq!(
++            decide(
++                &SessionView {
++                    limited_until: Some(now),
++                    retry_at: Some(now - 1),
++                    front_send_at: Some(now - 5),
++                    ..view()
++                },
++                now
++            ),
++            Decision::Send
++        );
++    }
++
++    #[test]
++    fn outbox_decision_wake_times() {
++        assert_eq!(Decision::NotDue { at: 5 }.wake_at(), Some(5));
++        assert_eq!(Decision::Limited { until: 7 }.wake_at(), Some(7));
++        assert_eq!(Decision::Backoff { until: 9 }.wake_at(), Some(9));
++        for decision in [
++            Decision::Empty,
++            Decision::Paused,
++            Decision::Busy(Busy::Dispatching),
++            Decision::Send,
++        ] {
++            assert_eq!(decision.wake_at(), None);
++        }
++    }
++
++    #[test]
++    fn outbox_outcome_to_pause_mapping() {
++        let action = |frame: Value| outcome_action(Some(&frame), false);
++        assert_eq!(action(json!({"type": "done"})), OutcomeAction::Next);
++        assert_eq!(
++            action(json!({"type": "rate_limit_wait", "resume_at": "x"})),
++            OutcomeAction::Parked
++        );
++        assert_eq!(
++            action(json!({"type": "aborted"})),
++            OutcomeAction::Pause("aborted".into())
++        );
++        assert_eq!(
++            action(json!({"type": "error", "code": "turn_timeout", "message": "turn exceeded"})),
++            OutcomeAction::Pause("turn_timeout: turn exceeded".into())
++        );
++        assert_eq!(
++            action(json!({"type": "error", "code": "PROVIDER_ERROR"})),
++            OutcomeAction::Pause("PROVIDER_ERROR".into())
++        );
++        assert_eq!(
++            action(json!({"type": "error"})),
++            OutcomeAction::Pause("error".into())
++        );
++        assert_eq!(outcome_action(None, true), OutcomeAction::Interrupted);
++        assert!(
++            matches!(outcome_action(None, false), OutcomeAction::Pause(r) if r.starts_with("TURN_ENDED"))
++        );
++        let long = "x".repeat(MAX_PAUSE_REASON * 2);
++        let OutcomeAction::Pause(reason) =
++            action(json!({"type": "error", "code": "AGENT_ERROR", "message": long}))
++        else {
++            panic!("expected a pause");
++        };
++        assert_eq!(reason.chars().count(), MAX_PAUSE_REASON + 1);
++    }
++
++    #[test]
++    fn outbox_terminal_frames_and_item_ids() {
++        for kind in ["done", "error", "aborted", "rate_limit_wait"] {
++            assert!(is_terminal_frame(&json!({"type": kind})));
++        }
++        for kind in ["chunk", "tool_call", "steer", "channel_turn"] {
++            assert!(!is_terminal_frame(&json!({"type": kind})));
++        }
++        assert_eq!(item_of_message("zcweb-outbox-abc"), Some("abc"));
++        assert_eq!(item_of_message("zcweb-outbox-"), None);
++        assert_eq!(item_of_message("zcweb-abc"), None);
++        assert_eq!(item_of_target(&json!({"outbox_item": "i1"})), Some("i1"));
++        assert_eq!(
++            item_of_target(&json!({"id": "zcweb-outbox-i2"})),
++            Some("i2")
++        );
++        assert_eq!(item_of_target(&json!({"id": "zcweb-other"})), None);
++    }
++
++    #[test]
++    fn outbox_in_flight_binds_and_settles_by_turn() {
++        let key = "gw_outbox_in_flight_test";
++        bind_turn(key, "item-1", "turn-1");
++        assert_eq!(busy(key), Some(Busy::Dispatching));
++        // Another turn of the session ending settles nothing.
++        turn_ended(key, "turn-other", Some(&json!({"type": "done"})));
++        assert_eq!(busy(key), Some(Busy::Dispatching));
++        // Parked: still in flight.
++        turn_ended(key, "turn-1", Some(&json!({"type": "rate_limit_wait"})));
++        assert_eq!(busy(key), Some(Busy::Dispatching));
++        // Resumed and done: free.
++        bind_turn(key, "item-1", "turn-1");
++        turn_ended(key, "turn-1", Some(&json!({"type": "done"})));
++        assert_eq!(busy(key), None);
++        // A WS run that never started a turn clears too.
++        IN_FLIGHT.lock().insert(
++            key.into(),
++            InFlight {
++                item_id: "item-2".into(),
++                item: None,
++                turn_id: None,
++                since: Instant::now(),
++                channel: false,
++            },
++        );
++        ws_turn_returned(key, "item-2");
++        assert_eq!(busy(key), None);
++    }
++}
+diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
+index 665b883..569ccf8 100644
+--- a/crates/zeroclaw-gateway/src/ws.rs
++++ b/crates/zeroclaw-gateway/src/ws.rs
+@@ -730,6 +730,8 @@ async fn handle_socket(
+     let _ = sender
+         .send(Message::Text(session_start.to_string().into()))
+         .await;
++    // Items waiting (or a paused outbox): the client sees them right away.
++    send_outbox_snapshot(&mut sender, &session_key).await;
+ 
+     let mut first_msg_fallback: Option<String> = None;
+     let mut requested_cwd = session_cwd;
+@@ -923,9 +925,8 @@ async fn handle_socket(
+         session_id: session_id.clone(),
+         cwd: Some(session_cwd.display().to_string()),
+         model_provider: session_model_provider.clone(),
++        outbox_item: None,
+     };
+-    // Steering that arrived after a turn's last drain; run as the next turns.
+-    let mut queued_next = std::collections::VecDeque::<String>::new();
+     // How much of the persisted transcript this connection's history reflects.
+     // Read the generation before seeding so a write landing in between shows
+     // up as a changed generation on the next turn, which is the safe direction.
+@@ -1050,39 +1051,36 @@ async fn handle_socket(
+                                 return;
+                             }
+                         };
+-                        let mut next = Some(content);
+-                        while let Some(content) = next.take() {
+-                            let client_gone = process_chat_message(
+-                                &state,
+-                                &mut agent,
+-                                &mut sender,
+-                                &mut receiver,
+-                                &mut approval_event_rx,
+-                                &pending_approvals,
+-                                &mut ping_interval,
+-                                &ws_memory,
+-                                &mut persisted_watermark,
+-                                &content,
+-                                &session_key,
+-                                &session_id,
+-                                auth_subject.as_deref(),
+-                                &mut session_watch,
+-                                ChatTurnSpec {
+-                                    target: &turn_target,
+-                                    resume: None,
+-                                    queued_next: &mut queued_next,
+-                                },
+-                            )
+-                            .await;
+-                            if client_gone {
+-                                spawn_queued_ws_turns(&state, &turn_target, &mut queued_next);
+-                                return;
+-                            }
+-                            next = queued_next.pop_front();
++                        // Steers that miss the turn go to the session
++                        // outbox: each runs as a turn of its own later.
++                        let client_gone = process_chat_message(
++                            &state,
++                            &mut agent,
++                            &mut sender,
++                            &mut receiver,
++                            &mut approval_event_rx,
++                            &pending_approvals,
++                            &mut ping_interval,
++                            &ws_memory,
++                            &mut persisted_watermark,
++                            &content,
++                            &session_key,
++                            &session_id,
++                            auth_subject.as_deref(),
++                            &mut session_watch,
++                            ChatTurnSpec {
++                                target: &turn_target,
++                                resume: None,
++                            },
++                        )
++                        .await;
++                        if client_gone {
++                            return;
+                         }
+                     }
+                 }
+             } else if parsed["type"].as_str() == Some("attach") {
++                send_outbox_snapshot(&mut sender, &session_key).await;
+                 if !attach_running_turn(&state, &mut sender, &mut receiver, &mut ping_interval, &session_key, &turn_target).await {
+                     return;
+                 }
+@@ -1232,6 +1230,7 @@ async fn handle_socket(
+ 
+                 // ── attach: follow a turn another socket started ──
+                 if msg_type == "attach" {
++                    send_outbox_snapshot(&mut sender, &session_key).await;
+                     if !attach_running_turn(&state, &mut sender, &mut receiver, &mut ping_interval, &session_key, &turn_target).await {
+                         break;
+                     }
+@@ -1306,38 +1305,30 @@ async fn handle_socket(
+                     }
+                 };
+ 
+-                let mut client_gone = false;
+-                let mut next = Some(content);
+-                while let Some(content) = next.take() {
+-                    client_gone = process_chat_message(
+-                        &state,
+-                        &mut agent,
+-                        &mut sender,
+-                        &mut receiver,
+-                        &mut approval_event_rx,
+-                        &pending_approvals,
+-                        &mut ping_interval,
+-                        &ws_memory,
+-                        &mut persisted_watermark,
+-                        &content,
+-                        &session_key,
+-                        &session_id,
+-                        auth_subject.as_deref(),
+-                        &mut session_watch,
+-                        ChatTurnSpec {
+-                            target: &turn_target,
+-                            resume: None,
+-                            queued_next: &mut queued_next,
+-                        },
+-                    )
+-                    .await;
+-                    if client_gone {
+-                        break;
+-                    }
+-                    next = queued_next.pop_front();
+-                }
++                // Steers that miss the turn go to the session outbox: each
++                // runs as a turn of its own once the session is free.
++                let client_gone = process_chat_message(
++                    &state,
++                    &mut agent,
++                    &mut sender,
++                    &mut receiver,
++                    &mut approval_event_rx,
++                    &pending_approvals,
++                    &mut ping_interval,
++                    &ws_memory,
++                    &mut persisted_watermark,
++                    &content,
++                    &session_key,
++                    &session_id,
++                    auth_subject.as_deref(),
++                    &mut session_watch,
++                    ChatTurnSpec {
++                        target: &turn_target,
++                        resume: None,
++                    },
++                )
++                .await;
+                 if client_gone {
+-                    spawn_queued_ws_turns(&state, &turn_target, &mut queued_next);
+                     break;
+                 }
+             }
+@@ -1978,6 +1969,17 @@ where
+     }
+ }
+ 
++/// The session's `outbox` frame, when it has items or is paused (socket
++/// connect and `attach`). A failed send surfaces on the socket's next use.
++async fn send_outbox_snapshot<S>(sender: &mut S, session_key: &str)
++where
++    S: futures_util::Sink<Message> + Unpin,
++{
++    if let Some(frame) = crate::outbox_dispatch::outbox_frame_for_connect(session_key) {
++        let _ = sender.send(Message::Text(frame.to_string().into())).await;
++    }
++}
++
+ /// A frame from a socket attached to (or waiting for) a turn it did not
+ /// start: `message` steers it, `approval_response` / `ask_user_response`
+ /// answer it, anything else is refused. Returns false once the client is
+@@ -2012,18 +2014,15 @@ where
+                 });
+                 return sender.send(reply(err)).await.is_ok();
+             }
+-            match steer_ws_session(state, session_key, target, content) {
++            let delivery = steer_ws_session(state, session_key, target, content);
++            match delivery {
+                 SteerDelivery::Steered => true,
+                 SteerDelivery::Queued => {
+                     let queued = serde_json::json!({ "type": "steer_queued", "next_turn": true });
+                     sender.send(reply(queued)).await.is_ok()
+                 }
+-                SteerDelivery::Full => {
+-                    let err = serde_json::json!({
+-                        "type": "error",
+-                        "message": "Steering queue is full for the running turn",
+-                        "code": "STEERING_QUEUE_FULL"
+-                    });
++                SteerDelivery::Full | SteerDelivery::OutboxFull | SteerDelivery::Unavailable => {
++                    let err = steer_refusal(delivery_failure(&delivery));
+                     sender.send(reply(err)).await.is_ok()
+                 }
+             }
+@@ -2106,11 +2105,7 @@ where
+     let notice = match steer_ws_session(state, session_key, target, content) {
+         SteerDelivery::Steered => None,
+         SteerDelivery::Queued => Some(serde_json::json!({ "type": "steer_queued", "next_turn": true })),
+-        SteerDelivery::Full => Some(serde_json::json!({
+-            "type": "error",
+-            "message": "Steering queue is full for the running turn",
+-            "code": "STEERING_QUEUE_FULL"
+-        })),
++        failure => Some(steer_refusal(delivery_failure(&failure))),
+     };
+     if let Some(notice) = notice
+         && sender.send(Message::Text(notice.to_string().into())).await.is_err()
+@@ -2125,15 +2120,144 @@ where
+ pub(crate) enum SteerDelivery {
+     /// Into the running turn, or journaled for the killed turn that resumes.
+     Steered,
+-    /// No turn takes it any more: it runs as the session's next turn.
++    /// No turn takes it any more: queued in the session outbox
++    /// (`source: steer`), to run as a turn of its own.
+     Queued,
+     /// The running turn's steering queue is full; nothing was done.
+     Full,
++    /// No turn takes it and the session outbox is full; nothing was done.
++    OutboxFull,
++    /// No turn takes it and there is no session outbox (no session store,
++    /// or its database failed); nothing was done.
++    Unavailable,
++}
++
++/// `(code, message)` of a steer that went nowhere.
++fn delivery_failure(delivery: &SteerDelivery) -> (&'static str, &'static str) {
++    match delivery {
++        SteerDelivery::OutboxFull => (
++            "OUTBOX_FULL",
++            "The session outbox is full; the message was not queued",
++        ),
++        SteerDelivery::Unavailable => (
++            "OUTBOX_UNAVAILABLE",
++            "The session outbox is unavailable; the message was not queued",
++        ),
++        _ => (
++            "STEERING_QUEUE_FULL",
++            "Steering queue is full for the running turn",
++        ),
++    }
++}
++
++fn steer_refusal((code, message): (&str, &str)) -> serde_json::Value {
++    serde_json::json!({ "type": "error", "message": message, "code": code })
++}
++
++/// Why a steer that missed its turn did not reach the session outbox.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum SteerQueueError {
++    Full,
++    Unavailable,
++}
++
++impl From<SteerQueueError> for SteerDelivery {
++    fn from(error: SteerQueueError) -> Self {
++        match error {
++            SteerQueueError::Full => Self::OutboxFull,
++            SteerQueueError::Unavailable => Self::Unavailable,
++        }
++    }
++}
++
++/// A steer no turn takes any more (none runs, or it came after the running
++/// turn's last drain): queue it in the session outbox as `source: steer`.
++/// The dispatcher runs it as a turn of its own once the session is free,
++/// with the steered turn's target (agent, cwd, model). Publishes the
++/// changed outbox and kicks the dispatcher.
++pub(crate) fn queue_steer(
++    state: &AppState,
++    session_key: &str,
++    target: &WsTurnTarget,
++    content: &str,
++) -> Result<zeroclaw_infra::session_outbox::OutboxItem, SteerQueueError> {
++    let Some(store) = zeroclaw_infra::session_outbox::store() else {
++        ::zeroclaw_log::record!(
++            WARN,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject).with_attrs(
++                ::serde_json::json!({"session_key": session_key, "reason": "no_outbox"})
++            ),
++            "steer not queued: no session outbox"
++        );
++        return Err(SteerQueueError::Unavailable);
++    };
++    queue_steer_into(&state.event_tx, store, session_key, target, content)
++}
++
++fn queue_steer_into(
++    bus: &tokio::sync::broadcast::Sender<serde_json::Value>,
++    store: &zeroclaw_infra::session_outbox::OutboxStore,
++    session_key: &str,
++    target: &WsTurnTarget,
++    content: &str,
++) -> Result<zeroclaw_infra::session_outbox::OutboxItem, SteerQueueError> {
++    use zeroclaw_infra::session_outbox::{OutboxError, Source};
++    let stored = steer_item_target(target);
++    let now = chrono::Utc::now().timestamp();
++    match store.enqueue(
++        session_key,
++        content,
++        None,
++        Source::Steer,
++        stored.as_deref(),
++        now,
++    ) {
++        Ok(item) => {
++            ::zeroclaw_log::record!(
++                INFO,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Defer)
++                    .with_attrs(::serde_json::json!({
++                        "session_key": session_key,
++                        "item_id": item.id,
++                        "count": store.count(session_key).ok(),
++                    })),
++                "steer that missed its turn queued in the session outbox"
++            );
++            crate::outbox_dispatch::publish_outbox_from(bus, store, session_key);
++            zeroclaw_infra::session_outbox::kick(session_key);
++            Ok(item)
++        }
++        Err(OutboxError::Full) => {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
++                    .with_attrs(
++                        ::serde_json::json!({"session_key": session_key, "reason": "outbox_full"})
++                    ),
++                "steer not queued: session outbox is full"
++            );
++            Err(SteerQueueError::Full)
++        }
++        // Logged by the store.
++        Err(OutboxError::Db(_)) => Err(SteerQueueError::Unavailable),
++    }
++}
++
++/// The turn target a queued steer keeps: the steered turn's, minus its
++/// outbox item. None without an agent (a REST steer on a session with
++/// none): the session's agent at send time.
++fn steer_item_target(target: &WsTurnTarget) -> Option<String> {
++    if target.agent_alias.is_empty() {
++        return None;
++    }
++    let mut target = target.clone();
++    target.outbox_item = None;
++    serde_json::to_string(&target).ok()
+ }
+ 
+ /// Steer whatever turn the session runs, from any socket (or route). With
+-/// none taking it, the message becomes the session's next turn, run
+-/// server-side once the session is free.
++/// none taking it, the message goes to the session outbox ([`queue_steer`]):
++/// a turn of its own, run server-side once the session is free.
+ pub(crate) fn steer_ws_session(
+     state: &AppState,
+     session_key: &str,
+@@ -2154,40 +2278,11 @@ pub(crate) fn steer_ws_session(
+     match outcome {
+         SteerOutcome::Steered | SteerOutcome::Journaled => SteerDelivery::Steered,
+         SteerOutcome::Full => SteerDelivery::Full,
+-        SteerOutcome::NoTurn => {
+-            let mut queued = std::collections::VecDeque::from([content]);
+-            spawn_queued_ws_turns(state, target, &mut queued);
+-            SteerDelivery::Queued
+-        }
+-    }
+-}
+-
+-/// Run each queued message as its own server-side turn on the session, in
+-/// order, once the session is free (no socket needed; `attach` shows them).
+-fn spawn_queued_ws_turns(
+-    state: &AppState,
+-    target: &WsTurnTarget,
+-    queued: &mut std::collections::VecDeque<String>,
+-) {
+-    if queued.is_empty() {
+-        return;
++        SteerOutcome::NoTurn => match queue_steer(state, session_key, target, &content) {
++            Ok(_) => SteerDelivery::Queued,
++            Err(error) => error.into(),
++        },
+     }
+-    let messages: Vec<String> = queued.drain(..).collect();
+-    ::zeroclaw_log::record!(
+-        INFO,
+-        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Spawn).with_attrs(
+-            ::serde_json::json!({
+-                "session_id": target.session_id,
+-                "turns": messages.len(),
+-            })
+-        ),
+-        "queued steers run as server-side turns"
+-    );
+-    let state = state.clone();
+-    let target = target.clone();
+-    zeroclaw_spawn::spawn!(async move {
+-        run_headless_ws_turns(state, target, HeadlessWork::Queued(messages)).await;
+-    });
+ }
+ 
+ /// Resume the `/ws/chat` turns a killed daemon left behind (see
+@@ -2307,6 +2402,7 @@ pub(crate) async fn cancel_parked_turn(state: &AppState, id: &str) -> bool {
+     let Some((session_key, (pending, rows))) = cancelled else {
+         return false;
+     };
++    crate::outbox_dispatch::parked_turn_aborted(&session_key, &pending.turn_id, &pending.target);
+     if pending.origin == zeroclaw_infra::turn_journal::Origin::Ws {
+         CANCELLED_PARKS.lock().insert(pending.turn_id.clone());
+         if let Some(ref backend) = state.session_backend {
+@@ -2364,6 +2460,14 @@ fn abandon_ws_resume(
+     if let Some(journal) = zeroclaw_infra::turn_journal::store() {
+         let _ = journal.delete_turn(&pending.turn_id);
+     }
++    if let Some(item_id) = pending.target.get("outbox_item").and_then(|v| v.as_str()) {
++        crate::outbox_dispatch::turn_failed(
++            &pending.session_key,
++            item_id,
++            &pending.turn_id,
++            &format!("RESUME_FAILED: {reason}"),
++        );
++    }
+     if let Some(ref backend) = state.session_backend {
+         let _ = backend.set_session_state(&pending.session_key, "error", Some(&pending.turn_id));
+     }
+@@ -2384,8 +2488,8 @@ fn abandon_ws_resume(
+ enum HeadlessWork {
+     /// A killed turn to continue.
+     Resume(zeroclaw_infra::turn_journal::PendingResume),
+-    /// Steers that missed their turn, each run as a turn of its own.
+-    Queued(Vec<String>),
++    /// A session outbox item (`WsTurnTarget::outbox_item` names it).
++    Outbox(String),
+ }
+ 
+ /// An agent built for a session the way its socket would have.
+@@ -2502,17 +2606,23 @@ async fn build_headless_ws_agent(
+     })
+ }
+ 
+-/// Run server-side turns on a WS session: a resumed killed turn, or queued
+-/// steers. Waits for the session to be free like any socket, then runs each
+-/// turn through [`process_chat_message`] with no viewer; steers that miss a
+-/// headless turn run after it the same way.
++/// Run a server-side turn on a WS session: a resumed killed turn, or a
++/// session outbox item. Waits for the session to be free like any socket,
++/// then runs it through [`process_chat_message`] with no viewer; steers that
++/// miss it go to the session outbox like any turn's.
+ async fn run_headless_ws_turns(state: AppState, target: WsTurnTarget, work: HeadlessWork) {
+     let session_key = format!("{GW_SESSION_PREFIX}{}", target.session_id);
+-    let (mut queued_next, mut resume) = match work {
+-        HeadlessWork::Queued(messages) => (std::collections::VecDeque::from(messages), None),
++    // Only a fresh outbox run starts the item's turn here; a resume carries
++    // the item in its journaled target and reports through the turn's end.
++    let outbox_item = match work {
++        HeadlessWork::Outbox(_) => target.outbox_item.clone(),
++        _ => None,
++    };
++    let (content, resume) = match work {
++        HeadlessWork::Outbox(content) => (content, None),
+         HeadlessWork::Resume(pending) => {
+             match zeroclaw_runtime::agent::turn_journal::resume_input(&pending) {
+-                Some(content) => (std::collections::VecDeque::from([content]), Some(pending)),
++                Some(content) => (content, Some(pending)),
+                 None => {
+                     abandon_ws_resume(&state, &pending, "journal holds no user message");
+                     return;
+@@ -2521,6 +2631,10 @@ async fn run_headless_ws_turns(state: AppState, target: WsTurnTarget, work: Head
+         }
+     };
+     let failed = |reason: &str, resume: Option<&zeroclaw_infra::turn_journal::PendingResume>| {
++        if let Some(item_id) = outbox_item.as_deref() {
++            crate::outbox_dispatch::start_failed(&session_key, item_id, reason);
++            return;
++        }
+         match resume {
+             Some(pending) => abandon_ws_resume(&state, pending, reason),
+             None => ::zeroclaw_log::record!(
+@@ -2531,7 +2645,7 @@ async fn run_headless_ws_turns(state: AppState, target: WsTurnTarget, work: Head
+                         "session_key": session_key,
+                         "reason": reason,
+                     })),
+-                "queued steer dropped: its turn could not run"
++                "server-side turn could not run"
+             ),
+         }
+     };
+@@ -2573,29 +2687,30 @@ async fn run_headless_ws_turns(state: AppState, target: WsTurnTarget, work: Head
+     let mut no_client = futures_util::stream::pending::<Result<Message, axum::Error>>();
+     let mut no_ping: Option<tokio::time::Interval> = None;
+     let mut no_session: Option<crate::dashboard_session::SessionWatch> = None;
+-    while let Some(content) = queued_next.pop_front() {
+-        process_chat_message(
+-            &state,
+-            &mut headless.agent,
+-            &mut sink,
+-            &mut no_client,
+-            &mut headless.approval_event_rx,
+-            &headless.pending_approvals,
+-            &mut no_ping,
+-            &headless.ws_memory,
+-            &mut headless.watermark,
+-            &content,
+-            &session_key,
+-            &target.session_id,
+-            None,
+-            &mut no_session,
+-            ChatTurnSpec {
+-                target: &target,
+-                resume: resume.take(),
+-                queued_next: &mut queued_next,
+-            },
+-        )
+-        .await;
++    process_chat_message(
++        &state,
++        &mut headless.agent,
++        &mut sink,
++        &mut no_client,
++        &mut headless.approval_event_rx,
++        &headless.pending_approvals,
++        &mut no_ping,
++        &headless.ws_memory,
++        &mut headless.watermark,
++        &content,
++        &session_key,
++        &target.session_id,
++        None,
++        &mut no_session,
++        ChatTurnSpec {
++            target: &target,
++            resume,
++        },
++    )
++    .await;
++    // The item's turn is over (or never became one).
++    if let Some(item_id) = outbox_item.as_deref() {
++        crate::outbox_dispatch::ws_turn_returned(&session_key, item_id);
+     }
+ }
+ 
+@@ -3010,6 +3125,10 @@ pub(crate) struct WsTurnTarget {
+     cwd: Option<String>,
+     #[serde(default)]
+     model_provider: Option<String>,
++    /// The session outbox item this turn sends (journaled with the turn,
++    /// so its outcome still reaches the outbox after a park or restart).
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    outbox_item: Option<String>,
+ }
+ 
+ impl WsTurnTarget {
+@@ -3021,8 +3140,98 @@ impl WsTurnTarget {
+             session_id,
+             cwd: None,
+             model_provider: None,
++            outbox_item: None,
++        }
++    }
++
++    /// The model provider this target pins (`<type>.<alias>`), if any.
++    pub(crate) fn model_provider(&self) -> Option<&str> {
++        self.model_provider.as_deref()
++    }
++
++    pub(crate) fn agent_alias(&self) -> &str {
++        &self.agent_alias
++    }
++}
++
++/// The turn target an outbox item runs with: its own (a socket's agent,
++/// cwd, model; stored as `WsTurnTarget` JSON) or, without one, the
++/// session's agent with its own workspace and model.
++pub(crate) fn outbox_ws_target(
++    state: &AppState,
++    session_key: &str,
++    stored: Option<&str>,
++) -> Result<WsTurnTarget, String> {
++    let session_id = session_key
++        .strip_prefix(GW_SESSION_PREFIX)
++        .ok_or_else(|| "not a gateway session".to_string())?
++        .to_string();
++    let mut target = match stored {
++        Some(raw) => serde_json::from_str::<WsTurnTarget>(raw)
++            .map_err(|error| format!("unreadable target: {error}"))?,
++        None => {
++            let alias = state
++                .session_backend
++                .as_ref()
++                .and_then(|backend| backend.get_session_agent_alias(session_key).ok().flatten())
++                .filter(|alias| !alias.is_empty())
++                .ok_or_else(|| "no_agent".to_string())?;
++            WsTurnTarget::headless(alias, session_id.clone())
++        }
++    };
++    // The item's session wins over whatever the stored target says.
++    target.session_id = session_id;
++    target.outbox_item = None;
++    Ok(target)
++}
++
++/// Run one outbox item as a server-side turn on its WS session (headless:
++/// streamed to `attach` sockets, persisted and journaled like any turn).
++pub(crate) fn spawn_outbox_ws_turn(
++    state: &AppState,
++    mut target: WsTurnTarget,
++    item_id: &str,
++    content: String,
++) {
++    target.outbox_item = Some(item_id.to_string());
++    let state = state.clone();
++    zeroclaw_spawn::spawn!(async move {
++        run_headless_ws_turns(state, target, HeadlessWork::Outbox(content)).await;
++    });
++}
++
++/// A parked turn keeps the steers that missed its last drain: take them
++/// back out of the session outbox (unless already gone: edited away or
++/// deleted) and journal them for its resume.
++fn reclaim_missed_steers(state: &AppState, session_key: &str, item_ids: &[String]) {
++    if item_ids.is_empty() {
++        return;
++    }
++    let Some(store) = zeroclaw_infra::session_outbox::store() else {
++        return;
++    };
++    let mut reclaimed = 0usize;
++    for id in item_ids {
++        let Ok(Some(item)) = store.get(session_key, id) else {
++            continue;
++        };
++        if matches!(store.delete(session_key, id), Ok(true)) {
++            zeroclaw_infra::turn_journal::journal_steer_if_pending(session_key, &item.content);
++            reclaimed += 1;
+         }
+     }
++    ::zeroclaw_log::record!(
++        INFO,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Defer).with_attrs(
++            ::serde_json::json!({
++                "session_key": session_key,
++                "queued": item_ids.len(),
++                "reclaimed": reclaimed,
++            })
++        ),
++        "missed steers moved from the outbox to the parked turn"
++    );
++    crate::outbox_dispatch::publish_outbox(state, session_key);
+ }
+ 
+ /// How [`process_chat_message`] runs a turn beyond its message.
+@@ -3030,9 +3239,6 @@ struct ChatTurnSpec<'a> {
+     target: &'a WsTurnTarget,
+     /// The killed turn this run resumes; claimed once the turn is visible.
+     resume: Option<zeroclaw_infra::turn_journal::PendingResume>,
+-    /// Steering that arrived after the turn's last drain, in order; the
+-    /// caller runs each as the next turn.
+-    queued_next: &'a mut std::collections::VecDeque<String>,
+ }
+ 
+ /// Process a single chat message through the agent and send the response.
+@@ -3183,6 +3389,12 @@ where
+             &serde_json::json!({ "content": content }),
+         ),
+     };
++    // A turn an outbox item started (fresh, or resumed after a park/restart).
++    if let Some(item_id) = spec.target.outbox_item.as_deref() {
++        crate::outbox_dispatch::bind_turn(session_key, item_id, &turn_id);
++    }
++    // Outbox items of steers that missed this turn's last drain.
++    let mut missed_steers: Vec<String> = Vec::new();
+     // The journal is read: steering may reach the turn now.
+     turn_watch.open_inbox();
+ 
+@@ -3486,15 +3698,20 @@ where
+                                                 send_to_viewer!(Message::Text(err.to_string().into()));
+                                             }
+                                             Err(tokio::sync::mpsc::error::TrySendError::Closed(input)) => {
+-                                                // Past the turn's last drain: it runs as the
+-                                                // next turn instead of being refused.
+-                                                spec.queued_next.push_back(input.into_text());
+-                                                ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Defer).with_attrs(::serde_json::json!({"session_key": session_key, "trace_id": turn_id})), "steer after the turn's last drain queued as the next turn");
+-                                                let queued = serde_json::json!({
+-                                                    "type": "steer_queued",
+-                                                    "next_turn": true,
+-                                                });
+-                                                send_to_viewer!(Message::Text(queued.to_string().into()));
++                                                // Past the turn's last drain: it goes to the
++                                                // session outbox, a turn of its own later.
++                                                let frame = match queue_steer(state, session_key, spec.target, &input.into_text()) {
++                                                    Ok(item) => {
++                                                        ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Defer).with_attrs(::serde_json::json!({"session_key": session_key, "trace_id": turn_id, "item_id": item.id})), "steer after the turn's last drain queued in the outbox");
++                                                        missed_steers.push(item.id);
++                                                        serde_json::json!({
++                                                            "type": "steer_queued",
++                                                            "next_turn": true,
++                                                        })
++                                                    }
++                                                    Err(error) => steer_refusal(delivery_failure(&error.into())),
++                                                };
++                                                send_to_viewer!(Message::Text(frame.to_string().into()));
+                                             }
+                                         }
+                                     }
+@@ -3794,10 +4011,9 @@ where
+                 return client_gone;
+             };
+             // Steers that missed the turn's last drain wait with it (delivered
+-            // on resume) instead of running as a turn of their own now.
+-            for content in spec.queued_next.drain(..) {
+-                zeroclaw_infra::turn_journal::journal_steer_if_pending(session_key, &content);
+-            }
++            // on resume) instead of running as a turn of their own: back out
++            // of the outbox, into the journal.
++            reclaim_missed_steers(state, session_key, &missed_steers);
+             let frame =
+                 zeroclaw_infra::turn_journal::rate_limit_wait_frame(&turn_id, &info, pending.parks);
+             turn_watch.record(&frame);
+@@ -8692,4 +8908,68 @@ data: {\"type\":\"message_stop\"}\n\n",
+             "model_context_window is additive and omitted when unset"
+         );
+     }
++
++    #[test]
++    fn outbox_missed_steers_queue_one_item_each_in_order() {
++        use zeroclaw_infra::session_outbox::{OutboxStore, Source};
++        let store = OutboxStore::open_in_memory().unwrap();
++        let (bus, mut frames) = tokio::sync::broadcast::channel(16);
++        let key = "gw_steer-1";
++        let mut target = WsTurnTarget::headless("default".into(), "steer-1".into());
++        target.cwd = Some("/tmp/work".into());
++        // The steered turn was itself an outbox item: its steers are not.
++        target.outbox_item = Some("item-of-the-running-turn".into());
++        for content in ["one", "two", "three"] {
++            let item = queue_steer_into(&bus, &store, key, &target, content).unwrap();
++            assert_eq!(item.source, Source::Steer);
++            assert_eq!(item.send_at, None);
++            let frame = frames.try_recv().expect("outbox frame per queued steer");
++            assert_eq!(frame["type"], "outbox");
++            assert_eq!(frame["session_id"], "steer-1");
++            assert_eq!(
++                frame["items"].as_array().unwrap().last().unwrap()["source"],
++                "steer"
++            );
++        }
++        // Never joined: the dispatcher takes one item per turn, in order.
++        let mut sent = Vec::new();
++        while let Some(item) = store.take_next_due(key, i64::MAX).unwrap() {
++            let stored: WsTurnTarget =
++                serde_json::from_str(item.target.as_deref().unwrap()).unwrap();
++            assert_eq!(stored.agent_alias, "default");
++            assert_eq!(stored.cwd.as_deref(), Some("/tmp/work"));
++            assert_eq!(stored.outbox_item, None);
++            sent.push(item.content);
++        }
++        assert_eq!(sent, ["one", "two", "three"]);
++    }
++
++    #[test]
++    fn outbox_steer_without_agent_keeps_no_target_and_full_refuses() {
++        use zeroclaw_infra::session_outbox::{MAX_ITEMS_PER_SESSION, OutboxStore, Source};
++        let store = OutboxStore::open_in_memory().unwrap();
++        let (bus, _frames) = tokio::sync::broadcast::channel(4);
++        let key = "gw_steer-2";
++        let target = WsTurnTarget::headless(String::new(), "steer-2".into());
++        let item = queue_steer_into(&bus, &store, key, &target, "hi").unwrap();
++        // Runs with the session's agent at send time.
++        assert_eq!(item.target, None);
++        for n in 1..MAX_ITEMS_PER_SESSION {
++            store
++                .enqueue(key, &format!("m{n}"), None, Source::Queued, None, 1)
++                .unwrap();
++        }
++        assert_eq!(
++            queue_steer_into(&bus, &store, key, &target, "too many"),
++            Err(SteerQueueError::Full)
++        );
++        assert_eq!(
++            SteerDelivery::from(SteerQueueError::Full),
++            SteerDelivery::OutboxFull
++        );
++        assert_eq!(
++            delivery_failure(&SteerDelivery::OutboxFull).0,
++            "OUTBOX_FULL"
++        );
++    }
+ }
+diff --git a/crates/zeroclaw-gateway/src/ws_channel.rs b/crates/zeroclaw-gateway/src/ws_channel.rs
+index 22d88b9..50b8336 100644
+--- a/crates/zeroclaw-gateway/src/ws_channel.rs
++++ b/crates/zeroclaw-gateway/src/ws_channel.rs
+@@ -165,6 +165,56 @@ fn api_target(state: &AppState, session_key: &str) -> Option<ChannelTarget> {
+     })
+ }
+ 
++/// A channel session the REST API can write into (recorded room/sender,
++/// an enabled agent owns its channel).
++pub(crate) fn is_routable(state: &AppState, session_key: &str) -> bool {
++    api_target(state, session_key).is_some()
++}
++
++/// Why an outbox item could not be injected into its channel conversation.
++pub(crate) enum OutboxInjectError {
++    /// Worth retrying later (channels not running yet, inbound queue full).
++    Transient(&'static str),
++    /// Will not work without a change (no routing, no owning agent).
++    Permanent(&'static str),
++}
++
++/// Send an outbox item into its channel conversation as a web message
++/// (replies go to the web only), with a message id the outbox recognizes
++/// in [`start_turn`]. Returns the message id.
++pub(crate) fn outbox_inject(
++    state: &AppState,
++    session_key: &str,
++    message_id: &str,
++    content: &str,
++) -> Result<String, OutboxInjectError> {
++    let target = api_target(state, session_key)
++        .ok_or(OutboxInjectError::Permanent("CHANNEL_SESSION_UNROUTABLE"))?;
++    cross_channel::inject_as(&target.route(), content, message_id).map_err(|error| {
++        let code = inject_error_code(&error);
++        match error {
++            InjectError::Unroutable => OutboxInjectError::Permanent(code),
++            InjectError::ChannelsNotRunning | InjectError::Busy => {
++                OutboxInjectError::Transient(code)
++            }
++        }
++    })
++}
++
++/// The agent owning a channel session's channel (for its model provider).
++pub(crate) fn session_agent(state: &AppState, session_key: &str) -> Option<String> {
++    let meta = state
++        .session_backend
++        .as_deref()?
++        .get_session_metadata(session_key)?;
++    let channel_id = meta.channel_id?;
++    state
++        .config
++        .read()
++        .agent_for_channel(&channel_id)
++        .map(str::to_string)
++}
++
+ fn inject_error_code(error: &InjectError) -> &'static str {
+     match error {
+         InjectError::Unroutable => "CHANNEL_SESSION_UNROUTABLE",
+@@ -240,7 +290,7 @@ pub(crate) fn api_steer(
+     })
+ }
+ 
+-fn publish_notice(session_key: &str, frame: Value) {
++pub(crate) fn publish_notice(session_key: &str, frame: Value) {
+     let mut notices = NOTICES.lock();
+     if let Some(tx) = notices.get(session_key) {
+         if tx.send(frame).is_err() {
+@@ -316,6 +366,10 @@ fn start_turn(start: ChannelTurnStart) -> Arc<GatewayTurnSink> {
+         text: Mutex::new(String::new()),
+         ask: start.web.then(|| ask_channel(weak.clone(), approvals)),
+     });
++    // A turn an outbox item started (its own, or resumed after a restart).
++    if let Some(item_id) = crate::outbox_dispatch::item_of_message(&start.message_id) {
++        crate::outbox_dispatch::bind_turn(&start.session_key, item_id, &start.turn_id);
++    }
+     let _ = STARTS.send(start.session_key.clone());
+     ::zeroclaw_log::record!(
+         INFO,
+@@ -466,6 +520,8 @@ impl ChannelTurnSink for GatewayTurnSink {
+             })
+         };
+         self.record(&frame);
++        // Outbox items never get here: the orchestrator never offers an
++        // `OUTBOX_MESSAGE_ID_PREFIX` message as steering (one turn each).
+         ::zeroclaw_log::record!(
+             DEBUG,
+             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+@@ -598,6 +654,12 @@ impl ChannelSocket<'_> {
+         let config = self.state.config.read().clone();
+         let mut ping = crate::ws::websocket_ping_interval(&config);
+         drop(config);
++        // Items waiting (or a paused outbox): the client sees them right away.
++        if let Some(frame) = crate::outbox_dispatch::outbox_frame_for_connect(&key)
++            && !send_json(sender, &frame).await
++        {
++            return;
++        }
+         let mut follow: Option<Attached> = None;
+         if !self.follow(sender, &mut follow, false).await {
+             return;
+@@ -758,6 +820,11 @@ impl ChannelSocket<'_> {
+             }
+             Some("attach") => {
+                 *follow = None;
++                if let Some(frame) = crate::outbox_dispatch::outbox_frame_for_connect(key)
++                    && !send_json(sender, &frame).await
++                {
++                    return false;
++                }
+                 self.follow(sender, follow, true).await
+             }
+             Some("abort") => {
+@@ -980,6 +1047,7 @@ mod tests {
+             session_key: key.to_string(),
+             turn_id: format!("turn-{key}"),
+             web,
++            message_id: format!("zcweb-{key}"),
+             attempt: 0,
+             channel_id: "whatsapp.default".into(),
+             cancel: cancel.clone(),
+diff --git a/crates/zeroclaw-gateway/src/ws_turn_watch.rs b/crates/zeroclaw-gateway/src/ws_turn_watch.rs
+index 4d7ac5c..7a7cfab 100644
+--- a/crates/zeroclaw-gateway/src/ws_turn_watch.rs
++++ b/crates/zeroclaw-gateway/src/ws_turn_watch.rs
+@@ -47,6 +47,9 @@ struct Inner {
+     frames: Vec<serde_json::Value>,
+     watchers: Vec<mpsc::UnboundedSender<serde_json::Value>>,
+     ended: bool,
++    /// The last terminal frame (`done`, `error`, `aborted`,
++    /// `rate_limit_wait`), reported when the turn ends.
++    terminal: Option<serde_json::Value>,
+ }
+ 
+ struct TurnWatch {
+@@ -102,6 +105,9 @@ impl TurnRecorder {
+     pub fn record(&self, frame: &serde_json::Value) {
+         let mut inner = self.0.inner.lock();
+         inner.watchers.retain(|w| w.send(frame.clone()).is_ok());
++        if crate::outbox_dispatch::is_terminal_frame(frame) {
++            inner.terminal = Some(frame.clone());
++        }
+         // Streamed text arrives in many tiny deltas: keep one frame per run.
+         let kind = frame["type"].as_str();
+         if matches!(kind, Some("chunk" | "thinking"))
+@@ -127,11 +133,17 @@ impl Drop for TurnRecorder {
+                 registry.remove(&self.0.session_key);
+             }
+         }
+-        let mut inner = self.0.inner.lock();
+-        inner.ended = true;
+-        // Closing the senders ends every watcher after the frames it has queued.
+-        inner.watchers.clear();
+-        inner.frames.clear();
++        let terminal = {
++            let mut inner = self.0.inner.lock();
++            inner.ended = true;
++            // Closing the senders ends every watcher after the frames it has queued.
++            inner.watchers.clear();
++            inner.frames.clear();
++            inner.terminal.take()
++        };
++        // Every WS and channel turn ends here: the outbox learns how, and
++        // may send the session's next item.
++        crate::outbox_dispatch::turn_ended(&self.0.session_key, &self.0.turn_id, terminal.as_ref());
+     }
+ }
+ 
+diff --git a/crates/zeroclaw-infra/Cargo.toml b/crates/zeroclaw-infra/Cargo.toml
+index 25f711f..afba96d 100644
+--- a/crates/zeroclaw-infra/Cargo.toml
++++ b/crates/zeroclaw-infra/Cargo.toml
+@@ -20,6 +20,7 @@ rusqlite = { version = "0.40", features = ["bundled", "fallible_uint"] }
+ serde = { version = "1.0", default-features = false, features = ["derive"] }
+ serde_json = { version = "1.0", default-features = false, features = ["std"] }
+ tempfile = "3.26"
++uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
+ sha2 = "0.10"
+ tokio = { version = "1.50", default-features = false, features = ["sync", "time"] }
+ url = "2.5"
+diff --git a/crates/zeroclaw-infra/src/lib.rs b/crates/zeroclaw-infra/src/lib.rs
+index d3b859f..0bc5677 100644
+--- a/crates/zeroclaw-infra/src/lib.rs
++++ b/crates/zeroclaw-infra/src/lib.rs
+@@ -7,6 +7,7 @@ pub mod debounce;
+ pub mod net_guard;
+ pub mod rate_limits;
+ pub mod session_backend;
++pub mod session_outbox;
+ pub mod session_queue;
+ pub mod session_sqlite;
+ pub mod session_store;
+diff --git a/crates/zeroclaw-infra/src/session_outbox.rs b/crates/zeroclaw-infra/src/session_outbox.rs
+new file mode 100644
+index 0000000..e3a37ef
+--- /dev/null
++++ b/crates/zeroclaw-infra/src/session_outbox.rs
+@@ -0,0 +1,1032 @@
++//! Durable per-session outbox: messages queued or scheduled for a session,
++//! each sent later as a turn of its own (never joined) once the session is
++//! free. The gateway's dispatcher decides when; this module only stores.
++//!
++//! Lives in the session store's `sessions.db` next to `turn_journal`, on its
++//! own connection. Dispatch order is `coalesce(send_at, created_at)`, then
++//! `seq`; an item is due once `send_at` is unset or reached. A session's
++//! outbox can be paused (a turn it started failed or was aborted): nothing
++//! is taken until it is unpaused.
++//!
++//! Session deletes: removing a session's `session_metadata` row (explicit
++//! delete, owned/authorized delete, TTL cleanup) deletes its outbox and
++//! pause state through the [`CASCADE`] trigger. Outboxes of sessions without
++//! a metadata row are cleaned by [`delete_session_on`] / [`purge_orphans_on`],
++//! called from the SQLite session backend.
++
++use parking_lot::Mutex;
++use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
++use std::path::{Path, PathBuf};
++use std::sync::OnceLock;
++
++/// Most items one session's outbox holds.
++pub const MAX_ITEMS_PER_SESSION: usize = 100;
++
++const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
++
++/// The outbox tables. Idempotent; also run by the session backend's schema
++/// setup so the cascade exists whichever opens the file first.
++pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS session_outbox (
++    id          TEXT PRIMARY KEY,
++    session_key TEXT NOT NULL,
++    content     TEXT NOT NULL,
++    send_at     INTEGER,
++    source      TEXT NOT NULL,
++    target      TEXT,
++    created_at  INTEGER NOT NULL,
++    seq         INTEGER NOT NULL
++);
++CREATE INDEX IF NOT EXISTS idx_session_outbox_session ON session_outbox(session_key, seq);
++CREATE INDEX IF NOT EXISTS idx_session_outbox_send_at ON session_outbox(send_at);
++CREATE TABLE IF NOT EXISTS session_outbox_state (
++    session_key  TEXT PRIMARY KEY,
++    paused_error TEXT NOT NULL,
++    paused_at    INTEGER NOT NULL
++);";
++
++/// Deleting a session (its metadata row) deletes its outbox. Needs
++/// `session_metadata`, which the session backend creates.
++pub const CASCADE: &str = "CREATE TRIGGER IF NOT EXISTS session_outbox_cascade
++AFTER DELETE ON session_metadata BEGIN
++    DELETE FROM session_outbox WHERE session_key = OLD.session_key;
++    DELETE FROM session_outbox_state WHERE session_key = OLD.session_key;
++END;";
++
++/// Run [`SCHEMA`] and, when `session_metadata` exists, [`CASCADE`].
++pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
++    conn.execute_batch(SCHEMA)?;
++    let has_metadata: i64 = conn.query_row(
++        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'session_metadata'",
++        [],
++        |row| row.get(0),
++    )?;
++    if has_metadata > 0 {
++        conn.execute_batch(CASCADE)?;
++    }
++    Ok(())
++}
++
++/// Drop one session's outbox and pause state on an existing connection
++/// (session backend delete path for sessions without a metadata row).
++/// Returns the number of items removed.
++pub fn delete_session_on(conn: &Connection, session_key: &str) -> rusqlite::Result<usize> {
++    let items = conn.execute(
++        "DELETE FROM session_outbox WHERE session_key = ?1",
++        params![session_key],
++    )?;
++    conn.execute(
++        "DELETE FROM session_outbox_state WHERE session_key = ?1",
++        params![session_key],
++    )?;
++    Ok(items)
++}
++
++/// TTL cleanup for outboxes whose session has no metadata row: drop items
++/// created and due before `cutoff` (unix secs) and pauses older than it.
++/// Returns the number of items removed.
++pub fn purge_orphans_on(conn: &Connection, cutoff: i64) -> rusqlite::Result<usize> {
++    let items = conn.execute(
++        "DELETE FROM session_outbox
++         WHERE session_key NOT IN (SELECT session_key FROM session_metadata)
++           AND created_at < ?1 AND COALESCE(send_at, 0) < ?1",
++        params![cutoff],
++    )?;
++    conn.execute(
++        "DELETE FROM session_outbox_state
++         WHERE session_key NOT IN (SELECT session_key FROM session_metadata)
++           AND session_key NOT IN (SELECT session_key FROM session_outbox)
++           AND paused_at < ?1",
++        params![cutoff],
++    )?;
++    Ok(items)
++}
++
++/// Where an item came from.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum Source {
++    /// Queued by a client to run when the session is free.
++    Queued,
++    /// Scheduled for a time.
++    Scheduled,
++    /// A steer that missed its running turn (after its last drain).
++    Steer,
++}
++
++impl Source {
++    pub fn as_str(self) -> &'static str {
++        match self {
++            Self::Queued => "queued",
++            Self::Scheduled => "scheduled",
++            Self::Steer => "steer",
++        }
++    }
++
++    pub fn parse(raw: &str) -> Option<Self> {
++        match raw {
++            "queued" => Some(Self::Queued),
++            "scheduled" => Some(Self::Scheduled),
++            "steer" => Some(Self::Steer),
++            _ => None,
++        }
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct OutboxItem {
++    /// UUID v4.
++    pub id: String,
++    pub session_key: String,
++    pub content: String,
++    /// Unix seconds; `None` = send when the session is free.
++    pub send_at: Option<i64>,
++    pub source: Source,
++    /// Opaque turn target (gateway: the socket's agent/cwd/model), if any.
++    pub target: Option<String>,
++    /// Unix seconds.
++    pub created_at: i64,
++    pub seq: i64,
++}
++
++impl OutboxItem {
++    pub fn is_due(&self, now: i64) -> bool {
++        self.send_at.is_none_or(|at| at <= now)
++    }
++}
++
++/// Why a session's outbox sends nothing.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Pause {
++    pub error: String,
++    /// Unix seconds.
++    pub paused_at: i64,
++}
++
++/// One session's outbox at a glance (for listing and the dispatcher).
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct SessionSummary {
++    pub session_key: String,
++    pub paused: bool,
++    pub paused_error: Option<String>,
++    pub paused_at: Option<i64>,
++    pub count: usize,
++    /// `send_at` of the session's front item (dispatch order); `None` when
++    /// the front item waits only for the session to be free, or no items.
++    pub next_send_at: Option<i64>,
++}
++
++#[derive(Debug)]
++pub enum OutboxError {
++    /// The session holds [`MAX_ITEMS_PER_SESSION`] items already.
++    Full,
++    Db(rusqlite::Error),
++}
++
++impl std::fmt::Display for OutboxError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::Full => write!(f, "session outbox is full ({MAX_ITEMS_PER_SESSION} items)"),
++            Self::Db(error) => write!(f, "session outbox database error: {error}"),
++        }
++    }
++}
++
++impl std::error::Error for OutboxError {
++    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
++        match self {
++            Self::Full => None,
++            Self::Db(error) => Some(error),
++        }
++    }
++}
++
++impl From<rusqlite::Error> for OutboxError {
++    fn from(error: rusqlite::Error) -> Self {
++        Self::Db(error)
++    }
++}
++
++pub type OutboxResult<T> = Result<T, OutboxError>;
++
++/// Fields of an update; `None` leaves a field as it is.
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub struct ItemUpdate {
++    pub content: Option<String>,
++    /// `Some(None)`: clear the time, send when the session is free.
++    pub send_at: Option<Option<i64>>,
++}
++
++const ORDER: &str = "ORDER BY COALESCE(send_at, created_at), seq";
++const COLUMNS: &str = "id, session_key, content, send_at, source, target, created_at, seq";
++
++fn item_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxItem> {
++    let source: String = row.get(4)?;
++    Ok(OutboxItem {
++        id: row.get(0)?,
++        session_key: row.get(1)?,
++        content: row.get(2)?,
++        send_at: row.get(3)?,
++        source: Source::parse(&source).unwrap_or(Source::Queued),
++        target: row.get(5)?,
++        created_at: row.get(6)?,
++        seq: row.get(7)?,
++    })
++}
++
++macro_rules! outbox_log {
++    ($level:ident, $action:ident, $attrs:expr, $msg:expr) => {
++        ::zeroclaw_log::record!(
++            $level,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::$action)
++                .with_attrs($attrs),
++            $msg
++        )
++    };
++}
++
++/// Pass a result through, warning with context when it failed.
++fn logged<T>(
++    op: &'static str,
++    session_key: Option<&str>,
++    result: OutboxResult<T>,
++) -> OutboxResult<T> {
++    if let Err(OutboxError::Db(error)) = &result {
++        ::zeroclaw_log::record!(
++            WARN,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
++                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                .with_attrs(::serde_json::json!({
++                    "op": op,
++                    "session_key": session_key,
++                    "error": error.to_string(),
++                })),
++            "session outbox: operation failed"
++        );
++    }
++    result
++}
++
++/// The outbox tables, on their own connection to the session store.
++pub struct OutboxStore {
++    conn: Mutex<Connection>,
++}
++
++impl OutboxStore {
++    pub fn open(db_path: &Path) -> rusqlite::Result<Self> {
++        Self::init(Connection::open(db_path)?)
++    }
++
++    pub fn open_in_memory() -> rusqlite::Result<Self> {
++        Self::init(Connection::open_in_memory()?)
++    }
++
++    fn init(conn: Connection) -> rusqlite::Result<Self> {
++        conn.busy_timeout(BUSY_TIMEOUT)?;
++        let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
++        ensure_schema(&conn)?;
++        Ok(Self {
++            conn: Mutex::new(conn),
++        })
++    }
++
++    #[cfg(test)]
++    fn execute_batch(&self, sql: &str) -> rusqlite::Result<()> {
++        self.conn.lock().execute_batch(sql)
++    }
++
++    /// Append an item (new UUID) to the session's outbox.
++    pub fn enqueue(
++        &self,
++        session_key: &str,
++        content: &str,
++        send_at: Option<i64>,
++        source: Source,
++        target: Option<&str>,
++        now: i64,
++    ) -> OutboxResult<OutboxItem> {
++        let result = (|| {
++            let mut conn = self.conn.lock();
++            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
++            let count: i64 = tx.query_row(
++                "SELECT COUNT(*) FROM session_outbox WHERE session_key = ?1",
++                params![session_key],
++                |row| row.get(0),
++            )?;
++            if count as usize >= MAX_ITEMS_PER_SESSION {
++                return Err(OutboxError::Full);
++            }
++            let seq: i64 = tx.query_row(
++                "SELECT COALESCE(MAX(seq), 0) + 1 FROM session_outbox",
++                [],
++                |row| row.get(0),
++            )?;
++            let id = uuid::Uuid::new_v4().to_string();
++            tx.execute(
++                "INSERT INTO session_outbox (id, session_key, content, send_at, source, target, created_at, seq)
++                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
++                params![id, session_key, content, send_at, source.as_str(), target, now, seq],
++            )?;
++            tx.commit()?;
++            Ok((
++                OutboxItem {
++                    id,
++                    session_key: session_key.to_string(),
++                    content: content.to_string(),
++                    send_at,
++                    source,
++                    target: target.map(str::to_string),
++                    created_at: now,
++                    seq,
++                },
++                count as usize + 1,
++            ))
++        })();
++        match &result {
++            Ok((item, count)) => outbox_log!(
++                INFO,
++                Write,
++                ::serde_json::json!({
++                    "session_key": session_key,
++                    "item_id": item.id,
++                    "source": source.as_str(),
++                    "send_at": send_at,
++                    "count": count,
++                }),
++                "session outbox: item enqueued"
++            ),
++            Err(OutboxError::Full) => outbox_log!(
++                WARN,
++                Reject,
++                ::serde_json::json!({
++                    "session_key": session_key,
++                    "cap": MAX_ITEMS_PER_SESSION,
++                }),
++                "session outbox: full, item rejected"
++            ),
++            Err(OutboxError::Db(_)) => {}
++        }
++        logged("enqueue", Some(session_key), result.map(|(item, _)| item))
++    }
++
++    /// The session's items in dispatch order.
++    pub fn list(&self, session_key: &str) -> OutboxResult<Vec<OutboxItem>> {
++        let result = (|| {
++            let conn = self.conn.lock();
++            let mut stmt = conn.prepare(&format!(
++                "SELECT {COLUMNS} FROM session_outbox WHERE session_key = ?1 {ORDER}"
++            ))?;
++            let rows = stmt.query_map(params![session_key], item_from_row)?;
++            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
++        })();
++        logged("list", Some(session_key), result)
++    }
++
++    pub fn get(&self, session_key: &str, id: &str) -> OutboxResult<Option<OutboxItem>> {
++        let result = Self::get_on(&self.conn.lock(), session_key, id).map_err(Into::into);
++        logged("get", Some(session_key), result)
++    }
++
++    fn get_on(
++        conn: &Connection,
++        session_key: &str,
++        id: &str,
++    ) -> rusqlite::Result<Option<OutboxItem>> {
++        conn.query_row(
++            &format!("SELECT {COLUMNS} FROM session_outbox WHERE session_key = ?1 AND id = ?2"),
++            params![session_key, id],
++            item_from_row,
++        )
++        .optional()
++    }
++
++    /// Change an item; `None` when the session has no such item. Setting a
++    /// time makes a queued item scheduled, clearing it makes it queued
++    /// (steers stay steers).
++    pub fn update(
++        &self,
++        session_key: &str,
++        id: &str,
++        update: &ItemUpdate,
++    ) -> OutboxResult<Option<OutboxItem>> {
++        let result = (|| {
++            let mut conn = self.conn.lock();
++            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
++            if let Some(content) = &update.content {
++                tx.execute(
++                    "UPDATE session_outbox SET content = ?1 WHERE session_key = ?2 AND id = ?3",
++                    params![content, session_key, id],
++                )?;
++            }
++            if let Some(send_at) = update.send_at {
++                tx.execute(
++                    "UPDATE session_outbox SET send_at = ?1,
++                        source = CASE WHEN source = 'steer' THEN source
++                                      WHEN ?1 IS NULL THEN 'queued' ELSE 'scheduled' END
++                     WHERE session_key = ?2 AND id = ?3",
++                    params![send_at, session_key, id],
++                )?;
++            }
++            let item = Self::get_on(&tx, session_key, id)?;
++            tx.commit()?;
++            Ok(item)
++        })();
++        if let Ok(item) = &result {
++            outbox_log!(
++                DEBUG,
++                Write,
++                ::serde_json::json!({
++                    "session_key": session_key,
++                    "item_id": id,
++                    "found": item.is_some(),
++                    "content_changed": update.content.is_some(),
++                    "send_at": item.as_ref().and_then(|item| item.send_at),
++                }),
++                "session outbox: item updated"
++            );
++        }
++        logged("update", Some(session_key), result)
++    }
++
++    /// Remove an item; false when the session has no such item.
++    pub fn delete(&self, session_key: &str, id: &str) -> OutboxResult<bool> {
++        let result = self
++            .conn
++            .lock()
++            .execute(
++                "DELETE FROM session_outbox WHERE session_key = ?1 AND id = ?2",
++                params![session_key, id],
++            )
++            .map(|rows| rows > 0)
++            .map_err(Into::into);
++        if let Ok(deleted) = &result {
++            outbox_log!(
++                INFO,
++                Delete,
++                ::serde_json::json!({
++                    "session_key": session_key,
++                    "item_id": id,
++                    "found": deleted,
++                }),
++                "session outbox: item deleted"
++            );
++        }
++        logged("delete", Some(session_key), result)
++    }
++
++    /// Drop the session's whole outbox and pause state; returns the number
++    /// of items removed.
++    pub fn delete_session(&self, session_key: &str) -> OutboxResult<usize> {
++        let result = delete_session_on(&self.conn.lock(), session_key).map_err(Into::into);
++        if let Ok(items) = &result {
++            outbox_log!(
++                INFO,
++                Delete,
++                ::serde_json::json!({"session_key": session_key, "items": items}),
++                "session outbox: session outbox deleted"
++            );
++        }
++        logged("delete_session", Some(session_key), result)
++    }
++
++    /// Atomically remove and return the session's front item when it is
++    /// due and the session is not paused. One item per call, never more.
++    pub fn take_next_due(&self, session_key: &str, now: i64) -> OutboxResult<Option<OutboxItem>> {
++        let result = (|| {
++            let mut conn = self.conn.lock();
++            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
++            let paused: bool = tx.query_row(
++                "SELECT COUNT(*) > 0 FROM session_outbox_state WHERE session_key = ?1",
++                params![session_key],
++                |row| row.get(0),
++            )?;
++            if paused {
++                return Ok(Err("paused"));
++            }
++            let front = tx
++                .query_row(
++                    &format!(
++                        "SELECT {COLUMNS} FROM session_outbox WHERE session_key = ?1 {ORDER} LIMIT 1"
++                    ),
++                    params![session_key],
++                    item_from_row,
++                )
++                .optional()?;
++            let Some(item) = front else {
++                return Ok(Err("empty"));
++            };
++            if !item.is_due(now) {
++                return Ok(Err("not_due"));
++            }
++            tx.execute("DELETE FROM session_outbox WHERE id = ?1", params![item.id])?;
++            tx.commit()?;
++            Ok(Ok(item))
++        })();
++        let result = match result {
++            Ok(Ok(item)) => {
++                outbox_log!(
++                    DEBUG,
++                    Dispatch,
++                    ::serde_json::json!({
++                        "session_key": session_key,
++                        "item_id": item.id,
++                        "source": item.source.as_str(),
++                    }),
++                    "session outbox: took due item"
++                );
++                Ok(Some(item))
++            }
++            Ok(Err(reason)) => {
++                outbox_log!(
++                    DEBUG,
++                    Skip,
++                    ::serde_json::json!({"session_key": session_key, "reason": reason}),
++                    "session outbox: nothing due"
++                );
++                Ok(None)
++            }
++            Err(error) => Err(error),
++        };
++        logged("take_next_due", Some(session_key), result)
++    }
++
++    /// Put a taken item back exactly as it was (same id, seq, created_at,
++    /// so the same place in line), when its turn could not start. Ignores
++    /// the cap: it held its slot a moment ago. Already there: no-op.
++    pub fn requeue(&self, item: &OutboxItem) -> OutboxResult<()> {
++        let result = self
++            .conn
++            .lock()
++            .execute(
++                "INSERT OR IGNORE INTO session_outbox (id, session_key, content, send_at, source, target, created_at, seq)
++                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
++                params![
++                    item.id,
++                    item.session_key,
++                    item.content,
++                    item.send_at,
++                    item.source.as_str(),
++                    item.target,
++                    item.created_at,
++                    item.seq
++                ],
++            )
++            .map(|_| ())
++            .map_err(Into::into);
++        if result.is_ok() {
++            outbox_log!(
++                INFO,
++                Write,
++                ::serde_json::json!({"session_key": item.session_key, "item_id": item.id}),
++                "session outbox: item requeued"
++            );
++        }
++        logged("requeue", Some(&item.session_key), result)
++    }
++
++    /// Items left in the session's outbox.
++    pub fn count(&self, session_key: &str) -> OutboxResult<usize> {
++        let result = self
++            .conn
++            .lock()
++            .query_row(
++                "SELECT COUNT(*) FROM session_outbox WHERE session_key = ?1",
++                params![session_key],
++                |row| row.get::<_, i64>(0),
++            )
++            .map(|count| count as usize)
++            .map_err(Into::into);
++        logged("count", Some(session_key), result)
++    }
++
++    /// Earliest `send_at` after `now` across unpaused sessions: when the
++    /// dispatcher must look again. Future items always sort after due ones,
++    /// so this is the next time a front item becomes due.
++    pub fn next_wake(&self, now: i64) -> OutboxResult<Option<i64>> {
++        let result = self
++            .conn
++            .lock()
++            .query_row(
++                "SELECT MIN(send_at) FROM session_outbox
++                 WHERE send_at > ?1
++                   AND session_key NOT IN (SELECT session_key FROM session_outbox_state)",
++                params![now],
++                |row| row.get(0),
++            )
++            .map_err(Into::into);
++        logged("next_wake", None, result)
++    }
++
++    pub fn pause(&self, session_key: &str, error: &str, now: i64) -> OutboxResult<()> {
++        let result = self
++            .conn
++            .lock()
++            .execute(
++                "INSERT INTO session_outbox_state (session_key, paused_error, paused_at) VALUES (?1, ?2, ?3)
++                 ON CONFLICT(session_key) DO UPDATE SET paused_error = excluded.paused_error, paused_at = excluded.paused_at",
++                params![session_key, error, now],
++            )
++            .map(|_| ())
++            .map_err(Into::into);
++        if result.is_ok() {
++            // The error is a turn failure summary, not message content.
++            outbox_log!(
++                INFO,
++                Defer,
++                ::serde_json::json!({"session_key": session_key, "error": error}),
++                "session outbox: paused"
++            );
++        }
++        logged("pause", Some(session_key), result)
++    }
++
++    /// Clear the pause; false when it was not paused.
++    pub fn unpause(&self, session_key: &str) -> OutboxResult<bool> {
++        let result = self
++            .conn
++            .lock()
++            .execute(
++                "DELETE FROM session_outbox_state WHERE session_key = ?1",
++                params![session_key],
++            )
++            .map(|rows| rows > 0)
++            .map_err(Into::into);
++        if let Ok(was_paused) = &result {
++            outbox_log!(
++                INFO,
++                Resolve,
++                ::serde_json::json!({"session_key": session_key, "was_paused": was_paused}),
++                "session outbox: unpaused"
++            );
++        }
++        logged("unpause", Some(session_key), result)
++    }
++
++    pub fn pause_state(&self, session_key: &str) -> OutboxResult<Option<Pause>> {
++        let result = self
++            .conn
++            .lock()
++            .query_row(
++                "SELECT paused_error, paused_at FROM session_outbox_state WHERE session_key = ?1",
++                params![session_key],
++                |row| {
++                    Ok(Pause {
++                        error: row.get(0)?,
++                        paused_at: row.get(1)?,
++                    })
++                },
++            )
++            .optional()
++            .map_err(Into::into);
++        logged("pause_state", Some(session_key), result)
++    }
++
++    /// Every session with items or a pause, by session key.
++    pub fn sessions_with_outbox(&self) -> OutboxResult<Vec<SessionSummary>> {
++        let result = (|| {
++            let conn = self.conn.lock();
++            let mut stmt = conn.prepare(
++                "SELECT k.session_key, s.paused_error, s.paused_at,
++                        (SELECT COUNT(*) FROM session_outbox o WHERE o.session_key = k.session_key),
++                        (SELECT o.send_at FROM session_outbox o WHERE o.session_key = k.session_key
++                         ORDER BY COALESCE(o.send_at, o.created_at), o.seq LIMIT 1)
++                 FROM (SELECT session_key FROM session_outbox
++                       UNION SELECT session_key FROM session_outbox_state) k
++                 LEFT JOIN session_outbox_state s ON s.session_key = k.session_key
++                 ORDER BY k.session_key",
++            )?;
++            let rows = stmt.query_map([], |row| {
++                let paused_error: Option<String> = row.get(1)?;
++                let count: i64 = row.get(3)?;
++                Ok(SessionSummary {
++                    session_key: row.get(0)?,
++                    paused: paused_error.is_some(),
++                    paused_error,
++                    paused_at: row.get(2)?,
++                    count: count as usize,
++                    next_send_at: row.get(4)?,
++                })
++            })?;
++            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
++        })();
++        logged("sessions_with_outbox", None, result)
++    }
++}
++
++static KICK: std::sync::LazyLock<tokio::sync::Notify> =
++    std::sync::LazyLock::new(tokio::sync::Notify::new);
++
++/// Tell the dispatcher to look at `session_key` now (after an enqueue,
++/// update, unpause, or a turn ending). Cheap; a kick while it is busy is
++/// kept and wakes the next wait.
++pub fn kick(session_key: &str) {
++    outbox_log!(
++        DEBUG,
++        Trigger,
++        ::serde_json::json!({"session_key": session_key}),
++        "session outbox: dispatcher kicked"
++    );
++    KICK.notify_one();
++}
++
++/// Tell the dispatcher to look at every session now.
++pub fn kick_all() {
++    outbox_log!(
++        DEBUG,
++        Trigger,
++        ::serde_json::json!({}),
++        "session outbox: dispatcher kicked for all sessions"
++    );
++    KICK.notify_one();
++}
++
++/// Resolves on the next [`kick`] / [`kick_all`] (or one made since the last
++/// wait). For the dispatcher.
++pub async fn kicked() {
++    KICK.notified().await;
++}
++
++static DB_PATH: OnceLock<PathBuf> = OnceLock::new();
++static STORE: OnceLock<Option<OutboxStore>> = OnceLock::new();
++
++/// Point the outbox at the session store's `sessions.db`. Without this call
++/// (CLI, tests) there is no outbox.
++pub fn init(db_path: &Path) {
++    let _ = DB_PATH.set(db_path.to_path_buf());
++}
++
++/// The process's outbox, opened on first use. `None`: not initialized or
++/// the database could not be opened (logged once).
++pub fn store() -> Option<&'static OutboxStore> {
++    let db_path = DB_PATH.get()?;
++    STORE.get_or_init(|| open_store(db_path)).as_ref()
++}
++
++fn open_store(db_path: &Path) -> Option<OutboxStore> {
++    if let Some(dir) = db_path.parent()
++        && let Err(error) = std::fs::create_dir_all(dir)
++    {
++        ::zeroclaw_log::record!(
++            WARN,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load)
++                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                .with_attrs(::serde_json::json!({"error": error.to_string()})),
++            "session outbox disabled: sessions directory unavailable"
++        );
++        return None;
++    }
++    match OutboxStore::open(db_path) {
++        Ok(store) => {
++            ::zeroclaw_log::record!(
++                INFO,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load),
++                "session outbox opened"
++            );
++            Some(store)
++        }
++        Err(error) => {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({"error": error.to_string()})),
++                "session outbox disabled: opening it failed"
++            );
++            None
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn store() -> OutboxStore {
++        OutboxStore::open_in_memory().unwrap()
++    }
++
++    /// Enqueue with the content as a label; returns the generated id.
++    fn add(store: &OutboxStore, label: &str, key: &str, send_at: Option<i64>, now: i64) -> String {
++        let source = if send_at.is_some() {
++            Source::Scheduled
++        } else {
++            Source::Queued
++        };
++        store
++            .enqueue(key, label, send_at, source, None, now)
++            .unwrap()
++            .id
++    }
++
++    fn labels(store: &OutboxStore, key: &str) -> Vec<String> {
++        store
++            .list(key)
++            .unwrap()
++            .into_iter()
++            .map(|item| item.content)
++            .collect()
++    }
++
++    #[test]
++    fn outbox_requeue_restores_place_in_line() {
++        let store = store();
++        add(&store, "a", "gw_s", None, 100);
++        add(&store, "b", "gw_s", None, 101);
++        let taken = store.take_next_due("gw_s", 200).unwrap().unwrap();
++        assert_eq!(taken.content, "a");
++        add(&store, "c", "gw_s", None, 102);
++        store.requeue(&taken).unwrap();
++        assert_eq!(labels(&store, "gw_s"), ["a", "b", "c"]);
++        assert_eq!(store.get("gw_s", &taken.id).unwrap(), Some(taken.clone()));
++        // Twice is harmless.
++        store.requeue(&taken).unwrap();
++        assert_eq!(store.count("gw_s").unwrap(), 3);
++        // Ignores the cap: the item held its slot a moment ago.
++        let store = self::store();
++        for i in 0..MAX_ITEMS_PER_SESSION {
++            add(&store, &i.to_string(), "gw_full", None, 10 + i as i64);
++        }
++        let front = store.take_next_due("gw_full", 1_000).unwrap().unwrap();
++        add(&store, "fill", "gw_full", None, 999);
++        store.requeue(&front).unwrap();
++        assert_eq!(store.count("gw_full").unwrap(), MAX_ITEMS_PER_SESSION + 1);
++        assert_eq!(store.list("gw_full").unwrap()[0].id, front.id);
++    }
++
++    #[test]
++    fn outbox_orders_by_send_time_then_seq() {
++        let store = store();
++        add(&store, "a", "gw_s", None, 100);
++        add(&store, "late", "gw_s", Some(500), 101);
++        add(&store, "b", "gw_s", None, 102);
++        add(&store, "early", "gw_s", Some(50), 103);
++        add(&store, "c", "gw_s", None, 100);
++        add(&store, "other", "gw_t", None, 1);
++        assert_eq!(labels(&store, "gw_s"), ["early", "a", "c", "b", "late"]);
++    }
++
++    #[test]
++    fn outbox_take_is_one_due_item() {
++        let store = store();
++        assert_eq!(store.take_next_due("gw_s", 100).unwrap(), None);
++        add(&store, "later", "gw_s", Some(300), 100);
++        assert_eq!(store.take_next_due("gw_s", 299).unwrap(), None);
++        add(&store, "x", "gw_s", None, 150);
++        add(&store, "y", "gw_s", None, 151);
++        let first = store.take_next_due("gw_s", 200).unwrap().unwrap();
++        assert_eq!(first.content, "x");
++        assert_eq!(labels(&store, "gw_s"), ["y", "later"]);
++        assert_eq!(
++            store.take_next_due("gw_s", 200).unwrap().unwrap().content,
++            "y"
++        );
++        assert_eq!(store.take_next_due("gw_s", 200).unwrap(), None);
++        assert_eq!(
++            store.take_next_due("gw_s", 300).unwrap().unwrap().content,
++            "later"
++        );
++        assert!(store.list("gw_s").unwrap().is_empty());
++    }
++
++    #[test]
++    fn outbox_next_wake_skips_due_and_paused() {
++        let store = store();
++        assert_eq!(store.next_wake(100).unwrap(), None);
++        add(&store, "due", "gw_s", Some(90), 50);
++        add(&store, "s", "gw_s", Some(400), 50);
++        add(&store, "t", "gw_t", Some(200), 50);
++        assert_eq!(store.next_wake(100).unwrap(), Some(200));
++        store.pause("gw_t", "aborted", 60).unwrap();
++        assert_eq!(store.next_wake(100).unwrap(), Some(400));
++    }
++
++    #[test]
++    fn outbox_cap_per_session() {
++        let store = store();
++        for i in 0..MAX_ITEMS_PER_SESSION {
++            add(&store, &format!("i{i}"), "gw_s", None, 1);
++        }
++        let full = store.enqueue("gw_s", "x", None, Source::Queued, None, 2);
++        assert!(matches!(full, Err(OutboxError::Full)));
++        assert!(
++            store
++                .enqueue("gw_t", "y", None, Source::Queued, None, 2)
++                .is_ok()
++        );
++    }
++
++    #[test]
++    fn outbox_update_send_at_and_delete() {
++        let store = store();
++        let a = add(&store, "a", "gw_s", None, 100);
++        add(&store, "b", "gw_s", None, 101);
++        let changed = store
++            .update(
++                "gw_s",
++                &a,
++                &ItemUpdate {
++                    content: Some("a2".into()),
++                    send_at: Some(Some(900)),
++                },
++            )
++            .unwrap()
++            .unwrap();
++        assert_eq!(changed.source, Source::Scheduled);
++        assert_eq!(labels(&store, "gw_s"), ["b", "a2"]);
++        let queued = store
++            .update(
++                "gw_s",
++                &a,
++                &ItemUpdate {
++                    content: None,
++                    send_at: Some(None),
++                },
++            )
++            .unwrap()
++            .unwrap();
++        assert_eq!((queued.send_at, queued.source), (None, Source::Queued));
++        assert_eq!(labels(&store, "gw_s"), ["a2", "b"]);
++        assert!(
++            store
++                .update("gw_t", &a, &ItemUpdate::default())
++                .unwrap()
++                .is_none()
++        );
++        assert!(!store.delete("gw_t", &a).unwrap());
++        assert!(store.delete("gw_s", &a).unwrap());
++        assert_eq!(labels(&store, "gw_s"), ["b"]);
++    }
++
++    #[test]
++    fn outbox_pause_state_and_summaries() {
++        let store = store();
++        add(&store, "a", "gw_s", Some(400), 100);
++        add(&store, "b", "gw_s", None, 500);
++        store.pause("gw_p", "aborted", 7).unwrap();
++        assert_eq!(
++            store.pause_state("gw_p").unwrap(),
++            Some(Pause {
++                error: "aborted".into(),
++                paused_at: 7
++            })
++        );
++        let sessions = store.sessions_with_outbox().unwrap();
++        assert_eq!(sessions.len(), 2);
++        assert_eq!(sessions[0].session_key, "gw_p");
++        assert!(sessions[0].paused);
++        assert_eq!(sessions[0].paused_error.as_deref(), Some("aborted"));
++        assert_eq!(sessions[0].count, 0);
++        assert_eq!(sessions[1].count, 2);
++        assert_eq!(sessions[1].next_send_at, Some(400));
++        assert!(!sessions[1].paused);
++
++        store.pause("gw_s", "turn failed", 8).unwrap();
++        assert_eq!(store.take_next_due("gw_s", 1000).unwrap(), None);
++        assert!(store.unpause("gw_s").unwrap());
++        assert!(!store.unpause("gw_s").unwrap());
++        assert!(store.pause_state("gw_s").unwrap().is_none());
++        assert!(store.take_next_due("gw_s", 1000).unwrap().is_some());
++    }
++
++    #[test]
++    fn outbox_session_delete_cascades() {
++        let store = store();
++        // The cascade needs session_metadata: created after it, like a
++        // session backend opening first.
++        store
++            .execute_batch("CREATE TABLE session_metadata (session_key TEXT PRIMARY KEY);")
++            .unwrap();
++        ensure_schema(&store.conn.lock()).unwrap();
++        store
++            .execute_batch("INSERT INTO session_metadata VALUES ('gw_s'), ('gw_t');")
++            .unwrap();
++        add(&store, "a", "gw_s", None, 1);
++        add(&store, "b", "gw_t", None, 1);
++        store.pause("gw_s", "boom", 2).unwrap();
++        store
++            .execute_batch("DELETE FROM session_metadata WHERE session_key = 'gw_s';")
++            .unwrap();
++        assert!(store.list("gw_s").unwrap().is_empty());
++        assert!(store.pause_state("gw_s").unwrap().is_none());
++        assert_eq!(labels(&store, "gw_t"), ["b"]);
++        assert_eq!(store.delete_session("gw_t").unwrap(), 1);
++        assert!(store.sessions_with_outbox().unwrap().is_empty());
++    }
++
++    #[test]
++    fn outbox_orphans_purged_after_cutoff() {
++        let store = store();
++        store
++            .execute_batch("CREATE TABLE session_metadata (session_key TEXT PRIMARY KEY);")
++            .unwrap();
++        store
++            .execute_batch("INSERT INTO session_metadata VALUES ('gw_live');")
++            .unwrap();
++        add(&store, "old", "gw_orphan", None, 10);
++        add(&store, "future", "gw_orphan", Some(5000), 10);
++        add(&store, "kept", "gw_live", None, 10);
++        let removed = purge_orphans_on(&store.conn.lock(), 1000).unwrap();
++        assert_eq!(removed, 1);
++        assert_eq!(labels(&store, "gw_orphan"), ["future"]);
++        assert_eq!(labels(&store, "gw_live"), ["kept"]);
++    }
++}
+diff --git a/crates/zeroclaw-infra/src/session_sqlite.rs b/crates/zeroclaw-infra/src/session_sqlite.rs
+index a8864f8..4ef7abf 100644
+--- a/crates/zeroclaw-infra/src/session_sqlite.rs
++++ b/crates/zeroclaw-infra/src/session_sqlite.rs
+@@ -260,6 +260,8 @@ impl SqliteSessionBackend {
+             tx.execute(ddl, [])
+                 .with_context(|| format!("Failed to create session index {index}"))?;
+         }
++        crate::session_outbox::ensure_schema(&tx)
++            .context("Failed to create the session outbox tables")?;
+         tx.commit().context("Failed to commit the session schema")?;
+ 
+         Ok(Self {
+@@ -1297,11 +1299,23 @@ impl SessionBackend for SqliteSessionBackend {
+         let count = stale_keys.len();
+         for key in &stale_keys {
+             let _ = conn.execute("DELETE FROM sessions WHERE session_key = ?1", params![key]);
++            // The session_outbox_cascade trigger drops the outbox with it.
+             let _ = conn.execute(
+                 "DELETE FROM session_metadata WHERE session_key = ?1",
+                 params![key],
+             );
+         }
++        // Outboxes of sessions that never got a metadata row.
++        let cutoff_unix = (Utc::now() - Duration::hours(i64::from(ttl_hours))).timestamp();
++        if let Err(error) = crate::session_outbox::purge_orphans_on(&conn, cutoff_unix) {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Delete)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({"error": error.to_string()})),
++                "session cleanup: purging orphaned outbox items failed"
++            );
++        }
+ 
+         Ok(count)
+     }
+@@ -1498,6 +1512,9 @@ impl SessionBackend for SqliteSessionBackend {
+             .unwrap_or(false);
+ 
+         if !exists {
++            // No metadata row means no cascade: drop a bare outbox directly.
++            crate::session_outbox::delete_session_on(&conn, session_key)
++                .map_err(std::io::Error::other)?;
+             return Ok(false);
+         }
+ 
+@@ -1508,7 +1525,7 @@ impl SessionBackend for SqliteSessionBackend {
+         )
+         .map_err(std::io::Error::other)?;
+ 
+-        // Delete metadata
++        // Delete metadata (session_outbox_cascade drops the outbox)
+         conn.execute(
+             "DELETE FROM session_metadata WHERE session_key = ?1",
+             params![session_key],
+@@ -2763,6 +2780,77 @@ mod tests {
+         assert_eq!(backend.list_sessions()[0], "s2");
+     }
+ 
++    fn outbox_count(backend: &SqliteSessionBackend, key: &str) -> i64 {
++        backend
++            .conn
++            .lock()
++            .query_row(
++                "SELECT (SELECT COUNT(*) FROM session_outbox WHERE session_key = ?1)
++                      + (SELECT COUNT(*) FROM session_outbox_state WHERE session_key = ?1)",
++                params![key],
++                |row| row.get(0),
++            )
++            .unwrap()
++    }
++
++    fn seed_outbox(backend: &SqliteSessionBackend, key: &str) {
++        backend
++            .conn
++            .lock()
++            .execute_batch(&format!(
++                "INSERT INTO session_outbox (id, session_key, content, send_at, source, created_at, seq)
++                 VALUES ('{key}-1', '{key}', 'x', NULL, 'queued', 1, 1);
++                 INSERT INTO session_outbox_state VALUES ('{key}', 'boom', 1);"
++            ))
++            .unwrap();
++    }
++
++    #[test]
++    fn outbox_cascades_on_every_session_delete_path() {
++        let tmp = TempDir::new().unwrap();
++        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
++
++        backend.append("s1", &ChatMessage::user("hello")).unwrap();
++        seed_outbox(&backend, "s1");
++        assert_eq!(outbox_count(&backend, "s1"), 2);
++        assert!(backend.delete_session("s1").unwrap());
++        assert_eq!(outbox_count(&backend, "s1"), 0);
++
++        // Bare outbox, no metadata row.
++        seed_outbox(&backend, "bare");
++        assert!(!backend.delete_session("bare").unwrap());
++        assert_eq!(outbox_count(&backend, "bare"), 0);
++
++        // Owned delete goes through the same metadata row.
++        backend.append("s2", &ChatMessage::user("hi")).unwrap();
++        backend
++            .conn
++            .lock()
++            .execute(
++                "UPDATE session_metadata SET principal_id = 'p' WHERE session_key = 's2'",
++                [],
++            )
++            .unwrap();
++        seed_outbox(&backend, "s2");
++        assert!(backend.delete_session_owned("s2", "p").unwrap());
++        assert_eq!(outbox_count(&backend, "s2"), 0);
++
++        // TTL cleanup.
++        backend.append("old", &ChatMessage::user("old")).unwrap();
++        seed_outbox(&backend, "old");
++        let old_time = (Utc::now() - Duration::hours(100)).to_rfc3339();
++        backend
++            .conn
++            .lock()
++            .execute(
++                "UPDATE session_metadata SET last_activity = ?1 WHERE session_key = 'old'",
++                params![old_time],
++            )
++            .unwrap();
++        assert_eq!(backend.cleanup_stale(24).unwrap(), 1);
++        assert_eq!(outbox_count(&backend, "old"), 0);
++    }
++
+     #[test]
+     fn delete_session_returns_false_for_missing() {
+         let tmp = TempDir::new().unwrap();
+diff --git a/crates/zeroclaw-infra/src/turn_journal.rs b/crates/zeroclaw-infra/src/turn_journal.rs
+index f55bc45..45be3f8 100644
+--- a/crates/zeroclaw-infra/src/turn_journal.rs
++++ b/crates/zeroclaw-infra/src/turn_journal.rs
+@@ -743,6 +743,8 @@ pub fn process_stopping() -> bool {
+ pub fn recover_at_boot(data_dir: &Path) -> Vec<PendingResume> {
+     let db_path = data_dir.join("sessions").join("sessions.db");
+     let _ = DB_PATH.set(db_path.clone());
++    // The session outbox lives in the same file.
++    crate::session_outbox::init(&db_path);
+     // No store yet: nothing to recover, and startup must not create one.
+     // The first journaled turn opens it.
+     if !db_path.exists() {
+-- 
+2.56.1
+

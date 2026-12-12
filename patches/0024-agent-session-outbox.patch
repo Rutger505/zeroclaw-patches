@@ -1,4 +1,4 @@
-From c487ec1dc2086f6297cb76604b3f4547e61b5784 Mon Sep 17 00:00:00 2001
+From beeecf3944432d66fafbb7bbc2f7fe85bfdd6f2f Mon Sep 17 00:00:00 2001
 From: Rutger Pronk <rutger.pronk11@gmail.com>
 Date: Fri, 11 Dec 2026 22:03:07 +0000
 Subject: [PATCH] feat(agent): session outbox, one turn per queued/scheduled
@@ -26,7 +26,7 @@ instead of spawned turns; a parked turn takes its late steers back.
  crates/zeroclaw-gateway/src/api_outbox.rs     | 1409 +++++++++++++++++
  crates/zeroclaw-gateway/src/dashboard_core.rs |   97 +-
  crates/zeroclaw-gateway/src/lib.rs            |   22 +-
- .../zeroclaw-gateway/src/outbox_dispatch.rs   | 1038 ++++++++++++
+ .../zeroclaw-gateway/src/outbox_dispatch.rs   | 1086 +++++++++++++
  crates/zeroclaw-gateway/src/ws.rs             |  625 ++++++--
  crates/zeroclaw-gateway/src/ws_channel.rs     |   90 +-
  crates/zeroclaw-gateway/src/ws_turn_watch.rs  |   22 +-
@@ -34,8 +34,8 @@ instead of spawned turns; a parked turn takes its late steers back.
  crates/zeroclaw-infra/src/lib.rs              |    1 +
  crates/zeroclaw-infra/src/session_outbox.rs   | 1073 +++++++++++++
  crates/zeroclaw-infra/src/session_sqlite.rs   |  130 +-
- crates/zeroclaw-infra/src/turn_journal.rs     |    2 +
- 17 files changed, 4413 insertions(+), 186 deletions(-)
+ crates/zeroclaw-infra/src/turn_journal.rs     |    6 +-
+ 17 files changed, 4463 insertions(+), 188 deletions(-)
  create mode 100644 crates/zeroclaw-gateway/src/api_outbox.rs
  create mode 100644 crates/zeroclaw-gateway/src/outbox_dispatch.rs
  create mode 100644 crates/zeroclaw-infra/src/session_outbox.rs
@@ -1838,10 +1838,10 @@ index 636b46b..63880fc 100644
      // watches this gateway's stop and serves through `admission`, so after
 diff --git a/crates/zeroclaw-gateway/src/outbox_dispatch.rs b/crates/zeroclaw-gateway/src/outbox_dispatch.rs
 new file mode 100644
-index 0000000..8214210
+index 0000000..c713ed2
 --- /dev/null
 +++ b/crates/zeroclaw-gateway/src/outbox_dispatch.rs
-@@ -0,0 +1,1038 @@
+@@ -0,0 +1,1086 @@
 +//! Session outbox dispatcher: sends each session's queued and scheduled
 +//! messages (`zeroclaw_infra::session_outbox`) one turn per message, never
 +//! joined, once the session is free.
@@ -2573,8 +2573,16 @@ index 0000000..8214210
 +    let front = store.list(session_key).ok()?.into_iter().next();
 +    let provider = session_provider(state, session_key, front.as_ref())?;
 +    let now = chrono::DateTime::from_timestamp(now, 0)?;
-+    zeroclaw_infra::rate_limits::active(now)
-+        .into_iter()
++    provider_resume_at(&zeroclaw_infra::rate_limits::active(now), &provider)
++}
++
++/// When `provider`'s limit among `limits` resets (unix seconds).
++fn provider_resume_at(
++    limits: &[zeroclaw_infra::rate_limits::ProviderLimit],
++    provider: &str,
++) -> Option<i64> {
++    limits
++        .iter()
 +        .find(|limit| limit.provider == provider)
 +        .map(|limit| limit.resume_at.timestamp())
 +}
@@ -2777,6 +2785,46 @@ index 0000000..8214210
 +            ),
 +            Decision::Send
 +        );
++    }
++
++    #[test]
++    fn outbox_holds_items_for_a_limit_persisted_before_restart() {
++        use zeroclaw_infra::rate_limits::Registry;
++        let dir = tempfile::TempDir::new().unwrap();
++        let db_path = dir.path().join("sessions").join("sessions.db");
++        let at = |secs: i64| chrono::DateTime::from_timestamp(secs, 0).unwrap();
++        let now: i64 = 1_800_000_000;
++        let resume_at = now + 3_600;
++        // The previous process hit the limit and noted it.
++        let before = Registry::default();
++        before.load(&db_path, at(now - 60));
++        before.note(
++            "anthropic.opus",
++            at(resume_at),
++            Some("five_hour"),
++            at(now - 60),
++        );
++        // Startup loads it before the dispatcher runs.
++        let after = Registry::default();
++        assert_eq!(after.load(&db_path, at(now)), 1);
++        let view_at = |secs: i64| SessionView {
++            limited_until: provider_resume_at(&after.active(at(secs)), "anthropic.opus"),
++            ..view()
++        };
++        assert_eq!(
++            decide(&view_at(now), now),
++            Decision::Limited { until: resume_at }
++        );
++        assert_eq!(
++            decide(&view_at(resume_at - 1), resume_at - 1),
++            Decision::Limited { until: resume_at }
++        );
++        assert_eq!(
++            provider_resume_at(&after.active(at(now)), "openai.free14"),
++            None
++        );
++        // Held until the reset, then sent.
++        assert_eq!(decide(&view_at(resume_at), resume_at), Decision::Send);
 +    }
 +
 +    #[test]
@@ -5195,18 +5243,22 @@ index a8864f8..3e1909d 100644
      fn delete_session_returns_false_for_missing() {
          let tmp = TempDir::new().unwrap();
 diff --git a/crates/zeroclaw-infra/src/turn_journal.rs b/crates/zeroclaw-infra/src/turn_journal.rs
-index f55bc45..45be3f8 100644
+index 024161c..878e958 100644
 --- a/crates/zeroclaw-infra/src/turn_journal.rs
 +++ b/crates/zeroclaw-infra/src/turn_journal.rs
-@@ -743,6 +743,8 @@ pub fn process_stopping() -> bool {
+@@ -743,8 +743,10 @@ pub fn process_stopping() -> bool {
  pub fn recover_at_boot(data_dir: &Path) -> Vec<PendingResume> {
      let db_path = data_dir.join("sessions").join("sessions.db");
      let _ = DB_PATH.set(db_path.clone());
+-    // Provider rate limits a previous process noted live in the same file:
+-    // loaded before a resume can run into a still-full window.
 +    // The session outbox lives in the same file.
 +    crate::session_outbox::init(&db_path);
++    // So do the provider rate limits a previous process noted: loaded before
++    // a resume or an outbox send can run into a still-full window.
+     crate::rate_limits::load(&db_path);
      // No store yet: nothing to recover, and startup must not create one.
      // The first journaled turn opens it.
-     if !db_path.exists() {
 -- 
 2.56.1
 

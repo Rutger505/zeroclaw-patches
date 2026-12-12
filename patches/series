@@ -22,3 +22,4 @@
 0021-agent-steer-keeps-turn-tool-context.patch
 0022-channels-session-reset-keeps-routing.patch
 0023-gateway-session-search.patch
+0024-agent-session-outbox.patch

@@ -1,0 +1,326 @@
+From a759d7792d5bc753003e6c27be16e503185ba42e Mon Sep 17 00:00:00 2001
+From: Rocky <rocky@zeroclaw>
+Date: Sat, 12 Dec 2026 15:29:38 +0000
+Subject: [PATCH] feat(tools): ask_user defaults to the turn's origin channel
+
+A call without `channel` used to ask the first entry of the channel map
+(HashMap order, so effectively random: a /ws/chat turn could ask on
+WhatsApp). It now asks the channel the current turn came from, derived
+from TOOL_LOOP_ACTIVE_CONVERSATION: `wss` for a gateway /ws/chat
+session, the composite channel key (e.g. `whatsapp.default`) for a
+channel conversation. An explicit `channel` and the web client of a
+cross-channel turn (TOOL_LOOP_ASK_CHANNEL) still win; an origin channel
+missing from the map logs a warning and falls back to the old pick.
+
+GATEWAY_WS_CHANNEL_KEY moves to zeroclaw-api so the gateway's
+registration key and this lookup share one constant.
+---
+ .../zeroclaw-api/src/conversation_binding.rs  |  66 ++++++++
+ crates/zeroclaw-gateway/src/ws.rs             |   2 +-
+ crates/zeroclaw-tools/src/ask_user.rs         | 160 +++++++++++++++++-
+ 3 files changed, 226 insertions(+), 2 deletions(-)
+
+diff --git a/crates/zeroclaw-api/src/conversation_binding.rs b/crates/zeroclaw-api/src/conversation_binding.rs
+index 41a39ab..a83c612 100644
+--- a/crates/zeroclaw-api/src/conversation_binding.rs
++++ b/crates/zeroclaw-api/src/conversation_binding.rs
+@@ -38,6 +38,10 @@ impl ConversationSurface {
+ /// `/ws/chat` sessions.
+ pub const GATEWAY_WS_ROUTE: &str = "ws";
+ 
++/// The key a gateway `/ws/chat` session registers its interactive
++/// back-channel under in the per-tool channel maps (`ask_user`, `poll`, ...).
++pub const GATEWAY_WS_CHANNEL_KEY: &str = "wss";
++
+ /// The conversation a surface is serving for the current turn.
+ ///
+ /// Scoped by the surface around the whole turn, so a tool running inside it
+@@ -56,6 +60,38 @@ pub struct ActiveConversation {
+     pub agent_alias: String,
+ }
+ 
++impl ActiveConversation {
++    /// The per-tool channel map key of the channel this conversation arrives
++    /// on: [`GATEWAY_WS_CHANNEL_KEY`] for a gateway `/ws/chat` session, the
++    /// route (composite channel key, e.g. `whatsapp.default`) for a channel
++    /// conversation. `None` for a gateway route other than `/ws/chat` or a
++    /// blank channel route.
++    pub fn channel_key(&self) -> Option<&str> {
++        match self.surface {
++            ConversationSurface::Gateway if self.route == GATEWAY_WS_ROUTE => {
++                Some(GATEWAY_WS_CHANNEL_KEY)
++            }
++            ConversationSurface::Gateway => None,
++            ConversationSurface::Channel => {
++                Some(self.route.trim()).filter(|route| !route.is_empty())
++            }
++        }
++    }
++
++    /// [`Self::channel_key`] of the conversation the current task is being
++    /// served in. `None` outside a turn whose surface declared one.
++    pub fn current_channel_key() -> Option<String> {
++        crate::TOOL_LOOP_ACTIVE_CONVERSATION
++            .try_with(|conversation| {
++                conversation
++                    .as_ref()
++                    .and_then(|conversation| conversation.channel_key().map(str::to_string))
++            })
++            .ok()
++            .flatten()
++    }
++}
++
+ /// A persisted reference to one conversation history.
+ ///
+ /// The owning agent is not part of the binding: it is whatever agent owns
+@@ -196,6 +232,36 @@ mod tests {
+         assert_eq!(undeclared, None);
+     }
+ 
++    #[test]
++    fn channel_key_names_the_origin_channel() {
++        let gateway = ActiveConversation {
++            surface: ConversationSurface::Gateway,
++            route: GATEWAY_WS_ROUTE.into(),
++            ..active("rocky", "gw_1")
++        };
++        assert_eq!(gateway.channel_key(), Some(GATEWAY_WS_CHANNEL_KEY));
++        let other_gateway = ActiveConversation {
++            route: "webhook".into(),
++            ..gateway.clone()
++        };
++        assert_eq!(other_gateway.channel_key(), None);
++        let channel = ActiveConversation {
++            route: "whatsapp.default".into(),
++            ..active("rocky", "whatsapp_default_123")
++        };
++        assert_eq!(channel.channel_key(), Some("whatsapp.default"));
++        let blank = ActiveConversation {
++            route: " ".into(),
++            ..channel.clone()
++        };
++        assert_eq!(blank.channel_key(), None);
++
++        assert_eq!(ActiveConversation::current_channel_key(), None);
++        let seen = crate::TOOL_LOOP_ACTIVE_CONVERSATION
++            .sync_scope(Some(channel), || ActiveConversation::current_channel_key());
++        assert_eq!(seen.as_deref(), Some("whatsapp.default"));
++    }
++
+     #[test]
+     fn blank_key_records_no_binding() {
+         assert_eq!(
+diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
+index f101326..567ba33 100644
+--- a/crates/zeroclaw-gateway/src/ws.rs
++++ b/crates/zeroclaw-gateway/src/ws.rs
+@@ -48,7 +48,7 @@ pub(crate) const WS_APPROVAL_TIMEOUT_SECS: u64 = 120;
+ /// If (3) diverges from (1) and (2), one turn is split across two channel
+ /// names in observability while interactive tools still route correctly —
+ /// or, worse, tools route to an arbitrary seeded channel.
+-const WS_CHANNEL_KEY: &str = "wss";
++const WS_CHANNEL_KEY: &str = zeroclaw_api::conversation_binding::GATEWAY_WS_CHANNEL_KEY;
+ 
+ fn gateway_steering_input(content: String) -> SteeringInput {
+     SteeringInput::new(content).with_ingress(IngressContext {
+diff --git a/crates/zeroclaw-tools/src/ask_user.rs b/crates/zeroclaw-tools/src/ask_user.rs
+index 570237a..3e99e3f 100644
+--- a/crates/zeroclaw-tools/src/ask_user.rs
++++ b/crates/zeroclaw-tools/src/ask_user.rs
+@@ -46,6 +46,44 @@ fn format_question(question: &str, choices: Option<&[String]>) -> String {
+     lines.join("\n")
+ }
+ 
++/// The channel the current turn came from, when it is in `channels`: the
++/// default target of a call naming no channel. `None` (old first-available
++/// fallback) outside a turn that declared its conversation, or when its
++/// channel isn't available to `ask_user` (warned).
++fn origin_channel(
++    channels: &HashMap<String, Arc<dyn Channel>>,
++) -> Option<(String, Arc<dyn Channel>)> {
++    let key = zeroclaw_api::conversation_binding::ActiveConversation::current_channel_key()?;
++    match channels.get(key.as_str()) {
++        Some(ch) => {
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                    .with_attrs(::serde_json::json!({"channel": &key})),
++                "ask_user: no channel requested; asking the turn's origin channel"
++            );
++            Some((key, Arc::clone(ch)))
++        }
++        None => {
++            let available = {
++                let mut keys = channels.keys().cloned().collect::<Vec<_>>();
++                keys.sort();
++                keys.join(", ")
++            };
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                    .with_attrs(::serde_json::json!({
++                        "origin_channel": &key,
++                        "available": available,
++                    })),
++                "ask_user: turn's origin channel not available; falling back to first available channel"
++            );
++            None
++        }
++    }
++}
++
+ #[async_trait]
+ impl Tool for AskUserTool {
+     fn name(&self) -> &str {
+@@ -77,7 +115,7 @@ impl Tool for AskUserTool {
+                 },
+                 "channel": {
+                     "type": "string",
+-                    "description": "Target channel name. Defaults to the first available channel if omitted."
++                    "description": "Target channel name. Defaults to the channel the current conversation came from (e.g. `wss` for the web chat), else the first available channel."
+                 }
+             },
+             "required": ["question"]
+@@ -171,6 +209,8 @@ impl Tool for AskUserTool {
+                     ))
+                 })?;
+                 (name.clone(), ch)
++            } else if let Some((name, ch)) = origin_channel(&channels) {
++                (name, ch)
+             } else {
+                 let (name, ch) = channels.iter().next().ok_or_else(|| {
+                     ::zeroclaw_log::record!(
+@@ -182,6 +222,12 @@ impl Tool for AskUserTool {
+                     );
+                     anyhow::Error::msg("No channels available. Configure at least one channel.")
+                 })?;
++                ::zeroclaw_log::record!(
++                    DEBUG,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                        .with_attrs(::serde_json::json!({"channel": name})),
++                    "ask_user: no origin channel; using first available channel"
++                );
+                 (name.clone(), ch.clone())
+             }
+         };
+@@ -805,4 +851,116 @@ mod tests {
+         assert_eq!(result.output, "from the web");
+         assert!(sent.read().is_empty(), "nothing reaches the channel");
+     }
++
++    fn conversation(
++        surface: zeroclaw_api::conversation_binding::ConversationSurface,
++        route: &str,
++    ) -> Option<zeroclaw_api::conversation_binding::ActiveConversation> {
++        Some(zeroclaw_api::conversation_binding::ActiveConversation {
++            surface,
++            route: route.to_string(),
++            key: "session".to_string(),
++            agent_alias: "rocky".to_string(),
++        })
++    }
++
++    #[tokio::test]
++    async fn omitted_channel_asks_the_turns_origin_channel() {
++        use zeroclaw_api::conversation_binding::{ConversationSurface, GATEWAY_WS_ROUTE};
++        let mut channels: Vec<(&str, Arc<dyn Channel>)> = vec![(
++            "wss",
++            Arc::new(RespondingChannel::new("wss", "from the web")) as Arc<dyn Channel>,
++        )];
++        let names = ["telegram", "whatsapp.default", "discord", "slack"];
++        let silent: Vec<Arc<SilentChannel>> = names
++            .iter()
++            .map(|name| Arc::new(SilentChannel::new(name)))
++            .collect();
++        for (name, ch) in names.iter().zip(&silent) {
++            channels.push((*name, Arc::clone(ch) as Arc<dyn Channel>));
++        }
++        let tool = make_tool_with_channels(channels);
++        let result = zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION
++            .scope(
++                conversation(ConversationSurface::Gateway, GATEWAY_WS_ROUTE),
++                tool.execute(json!({ "question": "which?", "timeout_secs": 5 })),
++            )
++            .await
++            .unwrap();
++        assert!(result.success, "error: {:?}", result.error);
++        assert_eq!(result.output, "from the web");
++        assert!(
++            silent.iter().all(|ch| ch.sent.read().is_empty()),
++            "nothing reaches the other channels"
++        );
++
++        // A channel turn asks its own channel (composite key).
++        let whatsapp = Arc::new(RespondingChannel::new("whatsapp", "from whatsapp"));
++        let tool = make_tool_with_channels(vec![
++            (
++                "wss",
++                Arc::new(SilentChannel::new("wss")) as Arc<dyn Channel>,
++            ),
++            (
++                "telegram",
++                Arc::new(SilentChannel::new("telegram")) as Arc<dyn Channel>,
++            ),
++            ("whatsapp.default", whatsapp as Arc<dyn Channel>),
++        ]);
++        let result = zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION
++            .scope(
++                conversation(ConversationSurface::Channel, "whatsapp.default"),
++                tool.execute(json!({ "question": "which?", "timeout_secs": 5 })),
++            )
++            .await
++            .unwrap();
++        assert!(result.success, "error: {:?}", result.error);
++        assert_eq!(result.output, "from whatsapp");
++    }
++
++    #[tokio::test]
++    async fn explicit_channel_beats_the_turns_origin_channel() {
++        use zeroclaw_api::conversation_binding::{ConversationSurface, GATEWAY_WS_ROUTE};
++        let web = Arc::new(SilentChannel::new("wss"));
++        let web_sent = web.sent.clone();
++        let tool = make_tool_with_channels(vec![
++            ("wss", web as Arc<dyn Channel>),
++            (
++                "telegram",
++                Arc::new(RespondingChannel::new("telegram", "from telegram")) as Arc<dyn Channel>,
++            ),
++        ]);
++        let result = zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION
++            .scope(
++                conversation(ConversationSurface::Gateway, GATEWAY_WS_ROUTE),
++                tool.execute(json!({
++                    "question": "which?",
++                    "channel": "telegram",
++                    "timeout_secs": 5
++                })),
++            )
++            .await
++            .unwrap();
++        assert!(result.success, "error: {:?}", result.error);
++        assert_eq!(result.output, "from telegram");
++        assert!(web_sent.read().is_empty());
++    }
++
++    #[tokio::test]
++    async fn unavailable_origin_channel_falls_back_to_first_available() {
++        use zeroclaw_api::conversation_binding::ConversationSurface;
++        let tool = make_tool_with_channels(vec![(
++            "telegram",
++            Arc::new(RespondingChannel::new("telegram", "from telegram")) as Arc<dyn Channel>,
++        )]);
++        let result = zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION
++            .scope(
++                conversation(ConversationSurface::Channel, "whatsapp.default"),
++                tool.execute(json!({ "question": "which?", "timeout_secs": 5 })),
++            )
++            .await
++            .unwrap();
++        assert!(result.success, "error: {:?}", result.error);
++        assert_eq!(result.output, "from telegram");
++    }
+ }
+-- 
+2.56.1
+

@@ -1,0 +1,468 @@
+From 5209109a9f33d5fa3392886bc9ed677a7efdb59a Mon Sep 17 00:00:00 2001
+From: Rocky <rocky@zeroclaw>
+Date: Sat, 12 Dec 2026 16:49:52 +0000
+Subject: [PATCH] feat(gateway): running turns expose the prompt that started
+ them
+
+Clients that did not start a turn (someclaw adopting an outbox turn,
+a second socket) had no way to show its user message while it runs:
+the gateway persists messages only at turn end.
+
+The ws_turn_watch registry now stores each turn's prompt (the user
+message as the agent received it) and its start time:
+- /ws/chat turns: the message content; outbox items: the item content.
+- Channel turns (0016): ChannelTurnStart carries the inbound text.
+- Resumed or rate-limit parked turns: journal row 0 (`content` +
+  `created_at`), so the text and original start survive a restart.
+
+Exposed as `prompt` + `prompt_at` (RFC3339, ms, UTC) on:
+- GET /api/sessions/running entries (running turns from the registry,
+  turns pending a resume or parked from the journal);
+- the `attached` frame of `attach` on /ws/chat and channel sockets,
+  including the `pending: true` heads of a turn waiting to resume.
+Omitted when unknown. Prompt content is never logged.
+---
+ .../src/orchestrator/cross_channel.rs         |  3 +
+ crates/zeroclaw-gateway/src/api.rs            | 41 +++++++++
+ crates/zeroclaw-gateway/src/ws.rs             | 14 ++-
+ crates/zeroclaw-gateway/src/ws_channel.rs     | 13 +++
+ crates/zeroclaw-gateway/src/ws_turn_watch.rs  | 91 +++++++++++++++++++
+ crates/zeroclaw-infra/src/turn_journal.rs     | 82 +++++++++++++++++
+ 6 files changed, 243 insertions(+), 1 deletion(-)
+
+diff --git a/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs b/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs
+index 8e47d08..04d76ba 100644
+--- a/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs
++++ b/crates/zeroclaw-channels/src/orchestrator/cross_channel.rs
+@@ -59,6 +59,8 @@ pub struct ChannelTurnStart {
+     pub attempt: i64,
+     /// `<type>.<alias>` of the conversation's channel.
+     pub channel_id: String,
++    /// The inbound message text that started it, as the agent received it.
++    pub prompt: String,
+     /// The turn's cancellation token (the one `/stop` cancels).
+     pub cancel: CancellationToken,
+ }
+@@ -354,6 +356,7 @@ fn open_view(
+         message_id: msg.id.clone(),
+         attempt: journal.map_or(0, |journal| journal.attempt()),
+         channel_id,
++        prompt: msg.content.clone(),
+         cancel: cancel.clone(),
+     });
+     let (events, mut events_rx) = mpsc::channel::<TurnEvent>(VIEW_EVENT_CAPACITY);
+diff --git a/crates/zeroclaw-gateway/src/api.rs b/crates/zeroclaw-gateway/src/api.rs
+index d2f384b..326d538 100644
+--- a/crates/zeroclaw-gateway/src/api.rs
++++ b/crates/zeroclaw-gateway/src/api.rs
+@@ -2557,10 +2557,28 @@ pub async fn handle_api_sessions_running(
+         .collect();
+     let sessions = with_running_channel_turns(sessions, backend.as_ref());
+     let sessions = with_parked_turns(sessions);
++    let sessions = with_turn_prompts(sessions);
+ 
+     Json(serde_json::json!({ "sessions": sessions })).into_response()
+ }
+ 
++/// Each running entry gets `prompt` + `prompt_at` (RFC3339): the user
++/// message that started its turn and when, so a client that did not start
++/// it (an outbox item, another socket) can show it. Omitted when unknown.
++fn with_turn_prompts(mut sessions: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
++    for entry in &mut sessions {
++        let key = match (entry["session_key"].as_str(), entry["session_id"].as_str()) {
++            (Some(key), _) => key.to_string(),
++            (None, Some(id)) => format!("gw_{id}"),
++            (None, None) => continue,
++        };
++        if let Some(prompt) = crate::ws_turn_watch::prompt(&key) {
++            prompt.insert_into(entry);
++        }
++    }
++    sessions
++}
++
+ /// Turns waiting for a provider rate limit to reset: their entry (WS ones
+ /// stay `running`; channel ones join) gets `parked: true` and `resume_at`.
+ fn with_parked_turns(mut sessions: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+@@ -2799,6 +2817,29 @@ pub(crate) mod tests {
+     use zeroclaw_providers::ModelProvider;
+     use zeroclaw_runtime::security::pairing::PairingGuard;
+ 
++    #[test]
++    fn running_prompt_entries_get_their_turn_prompt() {
++        let gw = crate::ws_turn_watch::start("gw_running_prompt_a", "turn-a");
++        gw.set_prompt(crate::ws_turn_watch::TurnPrompt::new("queued item"));
++        let channel = crate::ws_turn_watch::start("whatsapp_running_prompt_b", "turn-b");
++        channel.set_prompt(crate::ws_turn_watch::TurnPrompt::new("from the phone"));
++        let sessions = with_turn_prompts(vec![
++            serde_json::json!({"session_id": "running_prompt_a"}),
++            serde_json::json!({
++                "session_id": "whatsapp_running_prompt_b",
++                "session_key": "whatsapp_running_prompt_b",
++            }),
++            serde_json::json!({"session_id": "running_prompt_unknown"}),
++        ]);
++        assert_eq!(sessions[0]["prompt"], "queued item");
++        assert_eq!(sessions[1]["prompt"], "from the phone");
++        let at = sessions[0]["prompt_at"].as_str().unwrap();
++        assert!(chrono::DateTime::parse_from_rfc3339(at).is_ok(), "{at}");
++        assert!(sessions[2].get("prompt").is_none());
++        assert!(sessions[2].get("prompt_at").is_none());
++        drop((gw, channel));
++    }
++
+     #[test]
+     fn rate_limit_park_api_body_lists_limited_providers() {
+         let now = chrono::Utc::now();
+diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
+index 567ba33..92be614 100644
+--- a/crates/zeroclaw-gateway/src/ws.rs
++++ b/crates/zeroclaw-gateway/src/ws.rs
+@@ -1856,7 +1856,7 @@ where
+         };
+         if !announced {
+             announced = true;
+-            let head = match pending.park.as_ref() {
++            let mut head = match pending.park.as_ref() {
+                 // Waiting for a rate limit to reset: not running yet.
+                 Some(info) => {
+                     announced_park = Some(pending.turn_id.clone());
+@@ -1883,6 +1883,9 @@ where
+                     "attempt": pending.attempt,
+                 }),
+             };
++            if let Some(prompt) = crate::ws_turn_watch::TurnPrompt::journaled(&pending.turn_id) {
++                prompt.insert_into(&mut head);
++            }
+             if sender.send(Message::Text(head.to_string().into())).await.is_err() {
+                 return false;
+             }
+@@ -1928,6 +1931,9 @@ where
+         head["resumed"] = serde_json::Value::Bool(true);
+         head["attempt"] = serde_json::Value::from(attached.attempt);
+     }
++    if let Some(prompt) = attached.prompt.as_ref() {
++        prompt.insert_into(&mut head);
++    }
+     // A client told `pending` already has its head; it gets the frames.
+     // A socket told about a rate-limit wait (`running: false`) learns the
+     // turn now runs.
+@@ -3383,6 +3389,12 @@ where
+             ready: std::sync::atomic::AtomicBool::new(spec.resume.is_none()),
+         },
+     );
++    // A resumed turn keeps its original prompt time (journal row 0).
++    turn_watch.set_prompt(if spec.resume.is_some() {
++        crate::ws_turn_watch::TurnPrompt::for_turn(&turn_id, content)
++    } else {
++        crate::ws_turn_watch::TurnPrompt::new(content)
++    });
+     // Durable steps, so a daemon restart resumes this turn instead of losing
+     // it. A resume claims its pending entry only now that the turn is
+     // visible, so an attach in between never finds it gone.
+diff --git a/crates/zeroclaw-gateway/src/ws_channel.rs b/crates/zeroclaw-gateway/src/ws_channel.rs
+index a4dfc11..d7c87ff 100644
+--- a/crates/zeroclaw-gateway/src/ws_channel.rs
++++ b/crates/zeroclaw-gateway/src/ws_channel.rs
+@@ -347,6 +347,11 @@ fn start_turn(start: ChannelTurnStart) -> Arc<GatewayTurnSink> {
+             ready: AtomicBool::new(false),
+         },
+     );
++    // A resumed turn keeps its original prompt time (journal row 0).
++    recorder.set_prompt(crate::ws_turn_watch::TurnPrompt::for_turn(
++        &start.turn_id,
++        &start.prompt,
++    ));
+     recorder.record(&json!({
+         "type": "channel_turn",
+         "turn_id": start.turn_id,
+@@ -761,6 +766,9 @@ impl ChannelSocket<'_> {
+             head["resumed"] = Value::Bool(true);
+             head["attempt"] = Value::from(attached.attempt);
+         }
++        if let Some(prompt) = attached.prompt.as_ref() {
++            prompt.insert_into(&mut head);
++        }
+         ::zeroclaw_log::record!(
+             INFO,
+             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+@@ -1054,6 +1062,7 @@ mod tests {
+             message_id: format!("zcweb-{key}"),
+             attempt: 0,
+             channel_id: "whatsapp.default".into(),
++            prompt: format!("prompt of {key}"),
+             cancel: cancel.clone(),
+         })
+     }
+@@ -1074,6 +1083,10 @@ mod tests {
+         });
+         let mut attached = crate::ws_turn_watch::attach(key).expect("running channel turn");
+         assert_eq!(attached.turn_id, format!("turn-{key}"));
++        assert_eq!(
++            attached.prompt.as_ref().map(|p| p.content.as_str()),
++            Some("prompt of cross_channel_frames_key")
++        );
+         let kinds: Vec<_> = attached
+             .replay
+             .iter()
+diff --git a/crates/zeroclaw-gateway/src/ws_turn_watch.rs b/crates/zeroclaw-gateway/src/ws_turn_watch.rs
+index 7a7cfab..62dba2b 100644
+--- a/crates/zeroclaw-gateway/src/ws_turn_watch.rs
++++ b/crates/zeroclaw-gateway/src/ws_turn_watch.rs
+@@ -42,6 +42,46 @@ pub enum SteerOutcome {
+     NoTurn,
+ }
+ 
++/// The user message that started a turn, as the agent received it, and
++/// when the turn started (a resumed turn's original start).
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct TurnPrompt {
++    pub content: String,
++    pub at: chrono::DateTime<chrono::Utc>,
++}
++
++impl TurnPrompt {
++    /// A turn starting now with `content`.
++    pub fn new(content: &str) -> Self {
++        Self {
++            content: content.to_string(),
++            at: chrono::Utc::now(),
++        }
++    }
++
++    /// The journaled prompt of `turn_id` (survives resumes and rate-limit
++    /// waits), if it has a journal.
++    pub fn journaled(turn_id: &str) -> Option<Self> {
++        let prompt = zeroclaw_infra::turn_journal::prompt(turn_id)?;
++        Some(Self {
++            content: prompt.content,
++            at: chrono::DateTime::from_timestamp_millis(prompt.started_at_ms)?,
++        })
++    }
++
++    /// The journaled prompt of `turn_id`, else `content` starting now.
++    pub fn for_turn(turn_id: &str, content: &str) -> Self {
++        Self::journaled(turn_id).unwrap_or_else(|| Self::new(content))
++    }
++
++    /// Set `prompt` and `prompt_at` (RFC3339) on a JSON object.
++    pub fn insert_into(&self, entry: &mut serde_json::Value) {
++        entry["prompt"] = serde_json::Value::String(self.content.clone());
++        entry["prompt_at"] =
++            serde_json::Value::String(self.at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
++    }
++}
++
+ #[derive(Default)]
+ struct Inner {
+     frames: Vec<serde_json::Value>,
+@@ -50,6 +90,7 @@ struct Inner {
+     /// The last terminal frame (`done`, `error`, `aborted`,
+     /// `rate_limit_wait`), reported when the turn ends.
+     terminal: Option<serde_json::Value>,
++    prompt: Option<TurnPrompt>,
+ }
+ 
+ struct TurnWatch {
+@@ -94,6 +135,11 @@ fn start_watch(session_key: &str, turn_id: &str, inbox: Option<TurnInbox>) -> Tu
+ }
+ 
+ impl TurnRecorder {
++    /// The user message that started the turn (`attach`, `/api/sessions/running`).
++    pub fn set_prompt(&self, prompt: TurnPrompt) {
++        self.0.inner.lock().prompt = Some(prompt);
++    }
++
+     /// Let steering reach the turn (see [`TurnInbox::ready`]).
+     pub fn open_inbox(&self) {
+         if let Some(inbox) = &self.0.inbox {
+@@ -151,6 +197,8 @@ pub struct Attached {
+     pub turn_id: String,
+     /// 0 for a fresh turn, n for the n-th resume of a killed one.
+     pub attempt: i64,
++    /// The user message that started the turn, when known.
++    pub prompt: Option<TurnPrompt>,
+     /// Frames the turn sent before the attach, streamed deltas merged.
+     pub replay: Vec<serde_json::Value>,
+     /// Frames after the attach; closed once the turn has ended.
+@@ -170,6 +218,7 @@ pub fn attach(session_key: &str) -> Option<Attached> {
+     Some(Attached {
+         turn_id: watch.turn_id.clone(),
+         attempt: watch.inbox.as_ref().map_or(0, |inbox| inbox.attempt),
++        prompt: inner.prompt.clone(),
+         replay: inner.frames.clone(),
+         live,
+     })
+@@ -212,6 +261,20 @@ pub fn is_running(session_key: &str) -> bool {
+         .is_some_and(|watch| watch.inbox.is_some() && !watch.inner.lock().ended)
+ }
+ 
++/// The prompt of the session's running turn, else of its killed or parked
++/// turn waiting to resume (from the journal).
++pub fn prompt(session_key: &str) -> Option<TurnPrompt> {
++    let watch = registry().lock().get(session_key).cloned();
++    if let Some(watch) = watch {
++        let inner = watch.inner.lock();
++        if !inner.ended {
++            return inner.prompt.clone();
++        }
++    }
++    let pending = zeroclaw_infra::turn_journal::pending(session_key)?;
++    TurnPrompt::journaled(&pending.turn_id)
++}
++
+ /// Pending approvals / `ask_user` questions of the session's running turn.
+ pub fn approvals(session_key: &str) -> Option<PendingApprovals> {
+     let watch = registry().lock().get(session_key).cloned()?;
+@@ -311,6 +374,34 @@ mod tests {
+         drop(rec);
+     }
+ 
++    #[test]
++    fn ws_turn_watch_prompt_reaches_attach_and_running_until_the_end() {
++        let rec = start("gw_watch_prompt", "turn-1");
++        assert_eq!(attach("gw_watch_prompt").unwrap().prompt, None);
++        assert_eq!(prompt("gw_watch_prompt"), None);
++        let at = chrono::DateTime::from_timestamp_millis(1_700_000_000_123).unwrap();
++        rec.set_prompt(TurnPrompt {
++            content: "fix the build".into(),
++            at,
++        });
++        let attached = attach("gw_watch_prompt").unwrap();
++        assert_eq!(attached.prompt.as_ref().unwrap().content, "fix the build");
++        assert_eq!(prompt("gw_watch_prompt").unwrap().at, at);
++
++        let mut head = json!({"type": "attached"});
++        attached.prompt.unwrap().insert_into(&mut head);
++        assert_eq!(
++            head,
++            json!({
++                "type": "attached",
++                "prompt": "fix the build",
++                "prompt_at": "2023-11-14T22:13:20.123Z",
++            })
++        );
++        drop(rec);
++        assert_eq!(prompt("gw_watch_prompt"), None, "ended turn has no prompt");
++    }
++
+     #[test]
+     fn ws_turn_watch_no_running_turn() {
+         assert!(attach("gw_watch_none").is_none());
+diff --git a/crates/zeroclaw-infra/src/turn_journal.rs b/crates/zeroclaw-infra/src/turn_journal.rs
+index 878e958..d2b89ae 100644
+--- a/crates/zeroclaw-infra/src/turn_journal.rs
++++ b/crates/zeroclaw-infra/src/turn_journal.rs
+@@ -130,6 +130,14 @@ pub struct JournalRow {
+     pub created_at_ms: i64,
+ }
+ 
++/// The user message a journaled turn started with (row 0's `content`) and
++/// when it started; kept across resumes and rate-limit waits.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct TurnPrompt {
++    pub content: String,
++    pub started_at_ms: i64,
++}
++
+ /// Row 0 of a journaled turn plus its newest step time.
+ #[derive(Debug, Clone, PartialEq)]
+ pub struct TurnHead {
+@@ -530,6 +538,27 @@ impl JournalStore {
+         Ok(())
+     }
+ 
++    /// Row 0 of a turn: the user message that started it and when.
++    pub fn prompt(&self, turn_id: &str) -> rusqlite::Result<Option<TurnPrompt>> {
++        let row = self
++            .conn
++            .lock()
++            .query_row(
++                "SELECT payload, created_at FROM turn_journal \
++                 WHERE turn_id = ?1 AND seq = 0 AND kind = ?2",
++                params![turn_id, RowKind::User.as_str()],
++                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
++            )
++            .optional()?;
++        Ok(row.and_then(|(payload, started_at_ms)| {
++            let payload: serde_json::Value = serde_json::from_str(&payload).ok()?;
++            Some(TurnPrompt {
++                content: payload["content"].as_str()?.to_string(),
++                started_at_ms,
++            })
++        }))
++    }
++
+     pub fn delete_turn(&self, turn_id: &str) -> rusqlite::Result<usize> {
+         self.conn.lock().execute(
+             "DELETE FROM turn_journal WHERE turn_id = ?1",
+@@ -1201,6 +1230,26 @@ pub fn cancel_park(session_key: &str) -> Option<(PendingResume, Vec<JournalRow>)
+     Some((cancelled, rows))
+ }
+ 
++/// The journaled prompt of turn `turn_id`; `None` without a journal or row 0.
++pub fn prompt(turn_id: &str) -> Option<TurnPrompt> {
++    match store()?.prompt(turn_id) {
++        Ok(prompt) => prompt,
++        Err(error) => {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Read)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({
++                        "trace_id": turn_id,
++                        "error": error.to_string(),
++                    })),
++                "turn journal: reading a turn's prompt failed"
++            );
++            None
++        }
++    }
++}
++
+ /// A steering message the running turn `turn_id` accepted: journaled until
+ /// the turn takes it, so a death before that still delivers it on resume.
+ /// False when the turn has no journal.
+@@ -1383,6 +1432,39 @@ mod tests {
+         assert_eq!(pending[0].stopped_at_ms, Some(now - 2_000));
+     }
+ 
++    #[test]
++    fn turn_resume_prompt_survives_resume() {
++        let store = JournalStore::open_in_memory().unwrap();
++        assert_eq!(store.prompt("t").unwrap(), None);
++        store
++            .begin(
++                "t",
++                "gw_a",
++                Origin::Ws,
++                &json!({}),
++                &json!({"content": "do it"}),
++            )
++            .unwrap();
++        store
++            .conn
++            .lock()
++            .execute("UPDATE turn_journal SET created_at = 1000", [])
++            .unwrap();
++        store
++            .append("t", RowKind::Steer, &json!({"content": "also"}))
++            .unwrap();
++        store.bump_attempt("t").unwrap();
++        assert_eq!(
++            store.prompt("t").unwrap(),
++            Some(TurnPrompt {
++                content: "do it".into(),
++                started_at_ms: 1000,
++            })
++        );
++        store.delete_turn("t").unwrap();
++        assert_eq!(store.prompt("t").unwrap(), None);
++    }
++
+     #[test]
+     fn turn_resume_stop_stamp_cleared_by_resume() {
+         let store = JournalStore::open_in_memory().unwrap();
+-- 
+2.56.1
+

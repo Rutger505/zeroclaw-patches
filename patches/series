@@ -24,3 +24,4 @@
 0023-gateway-session-search.patch
 0024-agent-session-outbox.patch
 0025-tools-ask-user-origin-channel.patch
+0026-gateway-running-turn-prompt.patch

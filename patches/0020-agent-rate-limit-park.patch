@@ -1,4 +1,4 @@
-From 019f735b83abe3d9ad42120d561b98802a7abb07 Mon Sep 17 00:00:00 2001
+From 81fda1b4aa0db31f7f88fdfa1bd2bcb60fc0e839 Mon Sep 17 00:00:00 2001
 From: x <a@b>
 Date: Sun, 6 Dec 2026 13:38:21 +0000
 Subject: [PATCH] feat(agent): park rate-limited turns until the provider
@@ -13,14 +13,14 @@ Subject: [PATCH] feat(agent): park rate-limited turns until the provider
  crates/zeroclaw-gateway/src/ws.rs             | 253 +++++++-
  crates/zeroclaw-gateway/src/ws_channel.rs     |  24 +
  crates/zeroclaw-infra/src/lib.rs              |   1 +
- crates/zeroclaw-infra/src/rate_limits.rs      | 118 ++++
- crates/zeroclaw-infra/src/turn_journal.rs     | 565 +++++++++++++++++-
+ crates/zeroclaw-infra/src/rate_limits.rs      | 439 ++++++++++++++
+ crates/zeroclaw-infra/src/turn_journal.rs     | 568 +++++++++++++++++-
  crates/zeroclaw-providers/src/reliable.rs     | 173 +++++-
  crates/zeroclaw-runtime/src/agent/mod.rs      |   1 +
  .../src/agent/rate_limit_park.rs              | 201 +++++++
  .../src/agent/turn_journal.rs                 |  18 +
  crates/zeroclaw-runtime/src/cron/scheduler.rs | 178 ++++++
- 15 files changed, 1862 insertions(+), 28 deletions(-)
+ 15 files changed, 2186 insertions(+), 28 deletions(-)
  create mode 100644 crates/zeroclaw-infra/src/rate_limits.rs
  create mode 100644 crates/zeroclaw-runtime/src/agent/rate_limit_park.rs
 
@@ -884,18 +884,36 @@ index 09386ad..d3b859f 100644
  pub mod session_sqlite;
 diff --git a/crates/zeroclaw-infra/src/rate_limits.rs b/crates/zeroclaw-infra/src/rate_limits.rs
 new file mode 100644
-index 0000000..68932f1
+index 0000000..d57de3d
 --- /dev/null
 +++ b/crates/zeroclaw-infra/src/rate_limits.rs
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,439 @@
 +//! Process-wide view of the provider rate limits turns ran into, per provider
 +//! (`<family>.<alias>`): a limit on one provider never says anything about
-+//! another. In memory only; `GET /api/rate-limits` shows it.
++//! another. `GET /api/rate-limits` shows it.
++//!
++//! Once startup [`load`]s it, the registry is persisted in the session
++//! store's `sessions.db` (`provider_rate_limits`), so a restart does not send
++//! held work into a still-full window. Loading drops rows whose reset has
++//! passed; a limit expiring later goes from memory and the table alike.
++//! Persistence failures are logged and never fail a turn.
 +
 +use chrono::{DateTime, Utc};
 +use parking_lot::Mutex;
++use rusqlite::{Connection, params};
 +use std::collections::HashMap;
-+use std::sync::LazyLock;
++use std::path::{Path, PathBuf};
++use std::sync::{LazyLock, OnceLock};
++
++const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
++
++/// The persisted registry; times are unix milliseconds. Idempotent.
++pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS provider_rate_limits (
++        provider   TEXT PRIMARY KEY,
++        resume_at  INTEGER NOT NULL,
++        \"window\" TEXT,
++        noted_at   INTEGER NOT NULL
++     );";
 +
 +/// One provider's current limit.
 +#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -909,13 +927,209 @@ index 0000000..68932f1
 +    pub noted_at: DateTime<Utc>,
 +}
 +
++/// The `provider_rate_limits` table, on its own connection to the session
++/// store.
++struct Store {
++    conn: Mutex<Connection>,
++}
++
++impl std::fmt::Debug for Store {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("Store").finish_non_exhaustive()
++    }
++}
++
++impl Store {
++    fn open(db_path: &Path) -> rusqlite::Result<Self> {
++        let conn = Connection::open(db_path)?;
++        conn.busy_timeout(BUSY_TIMEOUT)?;
++        // Same mode the session backend uses; persisted in the file.
++        let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
++        conn.execute_batch(SCHEMA)?;
++        Ok(Self {
++            conn: Mutex::new(conn),
++        })
++    }
++
++    fn upsert(&self, limit: &ProviderLimit) -> rusqlite::Result<()> {
++        self.conn.lock().execute(
++            "INSERT OR REPLACE INTO provider_rate_limits (provider, resume_at, \"window\", noted_at)
++             VALUES (?1, ?2, ?3, ?4)",
++            params![
++                limit.provider,
++                limit.resume_at.timestamp_millis(),
++                limit.window,
++                limit.noted_at.timestamp_millis()
++            ],
++        )?;
++        Ok(())
++    }
++
++    /// Delete the limits that reset by `now`; how many went.
++    fn delete_expired(&self, now: DateTime<Utc>) -> rusqlite::Result<usize> {
++        self.conn.lock().execute(
++            "DELETE FROM provider_rate_limits WHERE resume_at <= ?1",
++            params![now.timestamp_millis()],
++        )
++    }
++
++    fn all(&self) -> rusqlite::Result<Vec<ProviderLimit>> {
++        let conn = self.conn.lock();
++        let mut stmt = conn.prepare(
++            "SELECT provider, resume_at, \"window\", noted_at FROM provider_rate_limits",
++        )?;
++        let rows = stmt.query_map([], |row| {
++            Ok((
++                row.get::<_, String>(0)?,
++                row.get::<_, i64>(1)?,
++                row.get::<_, Option<String>>(2)?,
++                row.get::<_, i64>(3)?,
++            ))
++        })?;
++        let mut limits = Vec::new();
++        for row in rows {
++            let (provider, resume_at_ms, window, noted_at_ms) = row?;
++            let (Some(resume_at), Some(noted_at)) = (
++                DateTime::from_timestamp_millis(resume_at_ms),
++                DateTime::from_timestamp_millis(noted_at_ms),
++            ) else {
++                continue;
++            };
++            limits.push(ProviderLimit {
++                provider,
++                resume_at,
++                window,
++                noted_at,
++            });
++        }
++        Ok(limits)
++    }
++}
++
++fn open_store(db_path: &Path) -> Option<Store> {
++    if let Some(dir) = db_path.parent()
++        && let Err(error) = std::fs::create_dir_all(dir)
++    {
++        ::zeroclaw_log::record!(
++            WARN,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load)
++                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                .with_attrs(::serde_json::json!({"error": error.to_string()})),
++            "provider rate limits kept in memory only: sessions directory unavailable"
++        );
++        return None;
++    }
++    match Store::open(db_path) {
++        Ok(store) => {
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load),
++                "provider rate limit store opened"
++            );
++            Some(store)
++        }
++        Err(error) => {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({"error": error.to_string()})),
++                "provider rate limits kept in memory only: opening the store failed"
++            );
++            None
++        }
++    }
++}
++
 +/// Limits by provider.
 +#[derive(Debug, Default)]
 +pub struct Registry {
 +    limits: Mutex<HashMap<String, ProviderLimit>>,
++    /// Set by [`Registry::load`]; without it nothing is persisted.
++    db_path: OnceLock<PathBuf>,
++    /// Opened on first use; `None`: opening failed (logged once).
++    store: OnceLock<Option<Store>>,
 +}
 +
 +impl Registry {
++    /// Persist the registry in `db_path` from now on and take in the limits
++    /// a previous process left there that have not reset by `now`; rows
++    /// that have are deleted. Returns how many were loaded. A missing file
++    /// is not created here (the first note does). Only the first call acts.
++    pub fn load(&self, db_path: &Path, now: DateTime<Utc>) -> usize {
++        if self.db_path.set(db_path.to_path_buf()).is_err() {
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip),
++                "provider rate limits already loaded"
++            );
++            return 0;
++        }
++        if !db_path.exists() {
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load)
++                    .with_attrs(::serde_json::json!({"loaded": 0})),
++                "no session store yet: no persisted provider rate limits"
++            );
++            return 0;
++        }
++        let Some(store) = self.store() else {
++            return 0;
++        };
++        let dropped = match store.delete_expired(now) {
++            Ok(dropped) => dropped,
++            Err(error) => {
++                ::zeroclaw_log::record!(
++                    WARN,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Delete)
++                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                        .with_attrs(::serde_json::json!({"error": error.to_string()})),
++                    "deleting expired provider rate limits failed; they are skipped"
++                );
++                0
++            }
++        };
++        let persisted = match store.all() {
++            Ok(persisted) => persisted,
++            Err(error) => {
++                ::zeroclaw_log::record!(
++                    WARN,
++                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load)
++                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                        .with_attrs(::serde_json::json!({"error": error.to_string()})),
++                    "loading persisted provider rate limits failed; starting without them"
++                );
++                return 0;
++            }
++        };
++        let mut loaded = 0;
++        {
++            let mut limits = self.limits.lock();
++            for limit in persisted {
++                // Reset already (its delete failed), or noted again by this
++                // process, which is newer.
++                if limit.resume_at <= now || limits.contains_key(&limit.provider) {
++                    continue;
++                }
++                limits.insert(limit.provider.clone(), limit);
++                loaded += 1;
++            }
++        }
++        ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load)
++                .with_attrs(::serde_json::json!({"loaded": loaded, "expired_dropped": dropped})),
++            "loaded provider rate limits"
++        );
++        loaded
++    }
++
++    fn store(&self) -> Option<&Store> {
++        let db_path = self.db_path.get()?;
++        self.store.get_or_init(|| open_store(db_path)).as_ref()
++    }
++
 +    /// Record that `provider` is rate limited until `resume_at`. A later
 +    /// note for the same provider replaces the earlier one.
 +    pub fn note(
@@ -925,32 +1139,80 @@ index 0000000..68932f1
 +        window: Option<&str>,
 +        now: DateTime<Utc>,
 +    ) {
-+        self.limits.lock().insert(
-+            provider.to_string(),
-+            ProviderLimit {
-+                provider: provider.to_string(),
-+                resume_at,
-+                window: window.map(str::to_string),
-+                noted_at: now,
-+            },
-+        );
++        let limit = ProviderLimit {
++            provider: provider.to_string(),
++            resume_at,
++            window: window.map(str::to_string),
++            noted_at: now,
++        };
++        self.limits
++            .lock()
++            .insert(provider.to_string(), limit.clone());
++        if let Some(store) = self.store()
++            && let Err(error) = store.upsert(&limit)
++        {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Save)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({
++                        "provider": provider,
++                        "error": error.to_string(),
++                    })),
++                "persisting provider rate limit failed; a restart forgets it"
++            );
++        }
 +    }
 +
-+    /// Unexpired limits, soonest reset first; expired ones are dropped.
++    /// Unexpired limits, soonest reset first; expired ones are dropped,
++    /// from the persisted table too.
 +    pub fn active(&self, now: DateTime<Utc>) -> Vec<ProviderLimit> {
 +        let mut limits = self.limits.lock();
++        let before = limits.len();
 +        limits.retain(|_, limit| limit.resume_at > now);
++        let expired = before - limits.len();
 +        let mut active: Vec<ProviderLimit> = limits.values().cloned().collect();
++        drop(limits);
 +        active.sort_by(|a, b| {
 +            a.resume_at
 +                .cmp(&b.resume_at)
 +                .then(a.provider.cmp(&b.provider))
 +        });
++        if expired > 0 {
++            self.forget_expired(expired, now);
++        }
 +        active
++    }
++
++    fn forget_expired(&self, expired: usize, now: DateTime<Utc>) {
++        ::zeroclaw_log::record!(
++            DEBUG,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Delete)
++                .with_attrs(::serde_json::json!({"expired": expired})),
++            "provider rate limits reset; dropping them"
++        );
++        if let Some(store) = self.store()
++            && let Err(error) = store.delete_expired(now)
++        {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Delete)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({"error": error.to_string()})),
++                "deleting expired provider rate limits failed; the next load skips them"
++            );
++        }
 +    }
 +}
 +
 +static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::default);
++
++/// Persist the process registry in `db_path` (the session store) and load
++/// what a previous process left there. Startup calls it before any turn is
++/// resumed or outbox item sent; without it (CLI, tests) it stays in memory.
++pub fn load(db_path: &Path) -> usize {
++    REGISTRY.load(db_path, Utc::now())
++}
 +
 +/// Record a rate limit in the process registry.
 +pub fn note(provider: &str, resume_at: DateTime<Utc>, window: Option<&str>) {
@@ -1005,9 +1267,68 @@ index 0000000..68932f1
 +        assert!(json.get("window").is_none());
 +        assert_eq!(json["provider"], "openai.free14");
 +    }
++
++    fn at(raw: &str) -> DateTime<Utc> {
++        DateTime::parse_from_rfc3339(raw)
++            .unwrap()
++            .with_timezone(&Utc)
++    }
++
++    fn rows(db_path: &Path) -> i64 {
++        Connection::open(db_path)
++            .unwrap()
++            .query_row("SELECT COUNT(*) FROM provider_rate_limits", [], |row| {
++                row.get(0)
++            })
++            .unwrap()
++    }
++
++    #[test]
++    fn rate_limit_park_registry_survives_reopen() {
++        let dir = tempfile::TempDir::new().unwrap();
++        let db_path = dir.path().join("sessions").join("sessions.db");
++        let now = at("2026-12-06T12:00:00Z");
++        let hour = chrono::TimeDelta::hours(1);
++        let first = Registry::default();
++        // No store yet: nothing to load, and loading does not create one.
++        assert_eq!(first.load(&db_path, now), 0);
++        assert!(!db_path.exists());
++        first.note("anthropic.opus", now + hour, Some("five_hour"), now);
++        first.note("openai.free14", now + hour * 3, None, now);
++        assert_eq!(rows(&db_path), 2);
++        // A second load of the same registry does nothing.
++        assert_eq!(first.load(&db_path, now), 0);
++        // The next process sees both, unchanged.
++        let reopened = Registry::default();
++        assert_eq!(reopened.load(&db_path, now), 2);
++        assert_eq!(reopened.active(now), first.active(now));
++        assert_eq!(reopened.active(now)[0].window.as_deref(), Some("five_hour"));
++    }
++
++    #[test]
++    fn rate_limit_park_registry_drops_expired_rows_on_load() {
++        let dir = tempfile::TempDir::new().unwrap();
++        let db_path = dir.path().join("sessions.db");
++        let now = at("2026-12-06T12:00:00Z");
++        let hour = chrono::TimeDelta::hours(1);
++        let first = Registry::default();
++        first.load(&db_path, now);
++        first.note("anthropic.opus", now + hour, None, now);
++        first.note("openai.free14", now + hour * 3, None, now);
++        // Restarted after the first limit reset: it is dropped, row included.
++        let reopened = Registry::default();
++        assert_eq!(reopened.load(&db_path, now + hour * 2), 1);
++        assert_eq!(rows(&db_path), 1);
++        let active = reopened.active(now + hour * 2);
++        assert_eq!(active.len(), 1);
++        assert_eq!(active[0].provider, "openai.free14");
++        // Expiring while running deletes the row as well.
++        assert!(reopened.active(now + hour * 3).is_empty());
++        assert_eq!(rows(&db_path), 0);
++    }
 +}
 diff --git a/crates/zeroclaw-infra/src/turn_journal.rs b/crates/zeroclaw-infra/src/turn_journal.rs
-index a2a7492..f55bc45 100644
+index a2a7492..024161c 100644
 --- a/crates/zeroclaw-infra/src/turn_journal.rs
 +++ b/crates/zeroclaw-infra/src/turn_journal.rs
 @@ -27,6 +27,10 @@ use std::sync::{LazyLock, OnceLock};
@@ -1281,7 +1602,17 @@ index a2a7492..f55bc45 100644
  static DB_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
  static STORE: OnceLock<Option<JournalStore>> = OnceLock::new();
  static PENDING: LazyLock<Mutex<HashMap<String, PendingResume>>> = LazyLock::new(Default::default);
-@@ -658,6 +844,38 @@ fn recover_with(store: &JournalStore, include: impl Fn(&TurnHead) -> bool) -> Ve
+@@ -557,6 +743,9 @@ pub fn process_stopping() -> bool {
+ pub fn recover_at_boot(data_dir: &Path) -> Vec<PendingResume> {
+     let db_path = data_dir.join("sessions").join("sessions.db");
+     let _ = DB_PATH.set(db_path.clone());
++    // Provider rate limits a previous process noted live in the same file:
++    // loaded before a resume can run into a still-full window.
++    crate::rate_limits::load(&db_path);
+     // No store yet: nothing to recover, and startup must not create one.
+     // The first journaled turn opens it.
+     if !db_path.exists() {
+@@ -658,6 +847,38 @@ fn recover_with(store: &JournalStore, include: impl Fn(&TurnHead) -> bool) -> Ve
              "turn journal: journaled turn classified"
          );
          match (decision, head.origin) {
@@ -1320,7 +1651,7 @@ index a2a7492..f55bc45 100644
              (BootDecision::Resume, Some(origin)) => {
                  let rows = store.rows(&head.turn_id).unwrap_or_default();
                  if let Err(error) = store.bump_attempt(&head.turn_id) {
-@@ -735,6 +953,8 @@ fn recover_with(store: &JournalStore, include: impl Fn(&TurnHead) -> bool) -> Ve
+@@ -735,6 +956,8 @@ fn recover_with(store: &JournalStore, include: impl Fn(&TurnHead) -> bool) -> Ve
                      target: head.target,
                      attempt: head.attempt + 1,
                      stopped_at_ms: head.stopped_at_ms,
@@ -1329,7 +1660,7 @@ index a2a7492..f55bc45 100644
                  });
              }
              (decision, _) => {
-@@ -834,6 +1054,148 @@ pub fn claim_pending(
+@@ -834,6 +1057,148 @@ pub fn claim_pending(
      registry.remove(session_key)
  }
  
@@ -1478,7 +1809,7 @@ index a2a7492..f55bc45 100644
  /// A steering message the running turn `turn_id` accepted: journaled until
  /// the turn takes it, so a death before that still delivers it on resume.
  /// False when the turn has no journal.
-@@ -866,8 +1228,17 @@ pub fn journal_steer(turn_id: &str, content: &str) -> bool {
+@@ -866,8 +1231,17 @@ pub fn journal_steer(turn_id: &str, content: &str) -> bool {
  /// A steering message for a session whose killed turn has not resumed yet:
  /// journal it so the resumed run gets it. False when nothing is pending.
  pub fn journal_steer_if_pending(session_key: &str, content: &str) -> bool {
@@ -1497,7 +1828,7 @@ index a2a7492..f55bc45 100644
          return false;
      };
      let Some(store) = store() else {
-@@ -921,6 +1292,18 @@ mod tests {
+@@ -921,6 +1295,18 @@ mod tests {
              attempt,
              last_step_ms,
              stopped_at_ms: None,
@@ -1516,7 +1847,7 @@ index a2a7492..f55bc45 100644
          }
      }
  
-@@ -1069,6 +1452,180 @@ mod tests {
+@@ -1069,6 +1455,180 @@ mod tests {
              store.rows("t").unwrap()[0].payload,
              json!({"content": "hi"})
          );

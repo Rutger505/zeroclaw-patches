@@ -1,0 +1,142 @@
+From 9dc1ede06d2657f6d9239ecfb48cfb588934deeb Mon Sep 17 00:00:00 2001
+From: Rocky <rocky@zeroclaw>
+Date: Sat, 12 Dec 2026 20:22:35 +0000
+Subject: [PATCH] feat(gateway): first_input_tokens in the ws done frame
+
+last_input_tokens is the input of a turn's last model call, so after a
+tool loop it includes every tool result of that turn. Persisted history
+keeps only user messages and final answers, so that number overstates
+what the next turn re-sends (and pays uncached once the prompt cache
+expired).
+
+UsageFold now also records the input tokens of the turn's first accepted
+model call (system prompt, tool schemas, persisted history, the new user
+message): rejected attempts before it and spawn_subagent usage don't
+count. The /ws/chat done frame and the gateway_ws_turn trace record carry
+it as first_input_tokens (null when that call reported no usage). The
+core chat path (scoped dashboard sessions) is unchanged.
+---
+ crates/zeroclaw-gateway/src/ws.rs | 72 +++++++++++++++++++++++++++++++
+ 1 file changed, 72 insertions(+)
+
+diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
+index 92be614..8fcdd24 100644
+--- a/crates/zeroclaw-gateway/src/ws.rs
++++ b/crates/zeroclaw-gateway/src/ws.rs
+@@ -2925,6 +2925,12 @@ struct UsageFold {
+     last_provider_ref: Option<String>,
+     last_model: Option<String>,
+     last_input_tokens: Option<u64>,
++    /// Input tokens of the turn's first accepted model call: system prompt,
++    /// tool schemas and persisted history, before any tool output. That
++    /// prefix (plus the final answer) is what the next turn re-sends;
++    /// `last_input_tokens` also counts this turn's tool loop, which is not
++    /// persisted.
++    first_input_tokens: Option<u64>,
+     last_context_token_budget: Option<u64>,
+     last_model_context_window: Option<u64>,
+     usage_by_provider: std::collections::HashMap<(String, String), ProviderUsageEntry>,
+@@ -2952,6 +2958,12 @@ impl UsageFold {
+         frame["subagent_output_tokens"] = serde_json::json!(self.subagent_output_tokens);
+     }
+ 
++    /// `first_input_tokens` on a terminal frame (null when the first
++    /// accepted call reported no usage).
++    fn insert_first_input_tokens(&self, frame: &mut serde_json::Value) {
++        frame["first_input_tokens"] = serde_json::json!(self.first_input_tokens);
++    }
++
+     fn fold(&mut self, event: zeroclaw_api::agent::TurnEvent, subagent: bool) {
+         let zeroclaw_api::agent::TurnEvent::Usage {
+             input_tokens,
+@@ -2993,6 +3005,10 @@ impl UsageFold {
+                 self.subagent_output_tokens = Some(self.subagent_output_tokens.unwrap_or(0) + ot);
+             }
+         } else if accepted {
++            // No serving identity yet = this is the turn's first accepted call.
++            if self.last_provider_ref.is_none() {
++                self.first_input_tokens = input_tokens;
++            }
+             self.last_provider_ref = Some(provider_ref.clone());
+             self.last_model = Some(served_model.clone());
+             self.last_context_token_budget = context_token_budget;
+@@ -4222,6 +4238,7 @@ where
+             let safeguard_notice = outcome.safeguard_fallback.as_ref();
+             let mut done = build_done_frame_json(&meta, &usage_by_provider_vec);
+             usage_fold.insert_subagent_totals(&mut done);
++            usage_fold.insert_first_input_tokens(&mut done);
+             if let Some(journal) = turn_journal.as_ref().filter(|journal| journal.resumed()) {
+                 done["resumed"] = serde_json::Value::Bool(true);
+                 done["attempt"] = serde_json::Value::from(journal.attempt());
+@@ -4263,6 +4280,7 @@ where
+                         "subagent_output_tokens": usage_fold.subagent_output_tokens,
+                         "cost_usd": cost_usd,
+                         "last_input_tokens": usage_fold.last_input_tokens,
++                        "first_input_tokens": usage_fold.first_input_tokens,
+                         "trace_id": turn_id,
+                     })),
+                 "gateway_ws_turn"
+@@ -8578,6 +8596,60 @@ data: {\"type\":\"message_stop\"}\n\n",
+         }
+     }
+ 
++    /// `first_input_tokens` is the first accepted call's input: rejected
++    /// attempts before it and subagent usage don't count, later calls don't
++    /// move it.
++    #[test]
++    fn first_input_tokens_is_the_first_accepted_call() {
++        let mut fold = UsageFold::default();
++        fold.apply(usage_event(
++            "anthropic.default",
++            "opus",
++            Some(900),
++            None,
++            Some(0),
++            Some(0.0),
++            false,
++        ));
++        fold.apply(usage_event(
++            "anthropic.default",
++            "opus",
++            Some(1000),
++            None,
++            Some(10),
++            Some(0.1),
++            true,
++        ));
++        fold.apply_subagent(usage_event(
++            "openai.default",
++            "mini",
++            Some(300),
++            None,
++            Some(5),
++            Some(0.0),
++            true,
++        ));
++        fold.apply(usage_event(
++            "anthropic.default",
++            "opus",
++            Some(5000),
++            None,
++            Some(20),
++            Some(0.2),
++            true,
++        ));
++
++        assert_eq!(fold.first_input_tokens, Some(1000));
++        assert_eq!(fold.last_input_tokens, Some(5000));
++        let mut frame = serde_json::json!({ "type": "done" });
++        fold.insert_first_input_tokens(&mut frame);
++        assert_eq!(frame["first_input_tokens"], 1000);
++
++        let mut empty = serde_json::json!({ "type": "done" });
++        UsageFold::default().insert_first_input_tokens(&mut empty);
++        assert!(empty["first_input_tokens"].is_null());
++    }
++
+     /// `spawn_subagent` usage (accepted and rejected) bills into the totals
+     /// and the breakdown, shows up in the `subagent_*` fields, and leaves the
+     /// parent's accepted-serving snapshot alone.
+-- 
+2.56.1
+

@@ -1,4 +1,4 @@
-From 6572c6f7fba467b9a1b08a19ca3ef29720d97e7a Mon Sep 17 00:00:00 2001
+From c487ec1dc2086f6297cb76604b3f4547e61b5784 Mon Sep 17 00:00:00 2001
 From: Rutger Pronk <rutger.pronk11@gmail.com>
 Date: Fri, 11 Dec 2026 22:03:07 +0000
 Subject: [PATCH] feat(agent): session outbox, one turn per queued/scheduled
@@ -23,19 +23,19 @@ instead of spawned turns; a parked turn takes its late steers back.
  .../zeroclaw-channels/src/orchestrator/mod.rs |   29 +-
  .../src/orchestrator/turn_resume.rs           |    3 +
  crates/zeroclaw-gateway/src/api.rs            |   21 +-
- crates/zeroclaw-gateway/src/api_outbox.rs     |  789 +++++++++++++
+ crates/zeroclaw-gateway/src/api_outbox.rs     | 1409 +++++++++++++++++
  crates/zeroclaw-gateway/src/dashboard_core.rs |   97 +-
  crates/zeroclaw-gateway/src/lib.rs            |   22 +-
- .../zeroclaw-gateway/src/outbox_dispatch.rs   | 1027 ++++++++++++++++
- crates/zeroclaw-gateway/src/ws.rs             |  598 +++++++---
- crates/zeroclaw-gateway/src/ws_channel.rs     |   70 +-
+ .../zeroclaw-gateway/src/outbox_dispatch.rs   | 1038 ++++++++++++
+ crates/zeroclaw-gateway/src/ws.rs             |  625 ++++++--
+ crates/zeroclaw-gateway/src/ws_channel.rs     |   90 +-
  crates/zeroclaw-gateway/src/ws_turn_watch.rs  |   22 +-
  crates/zeroclaw-infra/Cargo.toml              |    1 +
  crates/zeroclaw-infra/src/lib.rs              |    1 +
- crates/zeroclaw-infra/src/session_outbox.rs   | 1032 +++++++++++++++++
- crates/zeroclaw-infra/src/session_sqlite.rs   |   90 +-
+ crates/zeroclaw-infra/src/session_outbox.rs   | 1073 +++++++++++++
+ crates/zeroclaw-infra/src/session_sqlite.rs   |  130 +-
  crates/zeroclaw-infra/src/turn_journal.rs     |    2 +
- 17 files changed, 3664 insertions(+), 176 deletions(-)
+ 17 files changed, 4413 insertions(+), 186 deletions(-)
  create mode 100644 crates/zeroclaw-gateway/src/api_outbox.rs
  create mode 100644 crates/zeroclaw-gateway/src/outbox_dispatch.rs
  create mode 100644 crates/zeroclaw-infra/src/session_outbox.rs
@@ -242,30 +242,38 @@ index 97754b5..d2f384b 100644
  
 diff --git a/crates/zeroclaw-gateway/src/api_outbox.rs b/crates/zeroclaw-gateway/src/api_outbox.rs
 new file mode 100644
-index 0000000..26e4b7c
+index 0000000..a87a97f
 --- /dev/null
 +++ b/crates/zeroclaw-gateway/src/api_outbox.rs
-@@ -0,0 +1,789 @@
+@@ -0,0 +1,1409 @@
 +//! Session outbox REST routes (`zeroclaw_infra::session_outbox`): show and
 +//! edit the messages a session sends later, one turn per message, once it
 +//! is free (`outbox_dispatch` sends them).
 +//!
 +//! - `GET    /api/sessions/{id}/outbox` → outbox JSON
-+//! - `POST   /api/sessions/{id}/outbox` `{content, send_at?}` → 201 item
-+//! - `PATCH  /api/sessions/{id}/outbox/{item}` `{content?, send_at?}` → item
-+//!   (`send_at: null` = send when free; absent = unchanged)
++//! - `POST   /api/sessions/{id}/outbox` `{content, send_at?, model_provider?,
++//!   agent?}` → 201 item. An unknown gateway id creates that session first
++//!   (like its first `/ws/chat` connect; `agent` or the default agent).
++//! - `PATCH  /api/sessions/{id}/outbox/{item}` `{content?, send_at?,
++//!   model_provider?}` → item (`null` = send when free / agent's model;
++//!   absent = unchanged)
 +//! - `DELETE /api/sessions/{id}/outbox/{item}` → 204
 +//! - `POST   /api/sessions/{id}/outbox/resume` → outbox JSON (unpaused)
 +//! - `GET    /api/outbox` → `{sessions: [summary]}`
 +//!
-+//! Item: `{id, content, send_at, source, created_at}`; outbox: `{session_id,
++//! `model_provider` (`<family>.<alias>`, like `/ws/chat?model_provider=`)
++//! pins the item's turn model on a gateway session; ignored on a channel
++//! session (it runs on the channel's model). Item: `{id, content, send_at,
++//! source, created_at, model_provider}`; outbox: `{session_id,
 +//! paused, paused_error, paused_at, items}` (see `outbox_dispatch`). Every
 +//! change is published to the session's sockets as an `outbox` frame and
 +//! kicks the dispatcher.
 +
 +use crate::AppState;
 +use crate::api::{require_auth, resolve_gateway_session_key};
-+use crate::outbox_dispatch::{item_json, outbox_json, public_session_id, publish_outbox_from};
++use crate::outbox_dispatch::{
++    item_json, item_model_provider, outbox_json, public_session_id, publish_outbox_from,
++};
 +use axum::{
 +    extract::{Path, State},
 +    http::{HeaderMap, StatusCode},
@@ -286,6 +294,13 @@ index 0000000..26e4b7c
 +    /// Unix seconds; absent or null = send when the session is free.
 +    #[serde(default)]
 +    pub send_at: Option<i64>,
++    /// `<family>.<alias>` the turn runs on; absent: the agent's model.
++    #[serde(default)]
++    pub model_provider: Option<String>,
++    /// Agent of a session this POST creates; absent: the default agent.
++    /// Ignored for an existing session.
++    #[serde(default)]
++    pub agent: Option<String>,
 +}
 +
 +/// Body of `PATCH /api/sessions/{id}/outbox/{item}`.
@@ -296,14 +311,18 @@ index 0000000..26e4b7c
 +    /// Absent: unchanged; `null`: send when free; a number: then.
 +    #[serde(default, deserialize_with = "present")]
 +    pub send_at: Option<Option<i64>>,
++    /// Absent: unchanged; `null` or `""`: the agent's model; else pinned.
++    #[serde(default, deserialize_with = "present")]
++    pub model_provider: Option<Option<String>>,
 +}
 +
 +/// A field that is present (even as `null`) becomes `Some(..)`.
-+fn present<'de, D>(deserializer: D) -> Result<Option<Option<i64>>, D::Error>
++fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 +where
 +    D: Deserializer<'de>,
++    T: Deserialize<'de>,
 +{
-+    Option::<i64>::deserialize(deserializer).map(Some)
++    Option::<T>::deserialize(deserializer).map(Some)
 +}
 +
 +macro_rules! log {
@@ -366,6 +385,115 @@ index 0000000..26e4b7c
 +        ));
 +    }
 +    Ok(session_key)
++}
++
++/// A gateway session an outbox POST may create: `id` names no session yet
++/// and is not shaped like a channel key. Its key is what `/ws/chat
++/// ?session_id=<id>` would use (`gw_<id>`, raw).
++fn creatable_ws_key(state: &AppState, id: &str) -> Option<String> {
++    let raw = id.strip_prefix(crate::GW_SESSION_PREFIX).unwrap_or(id);
++    if raw.is_empty() || raw.len() > 128 {
++        return None;
++    }
++    // Only ids every key form agrees on (the lookup sanitizes, the socket
++    // does not), so later GETs find the same session.
++    if zeroclaw_api::session_keys::sanitize_session_key(raw) != raw {
++        return None;
++    }
++    if !id.starts_with(crate::GW_SESSION_PREFIX)
++        && crate::ws_channel::is_channel_shaped(&state.config.read(), id)
++    {
++        return None;
++    }
++    Some(format!("{}{raw}", crate::GW_SESSION_PREFIX))
++}
++
++/// A gateway session to create on POST: its key and agent.
++struct NewSession {
++    session_key: String,
++    agent: String,
++}
++
++/// The agent a new session gets: the requested one (must be configured)
++/// or the runtime default.
++fn new_session_agent(
++    state: &AppState,
++    route: &str,
++    session_key: &str,
++    requested: Option<&str>,
++) -> Result<String, Response> {
++    let config = state.config.read();
++    match requested.map(str::trim).filter(|alias| !alias.is_empty()) {
++        Some(alias) if config.agent(alias).is_some() => Ok(alias.to_string()),
++        Some(alias) => {
++            let alias = alias.to_string();
++            drop(config);
++            Err(reject(
++                route,
++                Some(session_key),
++                StatusCode::BAD_REQUEST,
++                "unknown_agent",
++                json!({ "message": format!("no [agents.{alias}] entry configured") }),
++            ))
++        }
++        None => match config.resolved_runtime_agent_alias() {
++            Some(alias) => Ok(alias.to_string()),
++            None => {
++                drop(config);
++                Err(reject(
++                    route,
++                    Some(session_key),
++                    StatusCode::CONFLICT,
++                    "no_agent",
++                    Value::Null,
++                ))
++            }
++        },
++    }
++}
++
++/// `model_provider` like `/ws/chat?model_provider=` checks it: a
++/// configured `<family>.<alias>` profile with a model.
++fn check_model_provider(
++    state: &AppState,
++    route: &str,
++    session_key: &str,
++    provider_ref: &str,
++) -> Result<(), Response> {
++    let problem = {
++        let config = state.config.read();
++        match provider_ref.split_once('.') {
++            None => Some(format!(
++                "model_provider must be a <family>.<alias> profile ref, got `{provider_ref}`"
++            )),
++            Some((family, alias)) => match config.providers.models.find(family, alias) {
++                None => Some(format!(
++                    "unknown model_provider `{provider_ref}`: no [providers.models.{family}.{alias}]"
++                )),
++                Some(entry) if entry.model.as_deref().is_none_or(|m| m.trim().is_empty()) => {
++                    Some(format!("[providers.models.{family}.{alias}] has no model"))
++                }
++                Some(_) => None,
++            },
++        }
++    };
++    match problem {
++        None => Ok(()),
++        Some(message) => Err(reject(
++            route,
++            Some(session_key),
++            StatusCode::BAD_REQUEST,
++            "INVALID_MODEL_PROVIDER",
++            json!({ "message": message }),
++        )),
++    }
++}
++
++/// A requested model: trimmed, empty = none.
++fn requested_model(raw: Option<&str>) -> Option<String> {
++    raw.map(str::trim)
++        .filter(|value| !value.is_empty())
++        .map(str::to_string)
 +}
 +
 +fn outbox_store(route: &str, session_key: Option<&str>) -> Result<&'static OutboxStore, Response> {
@@ -458,18 +586,53 @@ index 0000000..26e4b7c
 +    Path(id): Path<String>,
 +    Json(body): Json<OutboxPostBody>,
 +) -> Response {
-+    const ROUTE: &str = "outbox_post";
 +    if let Err(e) = require_auth(&state, &headers) {
 +        return e.into_response();
 +    }
-+    let session_key = match lookup(&state, ROUTE, &id) {
-+        Ok(key) => key,
++    outbox_post_by_id(&state, session_outbox::store(), &id, body)
++}
++
++/// POST by the route's id: an existing session, or a new gateway session
++/// created for it. `store`: None = outbox unavailable.
++fn outbox_post_by_id(
++    state: &AppState,
++    store: Option<&OutboxStore>,
++    id: &str,
++    body: OutboxPostBody,
++) -> Response {
++    const ROUTE: &str = "outbox_post";
++    let (session_key, create) = match lookup(state, ROUTE, id) {
++        Ok(key) => (key, false),
++        Err(response) => match state
++            .session_backend
++            .as_ref()
++            .and(creatable_ws_key(state, id))
++        {
++            Some(key) => (key, true),
++            None => return response,
++        },
++    };
++    let Some(store) = store else {
++        return reject(
++            ROUTE,
++            Some(&session_key),
++            StatusCode::SERVICE_UNAVAILABLE,
++            "outbox_unavailable",
++            Value::Null,
++        );
++    };
++    if !create {
++        return outbox_post(state, store, &session_key, body);
++    }
++    let agent = match new_session_agent(state, ROUTE, &session_key, body.agent.as_deref()) {
++        Ok(agent) => agent,
 +        Err(response) => return response,
 +    };
-+    match outbox_store(ROUTE, Some(&session_key)) {
-+        Ok(store) => outbox_post(&state, store, &session_key, body),
-+        Err(response) => response,
-+    }
++    let new = NewSession {
++        session_key: session_key.clone(),
++        agent,
++    };
++    outbox_post_to(state, store, &session_key, body, Some(new))
 +}
 +
 +fn outbox_post(
@@ -478,9 +641,67 @@ index 0000000..26e4b7c
 +    session_key: &str,
 +    body: OutboxPostBody,
 +) -> Response {
++    outbox_post_to(state, store, session_key, body, None)
++}
++
++/// POST onto `session_key`; `create`: a gateway session that does not
++/// exist yet, created once the request is valid.
++fn outbox_post_to(
++    state: &AppState,
++    store: &OutboxStore,
++    session_key: &str,
++    body: OutboxPostBody,
++    create: Option<NewSession>,
++) -> Response {
 +    const ROUTE: &str = "outbox_post";
 +    if let Err(response) = check_content(ROUTE, session_key, &body.content) {
 +        return response;
++    }
++    let mut model_provider = requested_model(body.model_provider.as_deref());
++    if is_channel_session(session_key) {
++        if model_provider.take().is_some() {
++            // Like `/ws/chat` on a channel session (0016 MODEL_PROVIDER_IGNORED).
++            log!(
++                DEBUG,
++                Note,
++                json!({ "session_key": session_key, "reason": "MODEL_PROVIDER_IGNORED" }),
++                "session outbox: model_provider ignored on a channel session"
++            );
++        }
++    } else if let Some(provider_ref) = model_provider.as_deref()
++        && let Err(response) = check_model_provider(state, ROUTE, session_key, provider_ref)
++    {
++        return response;
++    }
++    if let Some(new) = create {
++        let Some(backend) = state.session_backend.as_ref() else {
++            return db_failure(ROUTE, session_key);
++        };
++        if let Err(error) =
++            crate::ws::stamp_ws_session(backend.as_ref(), &new.session_key, &new.agent)
++        {
++            log!(
++                ERROR,
++                Fail,
++                json!({
++                    "session_key": new.session_key,
++                    "agent": new.agent,
++                    "error": error.to_string(),
++                }),
++                "session outbox: creating the session failed"
++            );
++            return db_failure(ROUTE, session_key);
++        }
++        log!(
++            INFO,
++            Write,
++            json!({
++                "session_key": new.session_key,
++                "agent": new.agent,
++                "requested_agent": body.agent.is_some(),
++            }),
++            "session outbox: new gateway session created by an outbox POST"
++        );
 +    }
 +    if is_channel_session(session_key) {
 +        if !crate::ws_channel::is_routable(state, session_key) {
@@ -515,8 +736,35 @@ index 0000000..26e4b7c
 +    } else {
 +        Source::Queued
 +    };
++    // A model pins a target (agent + model); without one the item runs on
++    // whatever the session's agent uses at send time, as before.
++    let target = match model_provider {
++        Some(provider_ref) => {
++            match crate::ws::outbox_target_with_model(state, session_key, None, Some(provider_ref))
++            {
++                Ok(target) => Some(target),
++                Err(error) => {
++                    return reject(
++                        ROUTE,
++                        Some(session_key),
++                        StatusCode::CONFLICT,
++                        "no_agent",
++                        json!({ "message": error }),
++                    );
++                }
++            }
++        }
++        None => None,
++    };
 +    let now = chrono::Utc::now().timestamp();
-+    let item = match store.enqueue(session_key, &body.content, body.send_at, source, None, now) {
++    let item = match store.enqueue(
++        session_key,
++        &body.content,
++        body.send_at,
++        source,
++        target.as_deref(),
++        now,
++    ) {
 +        Ok(item) => item,
 +        Err(OutboxError::Full) => {
 +            return reject(
@@ -537,6 +785,7 @@ index 0000000..26e4b7c
 +            "item_id": item.id,
 +            "source": item.source.as_str(),
 +            "send_at": item.send_at,
++            "model_provider": item_model_provider(&item),
 +            "count": store.count(session_key).ok(),
 +        }),
 +        "session outbox: item queued"
@@ -580,9 +829,52 @@ index 0000000..26e4b7c
 +    {
 +        return response;
 +    }
++    let target = match body.model_provider {
++        None => None,
++        Some(_) if is_channel_session(session_key) => {
++            log!(
++                DEBUG,
++                Note,
++                json!({ "session_key": session_key, "reason": "MODEL_PROVIDER_IGNORED" }),
++                "session outbox: model_provider ignored on a channel session"
++            );
++            None
++        }
++        Some(raw) => {
++            let model_provider = requested_model(raw.as_deref());
++            if let Some(provider_ref) = model_provider.as_deref()
++                && let Err(response) = check_model_provider(state, ROUTE, session_key, provider_ref)
++            {
++                return response;
++            }
++            let current = match store.get(session_key, item_id) {
++                Ok(Some(item)) => item,
++                Ok(None) => return item_not_found(ROUTE, session_key, item_id),
++                Err(_) => return db_failure(ROUTE, session_key),
++            };
++            match crate::ws::outbox_target_with_model(
++                state,
++                session_key,
++                current.target.as_deref(),
++                model_provider,
++            ) {
++                Ok(target) => Some(Some(target)),
++                Err(error) => {
++                    return reject(
++                        ROUTE,
++                        Some(session_key),
++                        StatusCode::CONFLICT,
++                        "no_agent",
++                        json!({ "message": error }),
++                    );
++                }
++            }
++        }
++    };
 +    let update = ItemUpdate {
 +        content: body.content,
 +        send_at: body.send_at,
++        target,
 +    };
 +    let item = match store.update(session_key, item_id, &update) {
 +        Ok(Some(item)) => item,
@@ -598,6 +890,7 @@ index 0000000..26e4b7c
 +            "content_changed": update.content.is_some(),
 +            "send_at_changed": update.send_at.is_some(),
 +            "send_at": item.send_at,
++            "model_provider": item_model_provider(&item),
 +        }),
 +        "session outbox: item updated"
 +    );
@@ -769,11 +1062,33 @@ index 0000000..26e4b7c
 +
 +    fn fixture() -> Fixture {
 +        let tmp = tempfile::TempDir::new().unwrap();
-+        let config = zeroclaw_config::schema::Config {
++        let mut config = zeroclaw_config::schema::Config {
 +            data_dir: tmp.path().join("workspace"),
 +            config_path: tmp.path().join("config.toml"),
 +            ..zeroclaw_config::schema::Config::default()
 +        };
++        for (alias, model) in [
++            ("default", Some("claude-sonnet")),
++            ("opus", Some("claude-opus")),
++            ("bare", None),
++        ] {
++            config.providers.models.anthropic.insert(
++                alias.to_string(),
++                zeroclaw_config::schema::AnthropicModelProviderConfig {
++                    base: zeroclaw_config::schema::ModelProviderConfig {
++                        model: model.map(str::to_string),
++                        ..Default::default()
++                    },
++                    ..Default::default()
++                },
++            );
++        }
++        let mut agent = zeroclaw_config::schema::AliasedAgentConfig {
++            model_provider: "anthropic.default".into(),
++            ..Default::default()
++        };
++        agent.channels = vec!["whatsapp.default".into()];
++        config.agents.insert("default".to_string(), agent);
 +        std::fs::create_dir_all(&config.data_dir).unwrap();
 +        let backend: Arc<dyn SessionBackend> =
 +            Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
@@ -800,7 +1115,311 @@ index 0000000..26e4b7c
 +        OutboxPostBody {
 +            content: content.to_string(),
 +            send_at,
++            model_provider: None,
++            agent: None,
 +        }
++    }
++
++    fn post_model(content: &str, model_provider: &str) -> OutboxPostBody {
++        OutboxPostBody {
++            model_provider: Some(model_provider.to_string()),
++            ..post(content, None)
++        }
++    }
++
++    fn backend(f: &Fixture) -> &Arc<dyn SessionBackend> {
++        f.state.session_backend.as_ref().unwrap()
++    }
++
++    #[tokio::test]
++    async fn outbox_post_creates_new_gateway_session() {
++        let f = fixture();
++        let id = "5b0e7a0e-1f0c-4c1e-9d55-2f4f1d1f0a01";
++        let key = format!("gw_{id}");
++        // Invalid requests create nothing.
++        let (status, body) = json_of(outbox_post_by_id(
++            &f.state,
++            Some(&f.store),
++            id,
++            post(" ", None),
++        ))
++        .await;
++        assert_eq!(
++            (status, &body["error"]),
++            (StatusCode::BAD_REQUEST, &json!("empty_content"))
++        );
++        let ghost = OutboxPostBody {
++            agent: Some("ghost".into()),
++            ..post("hi", None)
++        };
++        let (status, body) = json_of(outbox_post_by_id(&f.state, Some(&f.store), id, ghost)).await;
++        assert_eq!(
++            (status, &body["error"]),
++            (StatusCode::BAD_REQUEST, &json!("unknown_agent"))
++        );
++        assert!(!backend(&f).session_exists(&key));
++
++        let (status, item) = json_of(outbox_post_by_id(
++            &f.state,
++            Some(&f.store),
++            id,
++            post("first", None),
++        ))
++        .await;
++        assert_eq!(status, StatusCode::CREATED);
++        assert_eq!(item["content"], "first");
++        // Like a first /ws/chat connect: metadata row stamped with the agent,
++        // listed, found by display id and full key.
++        assert!(backend(&f).session_exists(&key));
++        assert_eq!(
++            backend(&f)
++                .get_session_agent_alias(&key)
++                .unwrap()
++                .as_deref(),
++            Some("default")
++        );
++        assert!(
++            backend(&f)
++                .list_sessions_with_metadata()
++                .iter()
++                .any(|meta| meta.key == key)
++        );
++        assert_eq!(lookup(&f.state, "outbox_get", id).unwrap(), key);
++        assert_eq!(f.store.count(&key).unwrap(), 1);
++        // The dispatcher can run it headless: a target on the session's agent.
++        let front = f.store.list(&key).unwrap().remove(0);
++        let target = crate::ws::outbox_ws_target(&f.state, &key, front.target.as_deref()).unwrap();
++        assert_eq!(target.agent_alias(), "default");
++        // A second POST goes to the now existing session.
++        let (status, _) = json_of(outbox_post_by_id(
++            &f.state,
++            Some(&f.store),
++            &key,
++            post("second", None),
++        ))
++        .await;
++        assert_eq!(status, StatusCode::CREATED);
++        assert_eq!(f.store.count(&key).unwrap(), 2);
++    }
++
++    #[tokio::test]
++    async fn outbox_post_new_session_with_agent_and_refusals() {
++        let f = fixture();
++        let named = OutboxPostBody {
++            agent: Some("default".into()),
++            ..post("hi", None)
++        };
++        let (status, _) = json_of(outbox_post_by_id(
++            &f.state,
++            Some(&f.store),
++            "gw_named-1",
++            named,
++        ))
++        .await;
++        assert_eq!(status, StatusCode::CREATED);
++        assert!(backend(&f).session_exists("gw_named-1"));
++        // Unknown channel conversations and ids the key forms disagree on
++        // stay 404; nothing is created.
++        for id in ["whatsapp_default_9_lid__31699999999", "a.b", "", "gw_"] {
++            let (status, body) = json_of(outbox_post_by_id(
++                &f.state,
++                Some(&f.store),
++                id,
++                post("hi", None),
++            ))
++            .await;
++            assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
++            assert_eq!(body["error"], "Session not found");
++        }
++        assert!(!backend(&f).session_exists("gw_whatsapp_default_9_lid__31699999999"));
++        // Outbox down: 503, no session.
++        let (status, body) =
++            json_of(outbox_post_by_id(&f.state, None, "new-2", post("hi", None))).await;
++        assert_eq!(
++            (status, &body["error"]),
++            (
++                StatusCode::SERVICE_UNAVAILABLE,
++                &json!("outbox_unavailable")
++            )
++        );
++        assert!(!backend(&f).session_exists("gw_new-2"));
++        // GET of an unknown gateway session is still 404.
++        assert!(lookup(&f.state, "outbox_get", "new-3").is_err());
++    }
++
++    #[tokio::test]
++    async fn outbox_post_model_provider_pins_turn_target() {
++        let f = fixture();
++        let (status, item) = json_of(outbox_post(
++            &f.state,
++            &f.store,
++            WS_KEY,
++            post_model("hi", " anthropic.opus "),
++        ))
++        .await;
++        assert_eq!(status, StatusCode::CREATED);
++        assert_eq!(item["model_provider"], "anthropic.opus");
++        let stored = f.store.list(WS_KEY).unwrap().remove(0);
++        // The dispatcher's turn and rate-limit check both use it.
++        let target =
++            crate::ws::outbox_ws_target(&f.state, WS_KEY, stored.target.as_deref()).unwrap();
++        assert_eq!(target.model_provider(), Some("anthropic.opus"));
++        assert_eq!(target.agent_alias(), "default");
++        assert_eq!(
++            crate::outbox_dispatch::session_provider(&f.state, WS_KEY, Some(&stored)).as_deref(),
++            Some("anthropic.opus")
++        );
++        // Absent or empty: no pin, the agent's model at send time.
++        f.store.delete(WS_KEY, &stored.id).unwrap();
++        let (_, item) = json_of(outbox_post(
++            &f.state,
++            &f.store,
++            WS_KEY,
++            post_model("hi", ""),
++        ))
++        .await;
++        assert_eq!(item["model_provider"], Value::Null);
++        let stored = f.store.list(WS_KEY).unwrap().remove(0);
++        assert_eq!(stored.target, None);
++        assert_eq!(
++            crate::outbox_dispatch::session_provider(&f.state, WS_KEY, Some(&stored)).as_deref(),
++            Some("anthropic.default")
++        );
++    }
++
++    #[tokio::test]
++    async fn outbox_post_invalid_model_provider_is_400() {
++        let f = fixture();
++        for bad in ["opus", "anthropic.ghost", "anthropic.bare", "nofamily.x"] {
++            let (status, body) = json_of(outbox_post(
++                &f.state,
++                &f.store,
++                WS_KEY,
++                post_model("hi", bad),
++            ))
++            .await;
++            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
++            assert_eq!(body["error"], "INVALID_MODEL_PROVIDER");
++            assert!(body["message"].as_str().is_some());
++        }
++        // A new session is not created by an invalid request.
++        let (status, _) = json_of(outbox_post_by_id(
++            &f.state,
++            Some(&f.store),
++            "new-4",
++            post_model("hi", "x"),
++        ))
++        .await;
++        assert_eq!(status, StatusCode::BAD_REQUEST);
++        assert!(!backend(&f).session_exists("gw_new-4"));
++        assert_eq!(f.store.count(WS_KEY).unwrap(), 0);
++    }
++
++    #[tokio::test]
++    async fn outbox_post_channel_session_ignores_model_provider() {
++        let f = fixture();
++        // Not validated (like /ws/chat on a channel session): the channel's
++        // own checks answer.
++        let (status, body) = json_of(outbox_post(
++            &f.state,
++            &f.store,
++            CHANNEL_KEY,
++            post_model("hi", "bogus"),
++        ))
++        .await;
++        assert_eq!(status, StatusCode::CONFLICT);
++        assert_eq!(body["error"], "CHANNEL_SESSION_UNROUTABLE");
++        let (status, body) = json_of(outbox_patch(
++            &f.state,
++            &f.store,
++            CHANNEL_KEY,
++            "missing",
++            OutboxPatchBody {
++                model_provider: Some(Some("bogus".into())),
++                ..Default::default()
++            },
++        ))
++        .await;
++        assert_eq!(
++            (status, &body["error"]),
++            (StatusCode::NOT_FOUND, &json!("outbox_item_not_found"))
++        );
++    }
++
++    #[tokio::test]
++    async fn outbox_patch_model_provider_set_keep_clear() {
++        let f = fixture();
++        let parsed: OutboxPatchBody = serde_json::from_str(r#"{"model_provider":null}"#).unwrap();
++        assert_eq!(parsed.model_provider, Some(None));
++        let parsed: OutboxPatchBody = serde_json::from_str("{}").unwrap();
++        assert_eq!(parsed.model_provider, None);
++
++        let (_, item) = json_of(outbox_post(&f.state, &f.store, WS_KEY, post("hi", None))).await;
++        let id = item["id"].as_str().unwrap().to_string();
++        let patch = |model_provider: Option<Option<&str>>, content: Option<&str>| OutboxPatchBody {
++            content: content.map(str::to_string),
++            send_at: None,
++            model_provider: model_provider.map(|value| value.map(str::to_string)),
++        };
++        let (status, item) = json_of(outbox_patch(
++            &f.state,
++            &f.store,
++            WS_KEY,
++            &id,
++            patch(Some(Some("anthropic.opus")), None),
++        ))
++        .await;
++        assert_eq!(status, StatusCode::OK);
++        assert_eq!(item["model_provider"], "anthropic.opus");
++        let (_, item) = json_of(outbox_patch(
++            &f.state,
++            &f.store,
++            WS_KEY,
++            &id,
++            patch(None, Some("edited")),
++        ))
++        .await;
++        assert_eq!(
++            (&item["model_provider"], &item["content"]),
++            (&json!("anthropic.opus"), &json!("edited"))
++        );
++        let (status, body) = json_of(outbox_patch(
++            &f.state,
++            &f.store,
++            WS_KEY,
++            &id,
++            patch(Some(Some("anthropic.ghost")), None),
++        ))
++        .await;
++        assert_eq!(
++            (status, &body["error"]),
++            (StatusCode::BAD_REQUEST, &json!("INVALID_MODEL_PROVIDER"))
++        );
++        let (_, item) = json_of(outbox_patch(
++            &f.state,
++            &f.store,
++            WS_KEY,
++            &id,
++            patch(Some(None), None),
++        ))
++        .await;
++        assert_eq!(item["model_provider"], Value::Null);
++        let stored = f.store.get(WS_KEY, &id).unwrap().unwrap();
++        let target =
++            crate::ws::outbox_ws_target(&f.state, WS_KEY, stored.target.as_deref()).unwrap();
++        assert_eq!(
++            (target.model_provider(), target.agent_alias()),
++            (None, "default")
++        );
++        let (status, _) = json_of(outbox_patch(
++            &f.state,
++            &f.store,
++            WS_KEY,
++            "missing",
++            patch(Some(Some("anthropic.opus")), None),
++        ))
++        .await;
++        assert_eq!(status, StatusCode::NOT_FOUND);
 +    }
 +
 +    #[tokio::test]
@@ -866,7 +1485,8 @@ index 0000000..26e4b7c
 +            .keys()
 +            .map(String::as_str)
 +            .collect();
-+        assert_eq!(keys.len(), 5, "item fields: {keys:?}");
++        assert_eq!(keys.len(), 6, "item fields: {keys:?}");
++        assert_eq!(queued["model_provider"], Value::Null);
 +
 +        let (_, scheduled) = json_of(outbox_post(
 +            &f.state,
@@ -1218,10 +1838,10 @@ index 636b46b..63880fc 100644
      // watches this gateway's stop and serves through `admission`, so after
 diff --git a/crates/zeroclaw-gateway/src/outbox_dispatch.rs b/crates/zeroclaw-gateway/src/outbox_dispatch.rs
 new file mode 100644
-index 0000000..8de164e
+index 0000000..8214210
 --- /dev/null
 +++ b/crates/zeroclaw-gateway/src/outbox_dispatch.rs
-@@ -0,0 +1,1027 @@
+@@ -0,0 +1,1038 @@
 +//! Session outbox dispatcher: sends each session's queued and scheduled
 +//! messages (`zeroclaw_infra::session_outbox`) one turn per message, never
 +//! joined, once the session is free.
@@ -1678,7 +2298,18 @@ index 0000000..8de164e
 +        "send_at": item.send_at,
 +        "source": item.source.as_str(),
 +        "created_at": item.created_at,
++        "model_provider": item_model_provider(item),
 +    })
++}
++
++/// The model an item's stored target pins (`WsTurnTarget.model_provider`);
++/// None = the agent's own (channel targets never pin one).
++pub(crate) fn item_model_provider(item: &OutboxItem) -> Option<String> {
++    let target: Value = serde_json::from_str(item.target.as_deref()?).ok()?;
++    target["model_provider"]
++        .as_str()
++        .filter(|value| !value.is_empty())
++        .map(str::to_string)
 +}
 +
 +/// A session's outbox as clients see it: `{session_id, paused,
@@ -1952,7 +2583,7 @@ index 0000000..8de164e
 +/// WS: the item's target's pinned model, else its (or the session's)
 +/// agent's; channel: the channel's agent's (channel `/model` overrides are
 +/// not seen here).
-+fn session_provider(
++pub(crate) fn session_provider(
 +    state: &AppState,
 +    session_key: &str,
 +    front: Option<&OutboxItem>,
@@ -2250,7 +2881,7 @@ index 0000000..8de164e
 +    }
 +}
 diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
-index 665b883..569ccf8 100644
+index 665b883..f101326 100644
 --- a/crates/zeroclaw-gateway/src/ws.rs
 +++ b/crates/zeroclaw-gateway/src/ws.rs
 @@ -730,6 +730,8 @@ async fn handle_socket(
@@ -2262,6 +2893,15 @@ index 665b883..569ccf8 100644
  
      let mut first_msg_fallback: Option<String> = None;
      let mut requested_cwd = session_cwd;
+@@ -826,7 +828,7 @@ async fn handle_socket(
+             let _ = backend.set_session_name(&session_key, name);
+         }
+         // Stamp attribution only while the same alias generation is admitted.
+-        let _ = backend.set_session_agent_alias(&session_key, &agent_alias);
++        let _ = stamp_ws_session(backend.as_ref(), &session_key, &agent_alias);
+     }
+ 
+     let session_cwd = match resolve_ws_session_cwd(requested_cwd.as_deref(), &config, &agent_alias)
 @@ -923,9 +925,8 @@ async fn handle_socket(
          session_id: session_id.clone(),
          cwd: Some(session_cwd.display().to_string()),
@@ -2806,13 +3446,13 @@ index 665b883..569ccf8 100644
  }
  
  impl WsTurnTarget {
-@@ -3021,8 +3140,98 @@ impl WsTurnTarget {
+@@ -3021,8 +3140,123 @@ impl WsTurnTarget {
              session_id,
              cwd: None,
              model_provider: None,
 +            outbox_item: None,
-+        }
-+    }
+         }
+     }
 +
 +    /// The model provider this target pins (`<type>.<alias>`), if any.
 +    pub(crate) fn model_provider(&self) -> Option<&str> {
@@ -2855,6 +3495,31 @@ index 665b883..569ccf8 100644
 +    Ok(target)
 +}
 +
++/// Create (or re-attribute) a gateway session the way its first `/ws/chat`
++/// connect does: the metadata row, stamped with its agent. Also used by an
++/// outbox POST that opens a new conversation.
++pub(crate) fn stamp_ws_session(
++    backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
++    session_key: &str,
++    agent_alias: &str,
++) -> std::io::Result<()> {
++    backend.set_session_agent_alias(session_key, agent_alias)
++}
++
++/// An outbox item's stored target (`WsTurnTarget` JSON) with its model
++/// set or cleared: its current target, or the session's agent with its
++/// own workspace. `no_agent` when there is neither.
++pub(crate) fn outbox_target_with_model(
++    state: &AppState,
++    session_key: &str,
++    stored: Option<&str>,
++    model_provider: Option<String>,
++) -> Result<String, String> {
++    let mut target = outbox_ws_target(state, session_key, stored)?;
++    target.model_provider = model_provider;
++    serde_json::to_string(&target).map_err(|error| error.to_string())
++}
++
 +/// Run one outbox item as a server-side turn on its WS session (headless:
 +/// streamed to `attach` sockets, persisted and journaled like any turn).
 +pub(crate) fn spawn_outbox_ws_turn(
@@ -2888,8 +3553,8 @@ index 665b883..569ccf8 100644
 +        if matches!(store.delete(session_key, id), Ok(true)) {
 +            zeroclaw_infra::turn_journal::journal_steer_if_pending(session_key, &item.content);
 +            reclaimed += 1;
-         }
-     }
++        }
++    }
 +    ::zeroclaw_log::record!(
 +        INFO,
 +        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Defer).with_attrs(
@@ -2905,7 +3570,7 @@ index 665b883..569ccf8 100644
  }
  
  /// How [`process_chat_message`] runs a turn beyond its message.
-@@ -3030,9 +3239,6 @@ struct ChatTurnSpec<'a> {
+@@ -3030,9 +3264,6 @@ struct ChatTurnSpec<'a> {
      target: &'a WsTurnTarget,
      /// The killed turn this run resumes; claimed once the turn is visible.
      resume: Option<zeroclaw_infra::turn_journal::PendingResume>,
@@ -2915,7 +3580,7 @@ index 665b883..569ccf8 100644
  }
  
  /// Process a single chat message through the agent and send the response.
-@@ -3183,6 +3389,12 @@ where
+@@ -3183,6 +3414,12 @@ where
              &serde_json::json!({ "content": content }),
          ),
      };
@@ -2928,7 +3593,7 @@ index 665b883..569ccf8 100644
      // The journal is read: steering may reach the turn now.
      turn_watch.open_inbox();
  
-@@ -3486,15 +3698,20 @@ where
+@@ -3486,15 +3723,20 @@ where
                                                  send_to_viewer!(Message::Text(err.to_string().into()));
                                              }
                                              Err(tokio::sync::mpsc::error::TrySendError::Closed(input)) => {
@@ -2958,7 +3623,7 @@ index 665b883..569ccf8 100644
                                              }
                                          }
                                      }
-@@ -3794,10 +4011,9 @@ where
+@@ -3794,10 +4036,9 @@ where
                  return client_gone;
              };
              // Steers that missed the turn's last drain wait with it (delivered
@@ -2972,7 +3637,7 @@ index 665b883..569ccf8 100644
              let frame =
                  zeroclaw_infra::turn_journal::rate_limit_wait_frame(&turn_id, &info, pending.parks);
              turn_watch.record(&frame);
-@@ -8692,4 +8908,68 @@ data: {\"type\":\"message_stop\"}\n\n",
+@@ -8692,4 +8933,68 @@ data: {\"type\":\"message_stop\"}\n\n",
              "model_context_window is additive and omitted when unset"
          );
      }
@@ -3042,10 +3707,44 @@ index 665b883..569ccf8 100644
 +    }
  }
 diff --git a/crates/zeroclaw-gateway/src/ws_channel.rs b/crates/zeroclaw-gateway/src/ws_channel.rs
-index 22d88b9..50b8336 100644
+index 22d88b9..a4dfc11 100644
 --- a/crates/zeroclaw-gateway/src/ws_channel.rs
 +++ b/crates/zeroclaw-gateway/src/ws_channel.rs
-@@ -165,6 +165,56 @@ fn api_target(state: &AppState, session_key: &str) -> Option<ChannelTarget> {
+@@ -110,14 +110,7 @@ fn resolve_with(
+         .get_session_metadata(session_id)
+         .filter(|meta| meta.channel_id.is_some());
+     let Some(meta) = meta else {
+-        let channel_shaped = config.agents.values().any(|agent_cfg| {
+-            agent_cfg.channels.iter().any(|channel| {
+-                let prefix =
+-                    zeroclaw_api::session_keys::sanitize_session_key(&format!("{channel}_"));
+-                session_id.starts_with(&prefix)
+-            })
+-        });
+-        if channel_shaped {
++        if is_channel_shaped(config, session_id) {
+             return Target::Refused(refusal(
+                 "CHANNEL_SESSION_UNKNOWN",
+                 "no channel conversation with this key",
+@@ -146,6 +139,17 @@ fn resolve_with(
+     }
+ }
+ 
++/// An id shaped like a configured channel's session key
++/// (`<type>_<alias>_…`): never a new gateway session.
++pub(crate) fn is_channel_shaped(config: &Config, session_id: &str) -> bool {
++    config.agents.values().any(|agent_cfg| {
++        agent_cfg.channels.iter().any(|channel| {
++            let prefix = zeroclaw_api::session_keys::sanitize_session_key(&format!("{channel}_"));
++            session_id.starts_with(&prefix)
++        })
++    })
++}
++
+ fn refusal(code: &str, message: &str) -> Value {
+     json!({ "type": "error", "code": code, "message": message })
+ }
+@@ -165,6 +169,56 @@ fn api_target(state: &AppState, session_key: &str) -> Option<ChannelTarget> {
      })
  }
  
@@ -3102,7 +3801,7 @@ index 22d88b9..50b8336 100644
  fn inject_error_code(error: &InjectError) -> &'static str {
      match error {
          InjectError::Unroutable => "CHANNEL_SESSION_UNROUTABLE",
-@@ -240,7 +290,7 @@ pub(crate) fn api_steer(
+@@ -240,7 +294,7 @@ pub(crate) fn api_steer(
      })
  }
  
@@ -3111,7 +3810,7 @@ index 22d88b9..50b8336 100644
      let mut notices = NOTICES.lock();
      if let Some(tx) = notices.get(session_key) {
          if tx.send(frame).is_err() {
-@@ -316,6 +366,10 @@ fn start_turn(start: ChannelTurnStart) -> Arc<GatewayTurnSink> {
+@@ -316,6 +370,10 @@ fn start_turn(start: ChannelTurnStart) -> Arc<GatewayTurnSink> {
          text: Mutex::new(String::new()),
          ask: start.web.then(|| ask_channel(weak.clone(), approvals)),
      });
@@ -3122,7 +3821,7 @@ index 22d88b9..50b8336 100644
      let _ = STARTS.send(start.session_key.clone());
      ::zeroclaw_log::record!(
          INFO,
-@@ -466,6 +520,8 @@ impl ChannelTurnSink for GatewayTurnSink {
+@@ -466,6 +524,8 @@ impl ChannelTurnSink for GatewayTurnSink {
              })
          };
          self.record(&frame);
@@ -3131,7 +3830,7 @@ index 22d88b9..50b8336 100644
          ::zeroclaw_log::record!(
              DEBUG,
              ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
-@@ -598,6 +654,12 @@ impl ChannelSocket<'_> {
+@@ -598,6 +658,12 @@ impl ChannelSocket<'_> {
          let config = self.state.config.read().clone();
          let mut ping = crate::ws::websocket_ping_interval(&config);
          drop(config);
@@ -3144,7 +3843,7 @@ index 22d88b9..50b8336 100644
          let mut follow: Option<Attached> = None;
          if !self.follow(sender, &mut follow, false).await {
              return;
-@@ -758,6 +820,11 @@ impl ChannelSocket<'_> {
+@@ -758,6 +824,11 @@ impl ChannelSocket<'_> {
              }
              Some("attach") => {
                  *follow = None;
@@ -3156,7 +3855,7 @@ index 22d88b9..50b8336 100644
                  self.follow(sender, follow, true).await
              }
              Some("abort") => {
-@@ -980,6 +1047,7 @@ mod tests {
+@@ -980,6 +1051,7 @@ mod tests {
              session_key: key.to_string(),
              turn_id: format!("turn-{key}"),
              web,
@@ -3237,10 +3936,10 @@ index d3b859f..0bc5677 100644
  pub mod session_store;
 diff --git a/crates/zeroclaw-infra/src/session_outbox.rs b/crates/zeroclaw-infra/src/session_outbox.rs
 new file mode 100644
-index 0000000..e3a37ef
+index 0000000..c33b3ce
 --- /dev/null
 +++ b/crates/zeroclaw-infra/src/session_outbox.rs
-@@ -0,0 +1,1032 @@
+@@ -0,0 +1,1073 @@
 +//! Durable per-session outbox: messages queued or scheduled for a session,
 +//! each sent later as a turn of its own (never joined) once the session is
 +//! free. The gateway's dispatcher decides when; this module only stores.
@@ -3457,6 +4156,8 @@ index 0000000..e3a37ef
 +    pub content: Option<String>,
 +    /// `Some(None)`: clear the time, send when the session is free.
 +    pub send_at: Option<Option<i64>>,
++    /// Replaces the opaque turn target; `Some(None)` clears it.
++    pub target: Option<Option<String>>,
 +}
 +
 +const ORDER: &str = "ORDER BY COALESCE(send_at, created_at), seq";
@@ -3669,6 +4370,12 @@ index 0000000..e3a37ef
 +                    params![send_at, session_key, id],
 +                )?;
 +            }
++            if let Some(target) = &update.target {
++                tx.execute(
++                    "UPDATE session_outbox SET target = ?1 WHERE session_key = ?2 AND id = ?3",
++                    params![target, session_key, id],
++                )?;
++            }
 +            let item = Self::get_on(&tx, session_key, id)?;
 +            tx.commit()?;
 +            Ok(item)
@@ -3682,6 +4389,7 @@ index 0000000..e3a37ef
 +                    "item_id": id,
 +                    "found": item.is_some(),
 +                    "content_changed": update.content.is_some(),
++                    "target_changed": update.target.is_some(),
 +                    "send_at": item.as_ref().and_then(|item| item.send_at),
 +                }),
 +                "session outbox: item updated"
@@ -4169,6 +4877,7 @@ index 0000000..e3a37ef
 +                &ItemUpdate {
 +                    content: Some("a2".into()),
 +                    send_at: Some(Some(900)),
++                    target: None,
 +                },
 +            )
 +            .unwrap()
@@ -4182,6 +4891,7 @@ index 0000000..e3a37ef
 +                &ItemUpdate {
 +                    content: None,
 +                    send_at: Some(None),
++                    target: None,
 +                },
 +            )
 +            .unwrap()
@@ -4197,6 +4907,36 @@ index 0000000..e3a37ef
 +        assert!(!store.delete("gw_t", &a).unwrap());
 +        assert!(store.delete("gw_s", &a).unwrap());
 +        assert_eq!(labels(&store, "gw_s"), ["b"]);
++    }
++
++    #[test]
++    fn outbox_update_replaces_and_clears_target() {
++        let store = store();
++        let a = add(&store, "a", "gw_s", None, 100);
++        let set = |target: Option<&str>| {
++            store
++                .update(
++                    "gw_s",
++                    &a,
++                    &ItemUpdate {
++                        target: Some(target.map(str::to_string)),
++                        ..ItemUpdate::default()
++                    },
++                )
++                .unwrap()
++                .unwrap()
++        };
++        assert_eq!(
++            set(Some("{\"model_provider\":\"x.y\"}")).target.as_deref(),
++            Some("{\"model_provider\":\"x.y\"}")
++        );
++        let untouched = store
++            .update("gw_s", &a, &ItemUpdate::default())
++            .unwrap()
++            .unwrap();
++        assert!(untouched.target.is_some());
++        assert_eq!(set(None).target, None);
++        assert_eq!(labels(&store, "gw_s"), ["a"]);
 +    }
 +
 +    #[test]
@@ -4274,7 +5014,7 @@ index 0000000..e3a37ef
 +    }
 +}
 diff --git a/crates/zeroclaw-infra/src/session_sqlite.rs b/crates/zeroclaw-infra/src/session_sqlite.rs
-index a8864f8..4ef7abf 100644
+index a8864f8..3e1909d 100644
 --- a/crates/zeroclaw-infra/src/session_sqlite.rs
 +++ b/crates/zeroclaw-infra/src/session_sqlite.rs
 @@ -260,6 +260,8 @@ impl SqliteSessionBackend {
@@ -4286,7 +5026,22 @@ index a8864f8..4ef7abf 100644
          tx.commit().context("Failed to commit the session schema")?;
  
          Ok(Self {
-@@ -1297,11 +1299,23 @@ impl SessionBackend for SqliteSessionBackend {
+@@ -1286,7 +1288,13 @@ impl SessionBackend for SqliteSessionBackend {
+         // Find stale sessions
+         let stale_keys: Vec<String> = {
+             let mut stmt = conn
+-                .prepare("SELECT session_key FROM session_metadata WHERE last_activity < ?1")
++                // A session with pending outbox items waits for them (an
++                // empty one created by an outbox POST included).
++                .prepare(
++                    "SELECT session_key FROM session_metadata
++                     WHERE last_activity < ?1
++                       AND session_key NOT IN (SELECT session_key FROM session_outbox)",
++                )
+                 .map_err(std::io::Error::other)?;
+             let rows = stmt
+                 .query_map(params![cutoff], |row| row.get(0))
+@@ -1297,11 +1305,23 @@ impl SessionBackend for SqliteSessionBackend {
          let count = stale_keys.len();
          for key in &stale_keys {
              let _ = conn.execute("DELETE FROM sessions WHERE session_key = ?1", params![key]);
@@ -4310,7 +5065,7 @@ index a8864f8..4ef7abf 100644
  
          Ok(count)
      }
-@@ -1498,6 +1512,9 @@ impl SessionBackend for SqliteSessionBackend {
+@@ -1498,6 +1518,9 @@ impl SessionBackend for SqliteSessionBackend {
              .unwrap_or(false);
  
          if !exists {
@@ -4320,7 +5075,7 @@ index a8864f8..4ef7abf 100644
              return Ok(false);
          }
  
-@@ -1508,7 +1525,7 @@ impl SessionBackend for SqliteSessionBackend {
+@@ -1508,7 +1531,7 @@ impl SessionBackend for SqliteSessionBackend {
          )
          .map_err(std::io::Error::other)?;
  
@@ -4329,7 +5084,7 @@ index a8864f8..4ef7abf 100644
          conn.execute(
              "DELETE FROM session_metadata WHERE session_key = ?1",
              params![session_key],
-@@ -2763,6 +2780,77 @@ mod tests {
+@@ -2763,6 +2786,109 @@ mod tests {
          assert_eq!(backend.list_sessions()[0], "s2");
      }
  
@@ -4400,8 +5155,40 @@ index a8864f8..4ef7abf 100644
 +                params![old_time],
 +            )
 +            .unwrap();
++        // Pending items keep the session; once they are gone it is purged
++        // and the cascade drops the rest (pause state).
++        assert_eq!(backend.cleanup_stale(24).unwrap(), 0);
++        assert_eq!(outbox_count(&backend, "old"), 2);
++        backend
++            .conn
++            .lock()
++            .execute("DELETE FROM session_outbox WHERE session_key = 'old'", [])
++            .unwrap();
 +        assert_eq!(backend.cleanup_stale(24).unwrap(), 1);
 +        assert_eq!(outbox_count(&backend, "old"), 0);
++    }
++
++    #[test]
++    fn outbox_ttl_cleanup_keeps_empty_session_with_pending_items() {
++        let tmp = TempDir::new().unwrap();
++        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
++        // Created by an outbox POST: metadata row only, no messages.
++        backend.set_session_agent_alias("gw_new", "main").unwrap();
++        backend.set_session_agent_alias("gw_idle", "main").unwrap();
++        seed_outbox(&backend, "gw_new");
++        let old_time = (Utc::now() - Duration::hours(100)).to_rfc3339();
++        backend
++            .conn
++            .lock()
++            .execute(
++                "UPDATE session_metadata SET last_activity = ?1",
++                params![old_time],
++            )
++            .unwrap();
++        assert_eq!(backend.cleanup_stale(24).unwrap(), 1);
++        assert!(backend.session_exists("gw_new"));
++        assert!(!backend.session_exists("gw_idle"));
++        assert_eq!(outbox_count(&backend, "gw_new"), 2);
 +    }
 +
      #[test]

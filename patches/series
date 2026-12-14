@@ -26,3 +26,4 @@
 0025-tools-ask-user-origin-channel.patch
 0026-gateway-running-turn-prompt.patch
 0027-gateway-first-input-tokens.patch
+0028-gateway-ws-gw-session-key.patch

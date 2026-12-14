@@ -1,4 +1,4 @@
-From 3e8a8ffa60b229213e9d71e40434a5315844bfc2 Mon Sep 17 00:00:00 2001
+From e019872a6d75f924d18fcb82bb766b31fa0e1cb9 Mon Sep 17 00:00:00 2001
 From: Rocky <rocky@zeroclaw>
 Date: Mon, 14 Dec 2026 07:36:31 +0000
 Subject: [PATCH] fix(gateway): /ws/chat accepts the gw_ session key as its
@@ -18,11 +18,11 @@ id, where a gw_ prefix already means a gateway session. The connect
 frame's session_id override for memory is normalized the same way.
 A bare id is unchanged; a bare "gw_" stays as is.
 ---
- crates/zeroclaw-gateway/src/ws.rs | 172 +++++++++++++++++++++++++++++-
- 1 file changed, 170 insertions(+), 2 deletions(-)
+ crates/zeroclaw-gateway/src/ws.rs | 177 +++++++++++++++++++++++++++++-
+ 1 file changed, 175 insertions(+), 2 deletions(-)
 
 diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
-index 8fcdd24be..b0eeb636e 100644
+index 8fcdd24be..23d36340f 100644
 --- a/crates/zeroclaw-gateway/src/ws.rs
 +++ b/crates/zeroclaw-gateway/src/ws.rs
 @@ -600,6 +600,26 @@ struct SocketCaller {
@@ -74,7 +74,7 @@ index 8fcdd24be..b0eeb636e 100644
                              ::zeroclaw_log::record!(
                                  DEBUG,
                                  ::zeroclaw_log::Event::new(
-@@ -6422,6 +6445,151 @@ data: {\"type\":\"message_stop\"}\n\n",
+@@ -6422,6 +6445,156 @@ data: {\"type\":\"message_stop\"}\n\n",
          fixture.shutdown();
      }
  
@@ -164,6 +164,11 @@ index 8fcdd24be..b0eeb636e 100644
 +        // which REST reads under that key.
 +        let mut fixture = ParkedTurnFixture::spawn_with(None, |config| {
 +            config.tools.optional = vec!["sessions_current".to_string()];
++            config
++                .risk_profiles
++                .get_mut("fixture")
++                .expect("the fixture's risk profile")
++                .auto_approve = vec!["sessions_current".to_string()];
 +        })
 +        .await;
 +        fixture.script_tool_call(1, "sessions_current", serde_json::json!({}));

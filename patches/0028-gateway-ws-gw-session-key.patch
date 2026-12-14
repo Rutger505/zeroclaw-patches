@@ -1,0 +1,236 @@
+From e019872a6d75f924d18fcb82bb766b31fa0e1cb9 Mon Sep 17 00:00:00 2001
+From: Rocky <rocky@zeroclaw>
+Date: Mon, 14 Dec 2026 07:36:31 +0000
+Subject: [PATCH] fix(gateway): /ws/chat accepts the gw_ session key as its
+ session id
+
+A client passing the full key (gw_<id>, as sessions_current and
+GET /api/sessions return it) as /ws/chat session_id got a new hidden
+session gw_gw_<id>: the route always prefixed it. REST routes accept
+both forms, so reads and writes diverged (messages and ask_user answers
+vanished, the hidden session's title landed on the original thread).
+
+The socket normalizes its session_id once on entry: one leading gw_ is
+stripped (ws_display_session_id), then everything continues as before,
+so transcript, events, outbox, cron, subagent events and attach all see
+the bare id. Channel routing (ws_channel::resolve) still sees the raw
+id, where a gw_ prefix already means a gateway session. The connect
+frame's session_id override for memory is normalized the same way.
+A bare id is unchanged; a bare "gw_" stays as is.
+---
+ crates/zeroclaw-gateway/src/ws.rs | 177 +++++++++++++++++++++++++++++-
+ 1 file changed, 175 insertions(+), 2 deletions(-)
+
+diff --git a/crates/zeroclaw-gateway/src/ws.rs b/crates/zeroclaw-gateway/src/ws.rs
+index 8fcdd24be..23d36340f 100644
+--- a/crates/zeroclaw-gateway/src/ws.rs
++++ b/crates/zeroclaw-gateway/src/ws.rs
+@@ -600,6 +600,26 @@ struct SocketCaller {
+     session: Option<crate::dashboard_session::SessionWatch>,
+ }
+ 
++/// The display id a `/ws/chat` socket runs under. Clients may pass the full
++/// persisted key (`gw_<id>`, as `sessions_current` and `GET /api/sessions`
++/// return it) instead of the display id; one leading `gw_` is stripped so
++/// the socket lands in that session and not in a new `gw_gw_<id>` one, the
++/// same session the REST routes resolve for either form.
++fn ws_display_session_id(session_id: String) -> String {
++    match session_id.strip_prefix(GW_SESSION_PREFIX) {
++        Some(bare) if !bare.is_empty() => {
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                    .with_attrs(::serde_json::json!({"session_key": session_id})),
++                "ws session id given as its gateway key; using the bare id"
++            );
++            bare.to_string()
++        }
++        _ => session_id,
++    }
++}
++
+ async fn handle_socket(
+     socket: WebSocket,
+     state: AppState,
+@@ -642,6 +662,9 @@ async fn handle_socket(
+             return socket.serve(&mut sender, &mut receiver).await;
+         }
+     }
++    // Everything below (events, outbox, cron, subagent events, attach) is
++    // keyed by the bare display id, so a full key is normalized once here.
++    let session_id = ws_display_session_id(session_id);
+     // Transcript identity keeps the raw display id (`gw_{session_id}`) so
+     // existing persisted histories and metadata rows stay resumable across
+     // reconnects.
+@@ -764,9 +787,9 @@ async fn handle_socket(
+                 if let Ok(cp) = serde_json::from_str::<ConnectParams>(&text) {
+                     if cp.msg_type == "connect" {
+                         ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"session_id": cp.session_id, "device_name": cp.device_name, "capabilities": cp.capabilities, "cwd": cp.cwd})), "WebSocket connect params received");
+-                        if let Some(sid) = &cp.session_id {
++                        if let Some(sid) = cp.session_id.clone().map(ws_display_session_id) {
+                             memory_session_id =
+-                                zeroclaw_api::session_keys::sanitize_session_key(sid);
++                                zeroclaw_api::session_keys::sanitize_session_key(&sid);
+                             ::zeroclaw_log::record!(
+                                 DEBUG,
+                                 ::zeroclaw_log::Event::new(
+@@ -6422,6 +6445,156 @@ data: {\"type\":\"message_stop\"}\n\n",
+         fixture.shutdown();
+     }
+ 
++    #[test]
++    fn ws_gw_prefix_display_id_strips_one_prefix() {
++        assert_eq!(ws_display_session_id("abc-1".into()), "abc-1");
++        assert_eq!(ws_display_session_id("gw_abc-1".into()), "abc-1");
++        assert_eq!(ws_display_session_id("gw_gw_abc-1".into()), "gw_abc-1");
++        assert_eq!(ws_display_session_id("gw_".into()), "gw_");
++    }
++
++    /// No session key carries the gateway prefix twice.
++    fn assert_no_double_prefixed_session(fixture: &ParkedTurnFixture) {
++        let doubled: Vec<String> = fixture
++            .backend
++            .list_sessions()
++            .into_iter()
++            .filter(|key| key.starts_with("gw_gw_"))
++            .collect();
++        assert!(doubled.is_empty(), "double-prefixed sessions: {doubled:?}");
++    }
++
++    /// The transcript `GET /api/sessions/{id}/messages` returns for `id`.
++    async fn rest_session_messages(fixture: &ParkedTurnFixture, id: &str) -> Vec<String> {
++        let response = crate::api::handle_api_session_messages(
++            axum::extract::State(fixture.state.clone()),
++            axum::http::HeaderMap::new(),
++            axum::extract::Path(id.to_string()),
++        )
++        .await
++        .into_response();
++        assert_eq!(response.status(), axum::http::StatusCode::OK);
++        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
++            .await
++            .expect("messages body");
++        let body: serde_json::Value = serde_json::from_slice(&body).expect("messages json");
++        body["messages"]
++            .as_array()
++            .expect("messages array")
++            .iter()
++            .map(|message| message["content"].as_str().unwrap_or_default().to_string())
++            .collect()
++    }
++
++    #[test]
++    fn ws_gw_prefix_full_key_lands_in_its_session() {
++        run_ws_regression(
++            "ws-gw-prefix-key",
++            ws_gw_prefix_full_key_lands_in_its_session_inner,
++        );
++    }
++
++    async fn ws_gw_prefix_full_key_lands_in_its_session_inner() {
++        let mut fixture = ParkedTurnFixture::spawn().await;
++        let session_key = format!("{GW_SESSION_PREFIX}prefixed-session");
++        let (mut client, session_start) = fixture.connect(&session_key).await;
++        assert_eq!(
++            session_start["session_id"], "prefixed-session",
++            "the socket runs under the bare display id"
++        );
++        run_turn_to_done(&mut fixture, &mut client, "written via the full key").await;
++        fixture.wait_for_turn_to_settle(&session_key).await;
++
++        let transcript = fixture.backend.load(&session_key);
++        assert!(
++            transcript
++                .iter()
++                .any(|message| message.content.ends_with("written via the full key")),
++            "the turn persists into {session_key}: {transcript:?}"
++        );
++        assert_no_double_prefixed_session(&fixture);
++        drop(client);
++        fixture.shutdown();
++    }
++
++    #[test]
++    fn ws_gw_prefix_sessions_current_key_round_trips() {
++        run_ws_regression(
++            "ws-gw-prefix-round-trip",
++            ws_gw_prefix_sessions_current_key_round_trips_inner,
++        );
++    }
++
++    async fn ws_gw_prefix_sessions_current_key_round_trips_inner() {
++        // A bare id opens the session; the key `sessions_current` reports for
++        // it, used as the next socket's session id, reopens the same session,
++        // which REST reads under that key.
++        let mut fixture = ParkedTurnFixture::spawn_with(None, |config| {
++            config.tools.optional = vec!["sessions_current".to_string()];
++            config
++                .risk_profiles
++                .get_mut("fixture")
++                .expect("the fixture's risk profile")
++                .auto_approve = vec!["sessions_current".to_string()];
++        })
++        .await;
++        fixture.script_tool_call(1, "sessions_current", serde_json::json!({}));
++        let session_id = "round-trip";
++        let (mut client, session_start) = fixture.connect(session_id).await;
++        assert_eq!(session_start["session_id"], session_id);
++        fixture
++            .start_parked_turn(&mut client, "which session is this")
++            .await;
++        fixture.release_next();
++        let result = next_frame_of(&mut client, "tool_result").await;
++        let output = result["output"].as_str().unwrap_or_default().to_string();
++        let reported = output
++            .lines()
++            .find_map(|line| line.strip_prefix("Current session: "))
++            .unwrap_or_else(|| panic!("sessions_current names the session: {output}"))
++            .trim()
++            .to_string();
++        assert_eq!(reported, format!("{GW_SESSION_PREFIX}{session_id}"));
++        fixture.next_provider_request().await;
++        fixture.release_next();
++        next_frame_of(&mut client, "done").await;
++        fixture.wait_for_turn_to_settle(&reported).await;
++        let first_len = fixture.backend.load(&reported).len();
++        disconnect_viewer(client).await;
++
++        let (mut client, session_start) = fixture.connect(&reported).await;
++        assert_eq!(session_start["session_id"], session_id);
++        assert_eq!(
++            session_start["resumed"], true,
++            "the reported key reopens the session"
++        );
++        assert_eq!(session_start["message_count"], first_len);
++        run_turn_to_done(&mut fixture, &mut client, "second turn via the key").await;
++        fixture.wait_for_turn_to_settle(&reported).await;
++
++        let messages = rest_session_messages(&fixture, &reported).await;
++        assert!(
++            messages
++                .iter()
++                .any(|content| content.ends_with("which session is this")),
++            "REST reads the first turn: {messages:?}"
++        );
++        assert!(
++            messages
++                .iter()
++                .any(|content| content.ends_with("second turn via the key")),
++            "REST reads the turn sent on the reported key: {messages:?}"
++        );
++        assert_eq!(
++            messages,
++            rest_session_messages(&fixture, session_id).await,
++            "the bare id reads the same session"
++        );
++        assert_no_double_prefixed_session(&fixture);
++        drop(client);
++        fixture.shutdown();
++    }
++
+     async fn send_frame(client: &mut WsClient, frame: serde_json::Value) {
+         client
+             .send(ClientMessage::Text(frame.to_string().into()))
+-- 
+2.56.1
+
